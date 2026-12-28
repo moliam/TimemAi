@@ -1619,8 +1619,11 @@ pub(super) fn member_update(
 
 /// Tells the admin what changed, in the product's wording, only after the
 /// edit succeeded. Busy: a supplement in the running Turn (existing
-/// admission, no interruption); idle: a fresh Turn. Never impersonates the
-/// user. A failure is logged, not surfaced as a failed edit.
+/// admission, no interruption); idle: a fresh Turn. A supplement Core
+/// refuses (`Ok(None)`: that Turn is already closed even if the Host still
+/// shows it) is NOT a delivery and opens a fresh Turn like the idle path;
+/// only when that fresh Turn also fails is the notice a failure. Never
+/// impersonates the user. A failure is logged, not surfaced as a failed edit.
 fn notify_admin(
     state: &AppState,
     group_id: &str,
@@ -1689,8 +1692,26 @@ fn notify_admin(
                 .map(|session| current_turn_id(session).is_some())
         })
         .unwrap_or(false);
+    // `Ok(Some(_))`: the notice joined the running Turn as a supplement.
+    // `Ok(None)`: Core refused it because that Turn is closed (the Host may
+    // still project it as active while its worker winds down) — the notice
+    // was NOT delivered and must open a fresh Turn, exactly like an `Err`.
+    // Only a fresh Turn that also fails is a failure.
+    let fresh_turn = |text: String| {
+        submit_turn_with_selected_attachments_and_kind_with_mail_card(
+            state,
+            &admin,
+            text,
+            Some(&[]),
+            None,
+            Vec::new(),
+            TEAM_NOTICE_KIND,
+            None,
+        )
+        .map(|_| ())
+    };
     let result = if turn_active {
-        try_append_turn_supplement_with_kind(
+        match try_append_turn_supplement_with_kind(
             state,
             &admin,
             text.clone(),
@@ -1698,23 +1719,11 @@ fn notify_admin(
             None,
             Vec::new(),
             TEAM_NOTICE_KIND,
-        )
-        .map(|_| ())
-        // The busy path may refuse (Turn just ended, mailbox full): then
-        // the notice rides a fresh Turn like the idle path.
-        .or_else(|_| {
-            submit_turn_with_selected_attachments_and_kind_with_mail_card(
-                state,
-                &admin,
-                text,
-                Some(&[]),
-                None,
-                Vec::new(),
-                TEAM_NOTICE_KIND,
-                None,
-            )
-            .map(|_| ())
-        })
+        ) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => fresh_turn(text),
+            Err(_) => fresh_turn(text),
+        }
     } else {
         submit_turn_with_selected_attachments_and_kind_with_mail_card(
             state,

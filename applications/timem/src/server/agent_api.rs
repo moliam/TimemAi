@@ -1803,6 +1803,7 @@ mod tests {
             file_changes: None,
             work_diagrams: Default::default(),
             file_change_state: Default::default(),
+            core_turn_id: None,
         };
         let view = TurnView::read(&turn);
         assert!(!turn_is_terminal(&turn));

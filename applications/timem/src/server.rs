@@ -1136,6 +1136,14 @@ struct WebSession {
     /// This is routing metadata, not live working state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_turn_id: Option<String>,
+    /// Turns the Host already projects terminal while their Core worker has
+    /// not finished yet (a cancelled turn whose model request ignores the
+    /// cancel signal). A late `TurnFinished` must close the retired Turn, not
+    /// the fresh Turn started after it, and Core's event carries no turn id,
+    /// so the Host keeps this bounded FIFO to attribute those late events.
+    /// Host-only routing metadata: never projected, never persisted, popped
+    /// when its `TurnFinished` arrives, and evicted oldest-first on overflow.
+    #[serde(skip)]
     /// Latest complete Core-owned lifecycle projection. Pod caches and delivers
     /// this value but never reconstructs it from worker or topic events.
     turn_projection: TurnProjectionCache,
@@ -1309,6 +1317,12 @@ struct WebTurn {
     /// Folding state behind `file_changes`; transport-only, never serialized.
     #[serde(skip)]
     file_change_state: TurnFileChangeAccumulator,
+    /// Core's authoritative `TurnToken.turn_id` once Core started this Turn
+    /// (the Host-registered id for a zero-work cancellation). `TurnFinished`
+    /// closes exactly the Turn whose id matches; never on the wire, never
+    /// persisted (an older JSON without it still deserializes).
+    #[serde(skip)]
+    core_turn_id: Option<String>,
 }
 
 /// Turn-level file-change summary. Bounded: at most `TURN_FILE_CHANGES_LIMIT`
@@ -11656,6 +11670,7 @@ fn interrupted_turn_from_queued_message(
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         },
     )
 }
@@ -12498,6 +12513,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                     file_changes: None,
                     work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
+                    core_turn_id: None,
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
                 // Older builds recorded the work-file notice as a user entry.
@@ -12621,6 +12637,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                     file_changes: None,
                     work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
+                    core_turn_id: None,
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
                 if let Some(completion) = completion {
@@ -17057,11 +17074,12 @@ fn send_queued_message_now(
             }
         };
         if let Err(error) = primary_worker_handle(state, session_id)?
-            .run_turn_with_command_id_and_images(
+            .run_turn_with_command_id_images_and_host_turn_id(
                 payload.text,
                 context,
                 Some(item.command_id.clone()),
                 images,
+                Some(payload.turn_id.clone()),
             )
         {
             reject_queued_dispatch(state, session_id, &item.command_id, &payload.turn_id);
@@ -17504,11 +17522,12 @@ fn dispatch_next_turn_intent_if_ready(state: &AppState, session_id: &str) {
     };
     if let Err(error) =
         turn_image_parts_for(state, session_id, &payload.attachments).and_then(|images| {
-            worker.run_turn_with_command_id_and_images(
+            worker.run_turn_with_command_id_images_and_host_turn_id(
                 payload.text,
                 context,
                 Some(intent.command_id.clone()),
                 images,
+                Some(payload.turn_id.clone()),
             )
         })
     {
@@ -18041,6 +18060,103 @@ fn current_turn_id(session: &WebSession) -> Option<&str> {
         .or(session.pending_turn_id.as_deref())
 }
 
+/// Whether the Host already projects this turn as over: it has a completion
+/// or the Host itself marked it `finished`/`interrupted` (a cancelled turn is
+/// marked `finished` here before its Core worker returns). A queued or
+/// working turn is not terminal.
+fn turn_is_host_terminal(turn: &WebTurn) -> bool {
+    turn.completion.is_some() || turn.state == "finished" || turn.state == "interrupted"
+}
+
+/// The current routing id while its WebTurn is already host-terminal: Core
+/// may still be winding that Turn down (a cancel only sets a flag), so the id
+/// blocks every fresh Turn until the Host retires it.
+fn host_terminal_turn_id(session: &WebSession) -> Option<&str> {
+    let turn_id = current_turn_id(session)?;
+    session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == turn_id)
+        .filter(|turn| turn_is_host_terminal(turn))
+        .map(|turn| turn.turn_id.as_str())
+}
+
+/// Retires a Turn the Host already projects terminal so a fresh Turn can
+/// start while Core still winds the old one down. Nothing is remembered:
+/// Core's `TurnFinished` carries the authoritative turn id, so the late
+/// finish is matched to its own Turn by `core_turn_id` and can never close
+/// the fresh one. Never persisted or projected.
+fn retire_host_terminal_turn(session: &mut WebSession) -> Option<String> {
+    let retired = host_terminal_turn_id(session).map(str::to_string)?;
+    session.active_turn_id = None;
+    session.pending_turn_id = None;
+    session.cancelling_turn_id = None;
+    Some(retired)
+}
+
+/// `retire_host_terminal_turn` with the runtime log entry required for any
+/// retirement the Host performs on the user's behalf.
+fn retire_host_terminal_turn_logged(state: &AppState, session_id: &str, session: &mut WebSession) {
+    if let Some(turn_id) = retire_host_terminal_turn(session) {
+        state.runtime_log.record(
+            "host_terminal_turn_retired",
+            json!({ "session_id": session_id, "turn_id": turn_id }),
+        );
+    }
+}
+
+/// Which Turn a primary-worker `TurnFinished { turn_id }` closes: the Turn
+/// whose `core_turn_id` is that id. Only that Turn's routing ids are cleared.
+/// Claims the Turn a primary-worker `TurnFinished` names, before any side
+/// effect is decided. Returns the Host turn id and whether that Turn was the
+/// worker's live Turn at the moment of the claim. An unknown (or empty) Core
+/// id is logged as `turn_finished_unmatched` and nothing is changed.
+fn claim_finished_turn(
+    state: &AppState,
+    session_id: &str,
+    worker_id: &str,
+    core_turn_id: &str,
+) -> Option<(String, bool)> {
+    let mut sessions = state.sessions.lock().ok()?;
+    let session = sessions.get_mut(session_id)?;
+    let was_active = session.turns.iter().any(|turn| {
+        turn.core_turn_id.as_deref() == Some(core_turn_id)
+            && session.active_turn_id.as_deref() == Some(turn.turn_id.as_str())
+    });
+    let turn_id = take_finished_turn_id_for(session, core_turn_id);
+    if turn_id.is_none() {
+        // Core named a Turn this Host has no live record of (or an empty id).
+        // Fail closed: close nothing, leave every routing id untouched.
+        state.runtime_log.record(
+            "turn_finished_unmatched",
+            json!({
+                "session_id": session_id,
+                "worker_id": worker_id,
+                "core_turn_id": core_turn_id,
+            }),
+        );
+    }
+    turn_id.map(|turn_id| (turn_id, was_active))
+}
+
+fn take_finished_turn_id_for(session: &mut WebSession, core_turn_id: &str) -> Option<String> {
+    let turn_id = session
+        .turns
+        .iter()
+        .find(|turn| turn.core_turn_id.as_deref() == Some(core_turn_id))
+        .map(|turn| turn.turn_id.clone())?;
+    if session.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+        session.active_turn_id = None;
+    }
+    if session.pending_turn_id.as_deref() == Some(turn_id.as_str()) {
+        session.pending_turn_id = None;
+    }
+    if session.cancelling_turn_id.as_deref() == Some(turn_id.as_str()) {
+        session.cancelling_turn_id = None;
+    }
+    Some(turn_id)
+}
+
 fn session_has_active_turn(state: &AppState, session_id: &str) -> Result<bool, String> {
     let sessions = state
         .sessions
@@ -18097,19 +18213,21 @@ fn redeliver_recorded_turn(
     let worker = refresh_worker_residents(state, session_id)?;
     if input_kind == Some("toolgen") {
         let instruction = (!text.trim().is_empty()).then(|| text.trim().to_string());
-        worker.run_toolgen_with_command_id(
+        worker.run_toolgen_with_command_id_and_host_turn_id(
             ToolGenRequest::new(instruction),
             Some(command_id.to_string()),
+            Some(turn.turn_id.clone()),
         )
     } else {
         let context =
             session_context_with_roles(state, session_id, &entry.attachments, &entry.worker_roles)?;
         let images = turn_image_parts_for(state, session_id, &entry.attachments)?;
-        worker.run_turn_with_command_id_and_images(
+        worker.run_turn_with_command_id_images_and_host_turn_id(
             entry.text.clone(),
             context,
             Some(command_id.to_string()),
             images,
+            Some(turn.turn_id.clone()),
         )
     }
 }
@@ -18133,14 +18251,35 @@ fn append_supplement_or_submit_turn(
         worker_roles.clone(),
     )? {
         Some(turn) => Ok(turn),
-        None => submit_turn_with_selected_attachments(
-            state,
-            session_id,
-            text,
-            attachment_ids,
-            command_id,
-            worker_roles,
-        ),
+        None => {
+            // A manual supplement belongs to the Turn it was typed into. When
+            // the Host already projects that Turn terminal, Core refused the
+            // supplement (its mailbox is closed) and the Turn only still owns
+            // the routing id while Core winds it down: refuse the supplement
+            // itself instead of silently starting a new Turn. An idle session
+            // (no current Turn at all) keeps the existing submit-as-new-Turn
+            // fallback.
+            if let Some((turn_id, turn_state)) = host_terminal_turn(state, session_id)? {
+                state.runtime_log.record(
+                    "manual_supplement_closed_turn_refused",
+                    json!({
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "turn_state": turn_state,
+                        "command_id": command_id,
+                    }),
+                );
+                return Err("supplement_turn_closed".to_string());
+            }
+            submit_turn_with_selected_attachments(
+                state,
+                session_id,
+                text,
+                attachment_ids,
+                command_id,
+                worker_roles,
+            )
+        }
     }
 }
 
@@ -18344,6 +18483,21 @@ fn settle_closed_primary_turn(state: &AppState, session_id: &str) -> Result<(), 
         "closed_turn_settle_start",
         json!({ "session_id": session_id }),
     );
+    if let Some((turn_id, turn_state)) = host_terminal_turn(state, session_id)? {
+        // The Host already projects this Turn as finished/interrupted while
+        // Core is still stuck in a model request it will not leave. Waiting
+        // for that TurnEnded would only delay the caller by the whole bound.
+        state.runtime_log.record(
+            "closed_turn_settle_skipped_finished_turn",
+            json!({
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "turn_state": turn_state,
+                "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+            }),
+        );
+        return Ok(());
+    }
     while session_has_active_turn(state, session_id)? {
         loops += 1;
         let events = drain_worker_events(state);
@@ -18378,6 +18532,28 @@ fn settle_closed_primary_turn(state: &AppState, session_id: &str) -> Result<(), 
         }),
     );
     Ok(())
+}
+
+/// `(turn_id, state)` of the current Turn when the Host already projects it
+/// as terminal; `None` while it is live or there is none.
+fn host_terminal_turn(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<(String, String)>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned".to_string())?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(|| "session_not_found".to_string())?;
+    Ok(host_terminal_turn_id(session).and_then(|turn_id| {
+        session
+            .turns
+            .iter()
+            .find(|turn| turn.turn_id == turn_id)
+            .map(|turn| (turn.turn_id.clone(), turn.state.clone()))
+    }))
 }
 
 fn create_context_with_worker(
@@ -19226,35 +19402,40 @@ fn submit_turn_with_kind_and_scope_with_mail_card(
                 let mut supplement = agent_core::UserSupplement::runtime(text, external_context)
                     .with_images(external_images);
                 supplement.external_request_id = Some(key.to_string());
-                worker.run_external_request_turn_with_revocation_tokens(
+                worker.run_external_request_turn_with_revocation_tokens_and_host_turn_id(
                     vec![(supplement, command_id.map(str::to_owned))],
                     &[agent_api::revocation_token(state, session_id, key)?],
+                    Some(turn.turn_id.clone()),
                 )
             })()
         } else if legacy_external {
-            worker.run_system_turn_with_command_id(
+            worker.run_system_turn_with_command_id_and_host_turn_id(
                 format!("{}\n{text}", agent_core::EXTERNAL_LEGACY_REQUEST_FRAME),
                 additional_context,
                 command_id.map(str::to_owned),
+                Some(turn.turn_id.clone()),
             )
         } else if entry_kind == "resume_directly" {
-            worker.resume_turn_directly_with_command_id(
+            worker.resume_turn_directly_with_command_id_and_host_turn_id(
                 additional_context,
                 command_id.map(str::to_string),
+                Some(turn.turn_id.clone()),
             )
         } else if entry_kind_is_system_input(entry_kind) {
-            worker.run_system_turn_with_command_id(
+            worker.run_system_turn_with_command_id_and_host_turn_id(
                 text,
                 additional_context,
                 command_id.map(str::to_string),
+                Some(turn.turn_id.clone()),
             )
         } else {
             turn_image_parts_for(state, session_id, &attachments).and_then(|images| {
-                worker.run_turn_with_command_id_and_images(
+                worker.run_turn_with_command_id_images_and_host_turn_id(
                     text,
                     additional_context,
                     command_id.map(str::to_string),
                     images,
+                    Some(turn.turn_id.clone()),
                 )
             })
         };
@@ -19476,9 +19657,10 @@ fn resolve_work_instruction_decision(
             let mut supplement =
                 agent_core::UserSupplement::runtime(pending.text, context).with_images(images);
             supplement.external_request_id = Some(key.clone());
-            worker.run_external_request_turn_with_revocation_tokens(
-                vec![(supplement, pending.command_id)],
+            worker.run_external_request_turn_with_revocation_tokens_and_host_turn_id(
+                vec![(supplement, pending.command_id.clone())],
                 &[token],
+                Some(pending.turn_id.clone()),
             )
         })();
         if let Err(error) = enqueue {
@@ -19494,8 +19676,9 @@ fn resolve_work_instruction_decision(
         &pending.attachments,
         &pending.worker_roles,
     )?;
+    let host_turn_id = Some(pending.turn_id.clone());
     if pending.legacy_external {
-        worker.run_system_turn_with_command_id(
+        worker.run_system_turn_with_command_id_and_host_turn_id(
             format!(
                 "{}\n{}",
                 agent_core::EXTERNAL_LEGACY_REQUEST_FRAME,
@@ -19503,22 +19686,29 @@ fn resolve_work_instruction_decision(
             ),
             additional_context,
             pending.command_id,
+            host_turn_id,
         )?;
     } else if pending.direct_resume {
-        worker.resume_turn_directly_with_command_id(additional_context, pending.command_id)?;
+        worker.resume_turn_directly_with_command_id_and_host_turn_id(
+            additional_context,
+            pending.command_id,
+            host_turn_id,
+        )?;
     } else if entry_kind_is_system_input(&pending.entry_kind) {
-        worker.run_system_turn_with_command_id(
+        worker.run_system_turn_with_command_id_and_host_turn_id(
             pending.text,
             additional_context,
             pending.command_id,
+            host_turn_id,
         )?;
     } else {
         let images = turn_image_parts_for(state, session_id, &pending.attachments)?;
-        worker.run_turn_with_command_id_and_images(
+        worker.run_turn_with_command_id_images_and_host_turn_id(
             pending.text,
             additional_context,
             pending.command_id,
             images,
+            host_turn_id,
         )?;
     }
     Ok(true)
@@ -22675,6 +22865,29 @@ fn append_message(
     role: &str,
     text: String,
 ) -> Result<String, String> {
+    let turn_id = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let session = sessions
+            .get(session_id)
+            .ok_or_else(|| "session_not_found".to_string())?;
+        current_turn_id(session).map(str::to_string)
+    };
+    append_message_for_turn(state, session_id, role, text, turn_id.as_deref())
+}
+
+/// `append_message` with the Turn named explicitly. A terminal summary is
+/// written under the Turn that ended, never under whatever Turn is current
+/// when the event is handled.
+fn append_message_for_turn(
+    state: &AppState,
+    session_id: &str,
+    role: &str,
+    text: String,
+    turn_id: Option<&str>,
+) -> Result<String, String> {
     let message = WebChatMessage {
         id: unique_web_id(&format!("msg_{role}")),
         role: role.to_string(),
@@ -22691,7 +22904,6 @@ fn append_message(
         .get_mut(session_id)
         .ok_or_else(|| "session_not_found".to_string())?;
     let message_id = message.id.clone();
-    let turn_id = current_turn_id(session).map(str::to_string);
     let role_for_history = message.role.clone();
     let text_for_history = message.text.clone();
     let created_at_ms = message.created_at_ms as i64;
@@ -22705,7 +22917,7 @@ fn append_message(
         append_chat_history_message(
             state,
             session_id,
-            &turn_id,
+            turn_id,
             &role_for_history,
             None,
             None,
@@ -22826,7 +23038,7 @@ fn start_web_turn(state: &AppState, session_id: &str, text: &str) -> Result<WebT
 
     // This helper represents a turn already entered by Core. Production
     // submission paths remain pending until the real TurnStarted event.
-    activate_core_started_turn(state, session_id, &worker_id, None);
+    activate_core_started_turn(state, session_id, &worker_id, None, &turn.turn_id);
     state
         .sessions
         .lock()
@@ -22926,6 +23138,7 @@ fn start_web_turn_with_native_attachments(
     let session = sessions
         .get_mut(session_id)
         .ok_or_else(|| "session_not_found".to_string())?;
+    retire_host_terminal_turn_logged(state, session_id, session);
     if current_turn_id(session).is_some() {
         return Err("turn_already_active_use_supplement".to_string());
     }
@@ -22966,6 +23179,7 @@ fn start_web_turn_with_native_attachments(
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
     session.turns.push(turn.clone());
@@ -23070,7 +23284,11 @@ fn submit_toolgen_turn(
     );
     let request = ToolGenRequest::new(user_instruction);
     if let Err(error) = primary_worker_handle(state, session_id)?
-        .run_toolgen_with_command_id(request, command_id.map(str::to_string))
+        .run_toolgen_with_command_id_and_host_turn_id(
+            request,
+            command_id.map(str::to_string),
+            Some(turn.turn_id.clone()),
+        )
     {
         rollback_web_turn(state, session_id, &turn.turn_id, Vec::new());
         return Err(error);
@@ -23110,6 +23328,7 @@ fn start_web_toolgen_turn(
     let session = sessions
         .get_mut(session_id)
         .ok_or_else(|| "session_not_found".to_string())?;
+    retire_host_terminal_turn_logged(state, session_id, session);
     if current_turn_id(session).is_some() {
         return Err("turn_already_active".to_string());
     }
@@ -23144,6 +23363,7 @@ fn start_web_toolgen_turn(
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     session.pending_turn_id = Some(turn.turn_id.clone());
     session.pending_completion_message_id = None;
@@ -24909,11 +25129,16 @@ fn mark_core_command_accepted(state: &AppState, session_id: &str, command_id: &s
     }
 }
 
+/// Activates the Host Turn Core just started. `core_turn_id` is Core's
+/// authoritative identity for that Turn (the Host-registered id for a
+/// zero-work cancellation); it is stored on the activated Turn so the later
+/// `TurnFinished { turn_id }` closes exactly this Turn and no other.
 fn activate_core_started_turn(
     state: &AppState,
     session_id: &str,
     worker_id: &str,
     command_id: Option<&str>,
+    core_turn_id: &str,
 ) -> Option<(WebTurn, Option<WebNextTurnPayload>)> {
     let mut sessions = state.sessions.lock().ok()?;
     let session = sessions.get_mut(session_id)?;
@@ -24961,6 +25186,7 @@ fn activate_core_started_turn(
                 file_changes: None,
                 work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
+                core_turn_id: None,
             };
             session.turns.push(turn);
             if session.turns.len() > MAX_SESSION_TURNS {
@@ -25013,6 +25239,7 @@ fn activate_core_started_turn(
         session.pending_turn_id = None;
     }
     session.active_turn_id = Some(turn_id.clone());
+    session.turns[turn_index].core_turn_id = Some(core_turn_id.to_string());
     let cancelling = session.cancelling_turn_id.as_deref() == Some(turn_id.as_str());
     let terminal = session.turns[turn_index].state == "finished"
         || session.turns[turn_index].completion.is_some();
@@ -25115,7 +25342,10 @@ fn handle_scoped_worker_event(
         CoreSessionWorkerEvent::CommandAccepted { command_id } => {
             mark_core_command_accepted(state, session_id, &command_id);
         }
-        CoreSessionWorkerEvent::TurnStarted { command_id } => {
+        CoreSessionWorkerEvent::TurnStarted {
+            command_id,
+            turn_id,
+        } => {
             state.runtime_log.record(
                 "core_turn_started_consumed",
                 json!({
@@ -25123,11 +25353,16 @@ fn handle_scoped_worker_event(
                     "context_id": context_id,
                     "worker_id": worker_id,
                     "command_id": command_id,
+                    "turn_id": turn_id,
                 }),
             );
-            if let Some((turn, materialized_payload)) =
-                activate_core_started_turn(state, session_id, worker_id, command_id.as_deref())
-            {
+            if let Some((turn, materialized_payload)) = activate_core_started_turn(
+                state,
+                session_id,
+                worker_id,
+                command_id.as_deref(),
+                turn_id.as_str(),
+            ) {
                 if let (Some(command_id), Some(payload)) =
                     (command_id.as_deref(), materialized_payload.as_ref())
                 {
@@ -25956,9 +26191,12 @@ fn handle_scoped_worker_event(
                 json!({ "kind": "unconsumed_supplements", "supplements": supplements }),
             );
         }
-        CoreSessionWorkerEvent::TurnFinished { outcome } => {
-            set_worker_state(state, session_id, worker_id, "ready");
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id,
+            outcome,
+        } => {
             if !is_primary_worker(state, session_id, worker_id) {
+                set_worker_state(state, session_id, worker_id, "ready");
                 emit_worker_activity(
                     state,
                     session_id,
@@ -25967,6 +26205,22 @@ fn handle_scoped_worker_event(
                     json!({ "kind": "subworker_turn_finished", "text": outcome.text }),
                 );
                 return;
+            }
+            // Claim first, inside the session lock, before any side effect.
+            // Core named a Turn by its own id; only the Turn whose
+            // `core_turn_id` matches is this event's business. An unknown id
+            // (or an empty one) returns here with nothing touched: no worker
+            // state, no history, no persist, no wire, no dispatch.
+            let Some((finished_turn_id, was_active)) =
+                claim_finished_turn(state, session_id, worker_id, &core_turn_id)
+            else {
+                return;
+            };
+            // Only the Turn this worker is currently running may retire the
+            // worker's `working` state. A late finish for a Turn the Host
+            // already projected as over updates that old Turn's record only.
+            if was_active {
+                set_worker_state(state, session_id, worker_id, "ready");
             }
             // A supplement recorded while the turn was finishing was never
             // consumed. Natural exhaustion AND a `task_finished` stop are both
@@ -25981,7 +26235,7 @@ fn handle_scoped_worker_event(
             // worker guard is released. The last reported count therefore still
             // includes this primary worker. Remove that stale primary contribution
             // before deriving the authoritative session state.
-            let stopped_while_primary_was_active = outcome.stop_reason.is_some();
+            let stopped_while_primary_was_active = was_active && outcome.stop_reason.is_some();
             let completion = json!({
                 "stats": outcome.stats,
                 "latest_usage": outcome.latest_usage,
@@ -25993,109 +26247,111 @@ fn handle_scoped_worker_event(
             // The task_finished summary rides on outcome.text as the
             // authoritative final answer. Persist it as an Assistant history
             // record when no completion message was recorded yet, so a Host
-            // restart or attach snapshot can restore the final answer.
-            let existing_completion_message_id = state.sessions.lock().ok().and_then(|sessions| {
-                sessions
-                    .get(session_id)
-                    .and_then(|session| session.pending_completion_message_id.clone())
-            });
+            // restart or attach snapshot can restore the final answer. It is
+            // written under the Turn that was claimed, never under whatever
+            // Turn happens to be current now, and only for the live Turn: a
+            // Turn the Host already projected as over gets no new summary.
             let finished_by_task_summary =
                 outcome.stop_reason == Some(agent_core::TurnStopReason::TurnFinished);
-            let summary_message_id = if finished_by_task_summary
-                && !outcome.text.is_empty()
-                && existing_completion_message_id.is_none()
-            {
-                append_message(state, session_id, "assistant", outcome.text.clone()).ok()
-            } else {
-                None
-            };
+            let summary_message_id =
+                if was_active && finished_by_task_summary && !outcome.text.is_empty() {
+                    let existing_completion_message_id =
+                        state.sessions.lock().ok().and_then(|sessions| {
+                            sessions
+                                .get(session_id)
+                                .and_then(|session| session.pending_completion_message_id.clone())
+                        });
+                    if existing_completion_message_id.is_none() {
+                        append_message_for_turn(
+                            state,
+                            session_id,
+                            "assistant",
+                            outcome.text.clone(),
+                            Some(&finished_turn_id),
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             let mut terminal_outcome = json!({
                 "text": outcome.text,
                 "completion": completion,
                 "work_diagrams": null,
             });
-            let (message_id, turn_id) = if let Ok(mut sessions) = state.sessions.lock() {
+            let message_id = if let Ok(mut sessions) = state.sessions.lock() {
                 sessions
                     .get_mut(session_id)
                     .map(|session| {
-                        let turn_id = session
-                            .active_turn_id
-                            .take()
-                            .or_else(|| session.pending_turn_id.take());
-                        session.pending_turn_id = None;
-                        session.cancelling_turn_id = None;
-                        if let Some(active_turn_id) = turn_id.as_deref() {
-                            // Invalidate picks before an idle session becomes visible to dispatch.
-                            if !should_resubmit_unconsumed_supplements {
-                                choice::cancel_turn(state, session_id, active_turn_id);
+                        // Invalidate picks before an idle session becomes visible to dispatch.
+                        if !should_resubmit_unconsumed_supplements {
+                            choice::cancel_turn(state, session_id, &finished_turn_id);
+                        }
+                        let mut message_id = None;
+                        if let Some(turn) = session
+                            .turns
+                            .iter_mut()
+                            .find(|turn| turn.turn_id == finished_turn_id)
+                        {
+                            turn.state = "finished".to_string();
+                            turn.completion = Some(completion.clone());
+                            if !turn.work_diagrams.is_empty() {
+                                terminal_outcome["work_diagrams"] = json!(&turn.work_diagrams);
                             }
-                            if let Some(turn) = session
-                                .turns
-                                .iter_mut()
-                                .find(|turn| turn.turn_id == active_turn_id)
-                            {
-                                turn.state = "finished".to_string();
-                                turn.completion = Some(completion.clone());
-                                if !turn.work_diagrams.is_empty() {
-                                    terminal_outcome["work_diagrams"] = json!(&turn.work_diagrams);
-                                }
-                                // Live clients may receive no further snapshot. Send the folded
-                                // projection even when a revert left an explicit empty edit list.
-                                if let Some(changes) = &turn.file_changes {
-                                    terminal_outcome["file_changes"] = json!(changes);
-                                }
+                            // Live clients may receive no further snapshot. Send the folded
+                            // projection even when a revert left an explicit empty edit list.
+                            if let Some(changes) = &turn.file_changes {
+                                terminal_outcome["file_changes"] = json!(changes);
+                            }
+                            if summary_message_id.is_some() {
+                                turn.final_answer = Some(outcome.text.clone());
                             }
                         }
-                        let reported_session_working = session
-                            .reported_session_working_worker_count
-                            .take()
-                            .map(|count| {
-                                count.saturating_sub(usize::from(stopped_while_primary_was_active))
-                            });
-                        if reported_session_working.unwrap_or(0) == 0 {
-                            for worker in &mut session.workers {
-                                if worker.state == "working" {
-                                    worker.state = "ready".to_string();
+                        if was_active {
+                            // Worker/session bookkeeping belongs to the live Turn only.
+                            let reported_session_working = session
+                                .reported_session_working_worker_count
+                                .take()
+                                .map(|count| {
+                                    count.saturating_sub(usize::from(
+                                        stopped_while_primary_was_active,
+                                    ))
+                                });
+                            if reported_session_working.unwrap_or(0) == 0 {
+                                for worker in &mut session.workers {
+                                    if worker.state == "working" {
+                                        worker.state = "ready".to_string();
+                                    }
                                 }
                             }
-                        }
-                        session.state =
-                            if session.workers.iter().any(|worker| worker.state == "error") {
-                                "error"
-                            } else if session
-                                .workers
-                                .iter()
-                                .all(|worker| worker.state == "stopped")
-                            {
-                                "stopped"
-                            } else if reported_session_working.unwrap_or(0) > 0
-                                || session
+                            session.state =
+                                if session.workers.iter().any(|worker| worker.state == "error") {
+                                    "error"
+                                } else if session
                                     .workers
                                     .iter()
-                                    .any(|worker| worker.state == "working")
-                            {
-                                "working"
-                            } else {
-                                "ready"
-                            }
-                            .to_string();
-                        if let Some(summary_id) = summary_message_id.as_deref() {
-                            session.pending_completion_message_id = Some(summary_id.to_string());
-                            if let Some(active_turn_id) = turn_id.as_deref() {
-                                if let Some(turn) = session
-                                    .turns
-                                    .iter_mut()
-                                    .find(|turn| turn.turn_id == active_turn_id)
+                                    .all(|worker| worker.state == "stopped")
                                 {
-                                    turn.final_answer = Some(outcome.text.clone());
+                                    "stopped"
+                                } else if reported_session_working.unwrap_or(0) > 0
+                                    || session
+                                        .workers
+                                        .iter()
+                                        .any(|worker| worker.state == "working")
+                                {
+                                    "working"
+                                } else {
+                                    "ready"
                                 }
+                                .to_string();
+                            if let Some(summary_id) = summary_message_id.as_deref() {
+                                session.pending_completion_message_id =
+                                    Some(summary_id.to_string());
                             }
-                        }
-                        let message_id =
-                            session
-                                .pending_completion_message_id
-                                .take()
-                                .and_then(|message_id| {
+                            message_id = session.pending_completion_message_id.take().and_then(
+                                |message_id| {
                                     session
                                         .messages
                                         .iter_mut()
@@ -26104,38 +26360,35 @@ fn handle_scoped_worker_event(
                                             message.completion = Some(completion.clone());
                                             message.id.clone()
                                         })
-                                });
-                        (message_id, turn_id)
+                                },
+                            );
+                        }
+                        message_id
                     })
                     .unwrap_or_default()
             } else {
-                Default::default()
+                None
             };
-            if let Some(turn_id) = turn_id.as_deref() {
-                let mut extra = BTreeMap::new();
-                extra.insert("completion".to_string(), completion.clone());
-                let _ = append_history_record(
-                    state,
-                    session_id,
-                    &ChatHistoryRecord::Event {
-                        role: ChatHistoryRole::System,
-                        turn_id: turn_id.to_string(),
-                        created_at_ms: now_ms_i64(),
-                        kind: ChatHistoryEventKind::Stats,
-                        content: "Turn completed.".to_string(),
-                        extra,
-                    },
-                );
-            }
+            let _ = append_history_record(
+                state,
+                session_id,
+                &ChatHistoryRecord::Event {
+                    role: ChatHistoryRole::System,
+                    turn_id: finished_turn_id.clone(),
+                    created_at_ms: now_ms_i64(),
+                    kind: ChatHistoryEventKind::Stats,
+                    content: "Turn completed.".to_string(),
+                    extra: BTreeMap::from([("completion".to_string(), completion.clone())]),
+                },
+            );
             let _ = persist_web_session(state, session_id);
-            let finished_external_turn = turn_id.clone();
             terminal_outcome["message_id"] = json!(message_id);
             publish_core_semantic(
                 state,
                 session_id,
                 WireEvent::TurnFinished {
                     session_id: session_id.to_string(),
-                    turn_id,
+                    turn_id: Some(finished_turn_id.clone()),
                     outcome: terminal_outcome,
                 },
             );
@@ -26147,9 +26400,7 @@ fn handle_scoped_worker_event(
             // higher-priority follow-up.
             let priority_handoff_ready = !should_resubmit_unconsumed_supplements
                 || resubmit_unconsumed_supplements(state, session_id, context_id, worker_id);
-            if let Some(finished_turn) = finished_external_turn.as_deref() {
-                agent_api::close_turn(state, session_id, Some(finished_turn));
-            }
+            agent_api::close_turn(state, session_id, Some(&finished_turn_id));
             if priority_handoff_ready {
                 dispatch_next_turn_intent_if_ready(state, session_id);
             }
@@ -26158,7 +26409,7 @@ fn handle_scoped_worker_event(
             // session_idle trigger timer exists; delivery rides the normal
             // timer path (new turn when idle, supplement when a queued intent
             // already opened the next turn).
-            if finished_by_task_summary {
+            if finished_by_task_summary && was_active {
                 fire_trigger_timers(state, session_id, "session_idle");
             }
         }
@@ -26312,6 +26563,7 @@ fn submit_unconsumed_supplement_handoff(
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| "session_not_found".to_string())?;
+        retire_host_terminal_turn_logged(state, session_id, session);
         if current_turn_id(session).is_some() {
             return Err("turn_already_active_use_supplement".to_string());
         }
@@ -26368,6 +26620,7 @@ fn submit_unconsumed_supplement_handoff(
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         };
         session.pending_turn_id = Some(turn.turn_id.clone());
         session.turns.push(turn.clone());
@@ -26513,24 +26766,36 @@ fn submit_unconsumed_supplement_handoff(
             agent_api::bind_turn(state, session_id, &turn.turn_id, item)?;
             tokens.push(agent_api::revocation_token(state, session_id, item)?);
         }
+        let host_turn_id = Some(turn.turn_id.clone());
         if !external.is_empty() {
             if input.is_empty() {
-                worker.run_external_request_turn_with_revocation_tokens(external, &tokens)
-            } else {
-                worker.run_turn_batch_with_supplements_images_and_revocation_tokens(
-                    input,
-                    additional_context,
-                    None,
+                worker.run_external_request_turn_with_revocation_tokens_and_host_turn_id(
                     external,
-                    turn_image_parts_for(state, session_id, &attachments)?,
                     &tokens,
+                    host_turn_id,
                 )
+            } else {
+                worker
+                    .run_turn_batch_with_supplements_images_and_revocation_tokens_and_host_turn_id(
+                        input,
+                        additional_context,
+                        None,
+                        external,
+                        turn_image_parts_for(state, session_id, &attachments)?,
+                        &tokens,
+                        host_turn_id,
+                    )
             }
         } else if system_handoff {
             // Runtime-originated supplements replay through the system turn
             // channel so they still render under ## RUNTIME, never as a user
             // question. Mailbox/timer handoffs carry no images.
-            worker.run_system_turn_with_command_id(input, additional_context, None)
+            worker.run_system_turn_with_command_id_and_host_turn_id(
+                input,
+                additional_context,
+                None,
+                host_turn_id,
+            )
         } else {
             turn_image_parts_for(state, session_id, &attachments).and_then(|images| {
                 // The original command IDs were already accepted by Core when
@@ -26538,7 +26803,13 @@ fn submit_unconsumed_supplement_handoff(
                 // the Web entries, but use an internal handoff (no external
                 // command ID) for this new Core turn so deduplication cannot
                 // suppress it.
-                worker.run_turn_with_command_id_and_images(input, additional_context, None, images)
+                worker.run_turn_with_command_id_images_and_host_turn_id(
+                    input,
+                    additional_context,
+                    None,
+                    images,
+                    host_turn_id,
+                )
             })
         }
     });

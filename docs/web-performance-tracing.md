@@ -80,7 +80,10 @@ Command stages:
 | `supplement_handle_start` | Host entered supplement handling. |
 | `supplement_active_turn_observed` / `supplement_no_active_turn` | Host's active-turn branch decision. |
 | `supplement_core_accepted` / `supplement_core_rejected_closed_turn` | Core accepted the supplement or reported that the turn had closed. |
-| `closed_turn_settle_*` | Closed-turn recovery drained pending worker events, finished, or timed out. |
+| `closed_turn_settle_*` | Closed-turn recovery drained pending worker events, finished, or timed out. `closed_turn_settle_skipped_finished_turn` means the Host already projects that Turn as finished/interrupted, so it skips the settle wait and does not let the late Core event reopen anything. |
+| `host_terminal_turn_retired` | A fresh Turn may start while Core is still winding down a Turn the Host already projects as finished/interrupted; carries the retired `turn_id`. Nothing is remembered for it: the late `TurnFinished` is attributed by the Core turn id it names, not by retirement order. |
+| `turn_finished_unmatched` | A Core `TurnFinished` named a Core turn id no Turn of this Agent carries (already settled, or a zero-work cancellation the Host registered without an id); carries `session_id`, `worker_id`, `core_turn_id`. The Host claims before any side effect: no worker/session state change, no history or metadata write, no wire event, no dispatch. |
+| `manual_supplement_closed_turn_refused` | A manual `turn_supplement` aimed at a Turn the Host already projects as finished/interrupted is refused with `supplement_turn_closed`; no new Turn is started and nothing is retried. |
 | `supplement_published` | Updated turn was persisted/published; includes append, publish, total, event, and user-entry measurements. |
 | `server_execute_handled` | Command handler returned; includes execution duration and success. |
 | `browser_turn_updated` | Matching command ID reached the browser's first authoritative `turn_updated`. |

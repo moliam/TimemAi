@@ -287,6 +287,11 @@ pub enum CoreSessionWorkerEvent {
     /// Hosts must not infer this state from history or command enqueueing.
     TurnStarted {
         command_id: Option<String>,
+        /// Core's authoritative turn identity (`TurnToken.turn_id`) for a
+        /// normal Turn; the Host-registered pending turn id for a zero-work
+        /// cancellation (Core allocates no token there). Empty only when the
+        /// Host supplied none (tests): the Host then fails closed.
+        turn_id: String,
     },
     /// Complete Core-owned lifecycle projection. Hosts may cache and deliver it,
     /// but must not rewrite it from worker/topic arrival order.
@@ -350,6 +355,8 @@ pub enum CoreSessionWorkerEvent {
         supplements: Vec<UnconsumedSupplement>,
     },
     TurnFinished {
+        /// Same identity as this Turn's `TurnStarted`/`TurnProjection`.
+        turn_id: String,
         outcome: TurnOutcome,
     },
     WorkerStopped,
@@ -367,11 +374,16 @@ enum CoreSessionWorkerCommand {
         system_input: bool,
         cancel_generation: u64,
         turn_images: Vec<agent_core::ModelImagePart>,
+        /// The Host's pending turn id for this command. Echoed only on a
+        /// zero-work cancellation's `TurnStarted`/`TurnFinished`; a normal
+        /// Turn always reports Core's own `TurnToken.turn_id` instead.
+        host_turn_id: Option<String>,
     },
     RunToolGen {
         request: ToolGenRequest,
         command_id: Option<String>,
         cancel_generation: u64,
+        host_turn_id: Option<String>,
     },
     Rename {
         display_name: String,
@@ -591,6 +603,64 @@ impl CoreCommandIdTracker {
     }
 }
 
+/// Closes the supplement mailbox and turns everything still queued into
+/// Host-owned handoff items: revoked external requests roll their command id
+/// back, accepted ones publish acceptance, and a pending manual context
+/// compress coalesces into one marker. Shared by the finishing turn
+/// (`close_supplements_for_host_handoff`) and by cancellation
+/// (`signal_turn_cancel`), which must return queued supplements to the Host
+/// at once while the worker thread may still be stuck in a model request.
+fn close_supplements_for_host_handoff_into(
+    supplement_mailbox: &Arc<Mutex<SupplementMailbox>>,
+    command_ids: &Arc<Mutex<CoreCommandIdTracker>>,
+    event_tx: &Sender<CoreSessionWorkerEvent>,
+    manual_compact_requested: &AtomicBool,
+) -> Vec<UnconsumedSupplement> {
+    let queued = supplement_mailbox
+        .lock()
+        .map(|mut mailbox| {
+            mailbox.accepting = false;
+            mailbox.resident_work_refresh = None;
+            std::mem::take(&mut mailbox.queue)
+        })
+        .unwrap_or_default();
+    let mut supplements = Vec::new();
+    let mut compact = manual_compact_requested.swap(false, Ordering::SeqCst);
+    for queued in queued {
+        if queued
+            .revoked
+            .as_ref()
+            .is_some_and(|token| token.is_revoked())
+        {
+            if let Some(command_id) = queued.command_id.as_deref() {
+                if let Ok(mut command_ids) = command_ids.lock() {
+                    command_ids.rollback(command_id);
+                }
+            }
+            continue;
+        }
+        if let Some(command_id) = queued.command_id.as_ref() {
+            publish_command_accepted(event_tx, command_ids, command_id.clone());
+        }
+        if queued.manual_context_compress {
+            compact = true;
+            continue;
+        }
+        supplements.push(UnconsumedSupplement::from(queued));
+    }
+    if compact {
+        supplements.push(UnconsumedSupplement {
+            text: String::new(),
+            additional_context: None,
+            command_id: None,
+            manual_context_compress: true,
+            system_input: false,
+            external_request_id: None,
+        });
+    }
+    supplements
+}
+
 fn publish_command_accepted(
     event_tx: &Sender<CoreSessionWorkerEvent>,
     command_ids: &Arc<Mutex<CoreCommandIdTracker>>,
@@ -605,6 +675,10 @@ fn publish_command_accepted(
 #[derive(Clone)]
 pub struct CoreSessionWorkerHandle {
     command_tx: Sender<CoreSessionWorkerCommand>,
+    /// Event channel clone: cancellation hands queued supplements back to the
+    /// Host immediately, even while the worker thread is still inside a model
+    /// request that ignores the cancel signal.
+    event_tx: Sender<CoreSessionWorkerEvent>,
     supplement_mailbox: Arc<Mutex<SupplementMailbox>>,
     command_ids: Arc<Mutex<CoreCommandIdTracker>>,
     cancel_requested: Arc<AtomicBool>,
@@ -634,7 +708,22 @@ impl CoreSessionWorkerHandle {
         additional_context: Option<String>,
         command_id: Option<String>,
     ) -> Result<(), String> {
-        self.run_turn_batch_with_supplements_kind(
+        self.resume_turn_directly_with_command_id_and_host_turn_id(
+            additional_context,
+            command_id,
+            None,
+        )
+    }
+
+    /// `resume_turn_directly_with_command_id` naming the Host's pending turn
+    /// id (see `run_turn_with_command_id_images_and_host_turn_id`).
+    pub fn resume_turn_directly_with_command_id_and_host_turn_id(
+        &self,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
             String::new(),
             additional_context,
             command_id,
@@ -642,6 +731,9 @@ impl CoreSessionWorkerHandle {
             true,
             false,
             Vec::new(),
+            &[],
+            false,
+            host_turn_id,
         )
     }
 
@@ -664,22 +756,81 @@ impl CoreSessionWorkerHandle {
         command_id: Option<String>,
         images: Vec<agent_core::ModelImagePart>,
     ) -> Result<(), String> {
-        if images.is_empty() {
-            return self.run_turn_batch_with_command_ids(
-                input,
-                additional_context,
-                command_id,
-                Vec::new(),
-            );
-        }
-        self.run_turn_batch_with_supplements_kind(
+        self.run_turn_with_command_id_images_and_host_turn_id(
+            input,
+            additional_context,
+            command_id,
+            images,
+            None,
+        )
+    }
+
+    /// `run_turn_with_command_id_and_images` plus the Host's pending turn
+    /// id. Core reports it back only on a zero-work cancellation; a normal
+    /// Turn's events carry Core's own `TurnToken.turn_id`.
+    pub fn run_turn_with_command_id_images_and_host_turn_id(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        images: Vec<agent_core::ModelImagePart>,
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_host_turn_id(
             input,
             additional_context,
             command_id,
             Vec::new(),
+            images,
+            host_turn_id,
+        )
+    }
+
+    /// Batch form of `run_turn_with_command_id_images_and_host_turn_id` for
+    /// the Host's unconsumed-supplement handoff.
+    pub fn run_turn_batch_with_supplements_images_and_host_turn_id(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        supplements: Vec<(agent_core::UserSupplement, Option<String>)>,
+        images: Vec<agent_core::ModelImagePart>,
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
+            input,
+            additional_context,
+            command_id,
+            supplements,
             false,
             false,
             images,
+            &[],
+            false,
+            host_turn_id,
+        )
+    }
+
+    fn run_turn_batch_with_supplements_kind_and_host_turn_id(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        supplements: Vec<(agent_core::UserSupplement, Option<String>)>,
+        turn_images: Vec<agent_core::ModelImagePart>,
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
+            input,
+            additional_context,
+            command_id,
+            supplements,
+            false,
+            false,
+            turn_images,
+            &[],
+            false,
+            host_turn_id,
         )
     }
 
@@ -755,6 +906,31 @@ impl CoreSessionWorkerHandle {
         images: Vec<agent_core::ModelImagePart>,
         revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
     ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_images_and_revocation_tokens_and_host_turn_id(
+            input,
+            additional_context,
+            command_id,
+            supplements,
+            images,
+            revocation_tokens,
+            None,
+        )
+    }
+
+    /// `run_turn_batch_with_supplements_images_and_revocation_tokens` naming
+    /// the Host's pending turn id (see
+    /// `run_turn_with_command_id_images_and_host_turn_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_turn_batch_with_supplements_images_and_revocation_tokens_and_host_turn_id(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        supplements: Vec<(agent_core::UserSupplement, Option<String>)>,
+        images: Vec<agent_core::ModelImagePart>,
+        revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
         self.run_turn_batch_with_supplements_kind_and_tokens(
             input,
             additional_context,
@@ -765,6 +941,7 @@ impl CoreSessionWorkerHandle {
             images,
             revocation_tokens,
             true,
+            host_turn_id,
         )
     }
 
@@ -800,6 +977,21 @@ impl CoreSessionWorkerHandle {
         requests: Vec<(agent_core::UserSupplement, Option<String>)>,
         revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
     ) -> Result<(), String> {
+        self.run_external_request_turn_with_revocation_tokens_and_host_turn_id(
+            requests,
+            revocation_tokens,
+            None,
+        )
+    }
+
+    /// `run_external_request_turn_with_revocation_tokens` naming the Host's
+    /// pending turn id (see `run_turn_with_command_id_images_and_host_turn_id`).
+    pub fn run_external_request_turn_with_revocation_tokens_and_host_turn_id(
+        &self,
+        requests: Vec<(agent_core::UserSupplement, Option<String>)>,
+        revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
         self.run_turn_batch_with_supplements_kind_and_tokens(
             agent_core::EXTERNAL_REQUEST_TURN_INPUT.to_string(),
             None,
@@ -810,6 +1002,7 @@ impl CoreSessionWorkerHandle {
             Vec::new(),
             revocation_tokens,
             true,
+            host_turn_id,
         )
     }
 
@@ -822,7 +1015,24 @@ impl CoreSessionWorkerHandle {
         additional_context: Option<String>,
         command_id: Option<String>,
     ) -> Result<(), String> {
-        self.run_turn_batch_with_supplements_kind(
+        self.run_system_turn_with_command_id_and_host_turn_id(
+            input,
+            additional_context,
+            command_id,
+            None,
+        )
+    }
+
+    /// `run_system_turn_with_command_id` naming the Host's pending turn id
+    /// (see `run_turn_with_command_id_images_and_host_turn_id`).
+    pub fn run_system_turn_with_command_id_and_host_turn_id(
+        &self,
+        input: impl Into<String>,
+        additional_context: Option<String>,
+        command_id: Option<String>,
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_turn_batch_with_supplements_kind_and_tokens(
             input,
             additional_context,
             command_id,
@@ -830,6 +1040,9 @@ impl CoreSessionWorkerHandle {
             false,
             true,
             Vec::new(),
+            &[],
+            false,
+            host_turn_id,
         )
     }
 
@@ -853,6 +1066,7 @@ impl CoreSessionWorkerHandle {
             turn_images,
             &[],
             false,
+            None,
         )
     }
 
@@ -871,6 +1085,7 @@ impl CoreSessionWorkerHandle {
         turn_images: Vec<agent_core::ModelImagePart>,
         revocation_tokens: &[(String, agent_core::ExternalRequestRevocation)],
         require_tokens: bool,
+        host_turn_id: Option<String>,
     ) -> Result<(), String> {
         if require_tokens {
             if let Some(key) = supplements.iter().find_map(|(supplement, _)| {
@@ -960,6 +1175,7 @@ impl CoreSessionWorkerHandle {
                 system_input,
                 cancel_generation,
                 turn_images,
+                host_turn_id,
             })
             .map_err(|_| "core_session_worker_stopped".to_string());
         if result.is_err() {
@@ -977,10 +1193,30 @@ impl CoreSessionWorkerHandle {
         self.run_toolgen_with_command_id(request, None)
     }
 
+    /// `run_toolgen_with_command_id` naming the Host's pending turn id, so a
+    /// zero-work cancellation can report that id back to the Host.
+    pub fn run_toolgen_with_command_id_and_host_turn_id(
+        &self,
+        request: ToolGenRequest,
+        command_id: Option<String>,
+        host_turn_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_toolgen_with_command_ids(request, command_id, host_turn_id)
+    }
+
     pub fn run_toolgen_with_command_id(
         &self,
         request: ToolGenRequest,
         command_id: Option<String>,
+    ) -> Result<(), String> {
+        self.run_toolgen_with_command_ids(request, command_id, None)
+    }
+
+    fn run_toolgen_with_command_ids(
+        &self,
+        request: ToolGenRequest,
+        command_id: Option<String>,
+        host_turn_id: Option<String>,
     ) -> Result<(), String> {
         if self.shutdown_requested.load(Ordering::SeqCst) {
             return Err("core_session_worker_stopped".to_string());
@@ -1002,6 +1238,7 @@ impl CoreSessionWorkerHandle {
                 request,
                 command_id: command_id.clone(),
                 cancel_generation,
+                host_turn_id,
             })
             .map_err(|_| "core_session_worker_stopped".to_string());
         if result.is_err() {
@@ -1313,6 +1550,23 @@ impl CoreSessionWorkerHandle {
     fn signal_turn_cancel(&self) {
         self.cancel_generation.fetch_add(1, Ordering::SeqCst);
         self.cancel_requested.store(true, Ordering::SeqCst);
+        // Cancellation closes this Turn's supplement entrance at once: a model
+        // request that never returns must not keep accepting input into a Turn
+        // the Host already projects as over. Supplements accepted before the
+        // cancel are handed back to the Host now (the same handoff a finishing
+        // turn performs), so the worker's late unwind finds nothing to sweep
+        // and the next Turn reopens the mailbox from empty.
+        let supplements = close_supplements_for_host_handoff_into(
+            &self.supplement_mailbox,
+            &self.command_ids,
+            &self.event_tx,
+            &self.manual_compact_requested,
+        );
+        if !supplements.is_empty() {
+            let _ = self
+                .event_tx
+                .send(CoreSessionWorkerEvent::UnconsumedSupplements { supplements });
+        }
     }
 
     pub fn reply_to_request(&self, reply: TopicReply) -> Result<(), String> {
@@ -2326,6 +2580,7 @@ impl CoreSessionWorker {
             core.background_resource_cancel_callback(worker_config.identity.session_id.clone());
         let handle = CoreSessionWorkerHandle {
             command_tx,
+            event_tx: event_tx.clone(),
             supplement_mailbox: Arc::clone(&supplement_mailbox),
             cancel_requested: Arc::clone(&cancel_requested),
             manual_compact_requested: Arc::clone(&manual_compact_requested),
@@ -2389,6 +2644,8 @@ impl CoreSessionWorker {
                 interaction_profile: None,
                 pending_debug_reasoning: None,
                 pending_prompt_composition: None,
+                active_core_turn_id: None,
+                starting_command_id: None,
             };
 
             let context_id = identity.context_id.clone();
@@ -2464,6 +2721,7 @@ impl CoreSessionWorker {
                         mut system_input,
                         cancel_generation: command_generation,
                         turn_images,
+                        host_turn_id,
                     } => {
                         if command_generation < cancel_generation.load(Ordering::SeqCst) {
                             if let Some(command_id) = command_id.as_ref() {
@@ -2481,18 +2739,27 @@ impl CoreSessionWorker {
                             // The Host has already recorded a pending turn before enqueueing
                             // this command. Complete a zero-work cancellation lifecycle so the
                             // pending turn cannot remain visually working until a UI timeout.
+                            // No token is allocated for zero work: Core reports the
+                            // Host-registered pending id as the authoritative "that Turn was
+                            // cancelled" (empty when the Host supplied none).
                             let _ = event_tx.send(CoreSessionWorkerEvent::TurnStarted {
                                 command_id: command_id.clone(),
+                                turn_id: host_turn_id.clone().unwrap_or_default(),
                             });
                             let outcome = TurnOutcome::stopped(
                                 "",
                                 TurnStopSummary::cancelled_by_user().into_stopped_turn(),
                                 Duration::ZERO,
                             );
-                            let _ = event_tx.send(CoreSessionWorkerEvent::TurnFinished { outcome });
+                            let _ = event_tx.send(CoreSessionWorkerEvent::TurnFinished {
+                                turn_id: host_turn_id.unwrap_or_default(),
+                                outcome,
+                            });
                             continue;
                         }
                         cancel_requested.store(false, Ordering::SeqCst);
+                        ui.active_core_turn_id = None;
+                        ui.starting_command_id = command_id.clone();
                         if !initial_supplements.is_empty() {
                             if let Ok(mut mailbox) = ui.supplement_mailbox.lock() {
                                 mailbox.queue.extend(initial_supplements);
@@ -2503,10 +2770,10 @@ impl CoreSessionWorker {
                         }
                         let outcome = {
                             let working = runtime.begin_worker_turn(&identity.session_id);
-                            let _ = event_tx.send(CoreSessionWorkerEvent::TurnStarted {
-                                command_id: command_id.clone(),
-                            });
                             ui.current_turn_active = Some(working.active_handle());
+                            // `TurnStarted` is published from the first `Active`
+                            // projection with Core's own turn id (see
+                            // `WorkerTurnUi::on_turn_projection`).
                             let outcome = loop {
                                 let mut turn_failover = model_service_failover.clone();
                                 let main_outcome = if direct_resume {
@@ -2575,7 +2842,14 @@ impl CoreSessionWorker {
                                     // A structured stop is a hard boundary. Web-style turn UIs
                                     // also treat a visible final answer as a boundary so a late
                                     // supplement cannot create a second answer in the same turn.
-                                    let supplements = ui.close_supplements_for_host_handoff();
+                                    // A cancelled turn handed its queued supplements back when
+                                    // the cancel was signalled; whatever is queued now belongs
+                                    // to a later turn and must stay there.
+                                    let supplements = if ui.is_cancel_requested() {
+                                        Vec::new()
+                                    } else {
+                                        ui.close_supplements_for_host_handoff()
+                                    };
                                     if !supplements.is_empty() {
                                         let _ = event_tx.send(
                                             CoreSessionWorkerEvent::UnconsumedSupplements {
@@ -2614,12 +2888,15 @@ impl CoreSessionWorker {
                             outcome
                         };
                         has_running_shell_jobs = !outcome.running_jobs.is_empty();
-                        let _ = event_tx.send(CoreSessionWorkerEvent::TurnFinished { outcome });
+                        let turn_id = ui.active_core_turn_id.take().unwrap_or_default();
+                        let _ = event_tx
+                            .send(CoreSessionWorkerEvent::TurnFinished { turn_id, outcome });
                     }
                     CoreSessionWorkerCommand::RunToolGen {
                         request,
                         command_id,
                         cancel_generation: command_generation,
+                        host_turn_id,
                     } => {
                         if command_generation < cancel_generation.load(Ordering::SeqCst) {
                             if let Some(command_id) = command_id.as_ref() {
@@ -2631,13 +2908,17 @@ impl CoreSessionWorker {
                             }
                             let _ = event_tx.send(CoreSessionWorkerEvent::TurnStarted {
                                 command_id: command_id.clone(),
+                                turn_id: host_turn_id.clone().unwrap_or_default(),
                             });
                             let outcome = TurnOutcome::stopped(
                                 "",
                                 TurnStopSummary::cancelled_by_user().into_stopped_turn(),
                                 Duration::ZERO,
                             );
-                            let _ = event_tx.send(CoreSessionWorkerEvent::TurnFinished { outcome });
+                            let _ = event_tx.send(CoreSessionWorkerEvent::TurnFinished {
+                                turn_id: host_turn_id.unwrap_or_default(),
+                                outcome,
+                            });
                             continue;
                         }
                         cancel_requested.store(false, Ordering::SeqCst);
@@ -2645,9 +2926,8 @@ impl CoreSessionWorker {
                             publish_command_accepted(&event_tx, &command_ids, command_id.clone());
                         }
                         let working = runtime.begin_worker_turn(&identity.session_id);
-                        let _ = event_tx.send(CoreSessionWorkerEvent::TurnStarted {
-                            command_id: command_id.clone(),
-                        });
+                        ui.active_core_turn_id = None;
+                        ui.starting_command_id = command_id.clone();
                         ui.current_turn_active = Some(working.active_handle());
                         let toolgen_runner = ToolGenRunner {
                             core: &mut core,
@@ -2684,7 +2964,9 @@ impl CoreSessionWorker {
                         ui.current_turn_active = None;
                         drop(working);
                         has_running_shell_jobs = !outcome.running_jobs.is_empty();
-                        let _ = event_tx.send(CoreSessionWorkerEvent::TurnFinished { outcome });
+                        let turn_id = ui.active_core_turn_id.take().unwrap_or_default();
+                        let _ = event_tx
+                            .send(CoreSessionWorkerEvent::TurnFinished { turn_id, outcome });
                     }
                     CoreSessionWorkerCommand::Rename {
                         display_name,
@@ -2958,6 +3240,15 @@ struct WorkerTurnUi {
     /// Prompt composition measured for the request in flight; carried on the
     /// matching `ModelResponse` so the Host can anchor it to exact usage.
     pending_prompt_composition: Option<agent_core::PromptCompositionBreakdown>,
+    /// The `TurnToken.turn_id` Core allocated for the Turn now running, taken
+    /// from the Turn's first `Active` projection. It is the identity reported
+    /// on `TurnStarted`/`TurnFinished` so the Host closes exactly the Turn
+    /// Core finished; a zero-work cancellation never reaches a projection and
+    /// reports the Host-registered pending id instead.
+    active_core_turn_id: Option<String>,
+    /// The `command_id` of the command that started the Turn now running; it
+    /// rides the `TurnStarted` published from the first `Active` projection.
+    starting_command_id: Option<String>,
 }
 
 fn toolgen_completion_instruction(protocol: ResponseProtocolKind) -> &'static str {
@@ -3029,7 +3320,13 @@ impl<M: ModelClient> ToolGenRunner<'_, M> {
                 model_client,
             );
             if current.stop_summary.is_some() || !ui.continue_supplements_after_final_answer {
-                let supplements = ui.close_supplements_for_host_handoff();
+                // Same rule as a normal turn: a cancelled run already returned
+                // its queued supplements at the cancel signal.
+                let supplements = if ui.is_cancel_requested() {
+                    Vec::new()
+                } else {
+                    ui.close_supplements_for_host_handoff()
+                };
                 if !supplements.is_empty() {
                     let _ = ui
                         .event_tx
@@ -3404,6 +3701,18 @@ impl TurnUi for WorkerTurnUi {
     }
 
     fn on_turn_projection(&mut self, projection: &agent_core::TurnProjection) {
+        if let agent_core::TurnProjection::Active(active) = projection {
+            // The token is allocated before the first model request; publish
+            // the authoritative start here (once per Turn) instead of letting
+            // the worker loop guess an id before Core has one.
+            if self.active_core_turn_id.is_none() {
+                self.active_core_turn_id = Some(active.token.turn_id.clone());
+                let _ = self.event_tx.send(CoreSessionWorkerEvent::TurnStarted {
+                    command_id: self.starting_command_id.take(),
+                    turn_id: active.token.turn_id.clone(),
+                });
+            }
+        }
         let _ = self
             .event_tx
             .send(CoreSessionWorkerEvent::TurnProjection(projection.clone()));
@@ -3999,50 +4308,12 @@ impl WorkerTurnUi {
 
     fn close_supplements_for_host_handoff(&mut self) -> Vec<UnconsumedSupplement> {
         self.supplement_dispatch_timeout = None;
-        let queued = self
-            .supplement_mailbox
-            .lock()
-            .map(|mut mailbox| {
-                mailbox.accepting = false;
-                mailbox.resident_work_refresh = None;
-                std::mem::take(&mut mailbox.queue)
-            })
-            .unwrap_or_default();
-        let mut supplements = Vec::new();
-        let mut compact = self.manual_compact_requested.swap(false, Ordering::SeqCst);
-        for queued in queued {
-            if queued
-                .revoked
-                .as_ref()
-                .is_some_and(|token| token.is_revoked())
-            {
-                if let Some(command_id) = queued.command_id.as_deref() {
-                    if let Ok(mut command_ids) = self.command_ids.lock() {
-                        command_ids.rollback(command_id);
-                    }
-                }
-                continue;
-            }
-            if let Some(command_id) = queued.command_id.as_ref() {
-                publish_command_accepted(&self.event_tx, &self.command_ids, command_id.clone());
-            }
-            if queued.manual_context_compress {
-                compact = true;
-                continue;
-            }
-            supplements.push(UnconsumedSupplement::from(queued));
-        }
-        if compact {
-            supplements.push(UnconsumedSupplement {
-                text: String::new(),
-                additional_context: None,
-                command_id: None,
-                manual_context_compress: true,
-                system_input: false,
-                external_request_id: None,
-            });
-        }
-        supplements
+        close_supplements_for_host_handoff_into(
+            &self.supplement_mailbox,
+            &self.command_ids,
+            &self.event_tx,
+            &self.manual_compact_requested,
+        )
     }
 
     fn begin_toolgen_run(&mut self, tool_count: usize) {

@@ -515,6 +515,7 @@ async fn a_staged_row_keeps_its_bytes_when_a_closed_busy_turn_falls_back() {
             file_changes: None,
             work_diagrams: Default::default(),
             file_change_state: Default::default(),
+            core_turn_id: None,
         });
     }
     let permit = Access {

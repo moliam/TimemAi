@@ -711,6 +711,7 @@ fn turn_finished_delivers_net_file_changes_without_an_intervening_snapshot() {
             &state,
             "session_a",
             CoreSessionWorkerEvent::TurnFinished {
+                turn_id: core_turn_id_of_current(&state, "session_a"),
                 outcome: turn_finished_outcome("done", true),
             },
         );
@@ -792,6 +793,7 @@ fn snapshot_trimming_keeps_the_turn_file_change_summary() {
         file_changes: state.summary_if_any(),
         work_diagrams: WorkDiagrams::default(),
         file_change_state: state,
+        core_turn_id: None,
     };
 
     let slim = slim_restored_turn_for_snapshot(&turn);
@@ -870,6 +872,7 @@ fn snapshot_transport_trim_keeps_duplicated_ledger_and_huge_diffs_out_of_hello()
         file_changes: Some(file_changes),
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     let state = routing_test_state();
     {
@@ -2157,6 +2160,7 @@ fn accepted_targeted_cancel_is_serialized_until_the_target_turn_finishes() {
         &worker_id,
         CoreSessionWorkerEvent::TurnStarted {
             command_id: Some("submit-cancelling".to_string()),
+            turn_id: "submit-cancelling".to_string(),
         },
     );
 
@@ -2240,6 +2244,7 @@ fn late_core_working_events_cannot_revive_an_accepted_cancellation() {
         &worker_id,
         CoreSessionWorkerEvent::TurnStarted {
             command_id: Some(command_id.to_string()),
+            turn_id: command_id.to_string(),
         },
     );
     handle_scoped_worker_event(
@@ -2370,6 +2375,7 @@ fn core_turn_started_immediately_publishes_authoritative_live_state() {
         &worker_id,
         CoreSessionWorkerEvent::TurnStarted {
             command_id: Some(command_id.to_string()),
+            turn_id: command_id.to_string(),
         },
     );
 
@@ -2451,6 +2457,7 @@ fn unmatched_core_turn_started_does_not_activate_an_unrelated_pending_intent() {
         &worker_id,
         CoreSessionWorkerEvent::TurnStarted {
             command_id: Some("different_command".to_string()),
+            turn_id: "different_command".to_string(),
         },
     );
 
@@ -2488,6 +2495,7 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         },
         WebTurn {
             preview: None,
@@ -2505,6 +2513,7 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         },
     ];
 
@@ -2537,6 +2546,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     let unfinished = WebTurn {
         preview: None,
@@ -2554,6 +2564,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     let mut turns = vec![unfinished, terminal];
 
@@ -2578,6 +2589,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     }];
     mark_restored_interrupted_turn(
         &mut ready_turns,
@@ -2658,6 +2670,7 @@ fn interrupted_session_persists_without_an_active_or_pending_turn() {
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     });
 
     let stored = stored_session_from_web_session(&state, &session);
@@ -2898,10 +2911,13 @@ fn stale_turn_started_without_command_id_cannot_revive_an_interrupted_session() 
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         });
     }
 
-    assert!(activate_core_started_turn(&state, session_id, &worker_id, None).is_none());
+    assert!(
+        activate_core_started_turn(&state, session_id, &worker_id, None, "core_none").is_none()
+    );
     let sessions = state.sessions.lock().unwrap();
     assert_eq!(sessions[session_id].state, "interrupted");
     assert_eq!(
@@ -2927,6 +2943,7 @@ fn stale_started_event_is_isolated_to_its_session() {
         "session_a",
         &worker_a,
         Some("stale_before_restart"),
+        "core_stale_before_restart",
     )
     .is_none());
     let sessions = state.sessions.lock().unwrap();
@@ -2975,13 +2992,18 @@ fn stale_turn_started_cannot_revive_an_interrupted_turn_but_new_pending_turn_can
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         });
     }
 
-    assert!(
-        activate_core_started_turn(&state, session_id, &worker_id, Some(stale_command_id),)
-            .is_none()
-    );
+    assert!(activate_core_started_turn(
+        &state,
+        session_id,
+        &worker_id,
+        Some(stale_command_id),
+        "core_stale",
+    )
+    .is_none());
     {
         let sessions = state.sessions.lock().unwrap();
         assert_eq!(sessions[session_id].state, "interrupted");
@@ -2998,9 +3020,14 @@ fn stale_turn_started_cannot_revive_an_interrupted_turn_but_new_pending_turn_can
         Some("new_after_restart"),
     )
     .unwrap();
-    let started =
-        activate_core_started_turn(&state, session_id, &worker_id, Some("new_after_restart"))
-            .expect("a registered new pending command may start");
+    let started = activate_core_started_turn(
+        &state,
+        session_id,
+        &worker_id,
+        Some("new_after_restart"),
+        "core_new",
+    )
+    .expect("a registered new pending command may start");
     assert_eq!(started.0.turn_id, new_turn.turn_id);
     assert_eq!(started.0.state, "working");
     let sessions = state.sessions.lock().unwrap();
@@ -6105,6 +6132,7 @@ fn session_runtime_update_is_allowed_during_an_active_turn() {
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         });
     }
 
@@ -6175,6 +6203,7 @@ fn session_api_key_update_is_rejected_during_an_active_turn() {
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     });
     drop(sessions);
     let error = update_session_api_key(&state, "session_a", "new-secret".to_string()).unwrap_err();
@@ -13460,6 +13489,25 @@ fn handle_worker_event(state: &AppState, session_id: &str, event: CoreSessionWor
     );
 }
 
+/// `turn_id` for a synthetic `CoreSessionWorkerEvent::TurnFinished` in tests:
+/// the Core id the Host stored on `session_id`'s current turn when the
+/// matching `TurnStarted` was handled (Core's own id in production).
+fn core_turn_id_of_current(state: &AppState, session_id: &str) -> String {
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[session_id];
+    let current = session
+        .active_turn_id
+        .as_deref()
+        .or(session.pending_turn_id.as_deref())
+        .expect("a current turn exists");
+    session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == current)
+        .and_then(|turn| turn.core_turn_id.clone())
+        .unwrap_or_else(|| current.to_string())
+}
+
 fn drain_wire_events(receiver: &mut broadcast::Receiver<WireEvent>) -> Vec<WireEvent> {
     let mut events = Vec::new();
     loop {
@@ -13837,6 +13885,7 @@ fn barrier_synchronized_sessions_keep_request_action_final_and_completion_scoped
                     &state,
                     &session_id,
                     CoreSessionWorkerEvent::TurnFinished {
+                        turn_id: core_turn_id_of_current(&state, &session_id),
                         outcome: TurnOutcome::final_response(
                             format!("final-{ordinal}"),
                             UsageStats::zero(),
@@ -13941,6 +13990,7 @@ fn one_session_aggregates_primary_and_subworker_state_without_cross_finishing() 
         &sub_context_id,
         &sub_worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
             outcome: agent_core::TurnOutcome::final_response(
                 "subtask done",
                 agent_core::UsageStats::zero(),
@@ -14028,6 +14078,7 @@ fn primary_turn_finish_clears_stale_working_workers_and_session_spinner() {
         &primary_context_id,
         &primary_worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
             outcome: agent_core::TurnOutcome::final_response(
                 "primary done",
                 agent_core::UsageStats::zero(),
@@ -14108,6 +14159,7 @@ fn failed_unconsumed_handoff_preserves_final_answer_and_pending_supplement() {
         &context_id,
         &worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
             outcome: TurnOutcome::final_response(
                 "final_answer1",
                 UsageStats::zero(),
@@ -14208,7 +14260,10 @@ fn task_finished_handoff_failure_keeps_unconsumed_supplement_in_memory() {
         session_id,
         &context_id,
         &worker_id,
-        CoreSessionWorkerEvent::TurnFinished { outcome },
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
+            outcome,
+        },
     );
 
     let sessions = state.sessions.lock().unwrap();
@@ -14316,6 +14371,7 @@ fn normal_completion_hands_unconsumed_supplement_off_before_ordinary_queue() {
         &context_id,
         &worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, &session_id),
             outcome: TurnOutcome::final_response(
                 "done",
                 UsageStats::zero(),
@@ -14367,6 +14423,7 @@ fn normal_completion_hands_unconsumed_supplement_off_before_ordinary_queue() {
 fn stopped_primary_turn_preserves_unconsumed_supplements_without_resubmitting() {
     let state = routing_test_state();
     let session_id = "session_a";
+    let stopped = start_web_turn(&state, session_id, "cancelled task").unwrap();
     let supplements = vec![
         timem_session::UnconsumedSupplement {
             manual_context_compress: false,
@@ -14426,16 +14483,25 @@ fn stopped_primary_turn_preserves_unconsumed_supplements_without_resubmitting() 
             },
         )),
     );
+    let stopped_core_id = core_turn_id_of_current(&state, session_id);
+    assert_eq!(stopped_core_id, stopped.turn_id);
     handle_worker_event(
         &state,
         session_id,
-        CoreSessionWorkerEvent::TurnFinished { outcome },
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: stopped_core_id,
+            outcome,
+        },
     );
 
     let sessions = state.sessions.lock().unwrap();
     let session = sessions.get(session_id).unwrap();
     assert_eq!(session.pending_unconsumed_supplements, supplements);
     assert_eq!(session.turns.len(), turns_before);
+    assert!(
+        session.active_turn_id.is_none(),
+        "the stopped turn is closed"
+    );
     assert_eq!(session.message_queue.len(), 1);
     assert_eq!(
         session.message_queue.projection().items[0].command_id,
@@ -14503,7 +14569,10 @@ fn stopped_primary_turn_removes_its_stale_reported_working_count() {
         session_id,
         &primary_context_id,
         &primary_worker_id,
-        CoreSessionWorkerEvent::TurnFinished { outcome },
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
+            outcome,
+        },
     );
 
     let sessions = state.sessions.lock().unwrap();
@@ -14587,7 +14656,10 @@ fn stopped_primary_turn_preserves_a_reported_active_subworker() {
         session_id,
         &primary_context_id,
         &primary_worker_id,
-        CoreSessionWorkerEvent::TurnFinished { outcome },
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
+            outcome,
+        },
     );
 
     let sessions = state.sessions.lock().unwrap();
@@ -14683,6 +14755,7 @@ fn primary_turn_finish_preserves_explicitly_reported_active_subworker() {
         &primary_context_id,
         &primary_worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
             outcome: agent_core::TurnOutcome::final_response(
                 "primary done",
                 agent_core::UsageStats::zero(),
@@ -14765,6 +14838,7 @@ fn primary_turn_finish_ignores_other_sessions_global_worker_count() {
         &primary_context_id,
         &primary_worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
             outcome: agent_core::TurnOutcome::final_response(
                 "primary done",
                 agent_core::UsageStats::zero(),
@@ -15623,6 +15697,7 @@ fn concurrent_cancel_supplement_and_final_are_isolated_by_session() {
                 &context_id,
                 &worker_id,
                 CoreSessionWorkerEvent::TurnFinished {
+                    turn_id: core_turn_id_of_current(&state, &session_id),
                     outcome: TurnOutcome::final_response(
                         "only session C sees this",
                         UsageStats::zero(),
@@ -15756,6 +15831,7 @@ fn eight_working_sessions_keep_mixed_cancel_supplement_final_and_request_scoped(
                             &context_id,
                             &worker_id,
                             CoreSessionWorkerEvent::TurnFinished {
+                                turn_id: core_turn_id_of_current(&state, &session_id),
                                 outcome: TurnOutcome::final_response(
                                     answer,
                                     UsageStats::zero(),
@@ -16391,6 +16467,7 @@ fn turn_completion_stats_are_attached_to_the_matching_final_answer() {
         &state,
         "session_a",
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, "session_a"),
             outcome: TurnOutcome::final_response(
                 "final answer",
                 UsageStats {
@@ -17580,7 +17657,8 @@ fn message_queue_commands_return_authoritative_projection_and_started_confirms_r
     }
 
     assert!(
-        activate_core_started_turn(&state, &session_id, &worker_id, Some("queue-b"),).is_none()
+        activate_core_started_turn(&state, &session_id, &worker_id, Some("queue-b"), "core_b")
+            .is_none()
     );
     assert_eq!(
         state.sessions.lock().unwrap()[&session_id]
@@ -17590,7 +17668,7 @@ fn message_queue_commands_return_authoritative_projection_and_started_confirms_r
     );
 
     let (started, payload) =
-        activate_core_started_turn(&state, &session_id, &worker_id, Some("queue-a"))
+        activate_core_started_turn(&state, &session_id, &worker_id, Some("queue-a"), "core_a")
             .expect("matching Core TurnStarted materializes the queued turn");
     assert_eq!(payload.unwrap().text, "A edited");
     assert_eq!(
@@ -17983,6 +18061,7 @@ fn background_exit_event_is_appended_to_its_original_turn() {
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         });
         session.active_turn_id = Some("turn_newer".to_string());
     }
@@ -18718,6 +18797,7 @@ fn choice_accepted_stop_closes_card_before_worker_finishes() {
         &worker,
         CoreSessionWorkerEvent::TurnStarted {
             command_id: Some("ask-id".into()),
+            turn_id: "ask-id".to_string(),
         },
     );
     let event = agent_core::host::choice_topic_event(
@@ -18798,6 +18878,7 @@ fn choice_final_confirmation_after_origin_closes_starts_one_new_turn() {
         &context_id,
         &worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, &session_id),
             outcome: turn_finished_outcome("done", true),
         },
     );
@@ -18989,7 +19070,7 @@ fn drive_worker_until_session_ready(
                         .collect::<Vec<_>>()
                         .join(","),
                     CoreSessionWorkerEvent::ModelError { error } => error.clone(),
-                    CoreSessionWorkerEvent::TurnFinished { outcome } => {
+                    CoreSessionWorkerEvent::TurnFinished { outcome, .. } => {
                         format!("stop={:?}", outcome.stop_reason)
                     }
                     _ => String::new(),
@@ -23372,6 +23453,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
+            core_turn_id: None,
         });
     }
     let mut updated = previous.clone();
@@ -23791,7 +23873,10 @@ fn task_finished_outcome_persists_assistant_history_and_turn_final_answer() {
     handle_worker_event(
         &state,
         session_id,
-        CoreSessionWorkerEvent::TurnFinished { outcome },
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, session_id),
+            outcome,
+        },
     );
 
     {
@@ -24232,9 +24317,14 @@ fn queued_message_turn_uses_consume_time_not_enqueue_time_for_chat_order() {
             .unwrap();
     }
 
-    let started =
-        activate_core_started_turn(&state, session_id, &worker_id, Some("queued_early_command"))
-            .expect("dispatching queued command should materialize a turn");
+    let started = activate_core_started_turn(
+        &state,
+        session_id,
+        &worker_id,
+        Some("queued_early_command"),
+        "core_early",
+    )
+    .expect("dispatching queued command should materialize a turn");
 
     // The chat timeline must reflect real consumption order, not enqueue order:
     // a reordered-to-later message consumed now sorts at now, not at its
@@ -24525,7 +24615,10 @@ fn task_finished_hands_manual_compact_off_to_direct_resume() {
         &session_id,
         &context_id,
         &worker_id,
-        CoreSessionWorkerEvent::TurnFinished { outcome },
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, &session_id),
+            outcome,
+        },
     );
     {
         let sessions = state.sessions.lock().unwrap();
@@ -24677,6 +24770,7 @@ fn work_diagrams_survive_snapshot_and_restored_turn_trimming() {
         &state,
         "session_a",
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, "session_a"),
             outcome: TurnOutcome::final_response(
                 "Done",
                 UsageStats::zero(),
@@ -27261,6 +27355,7 @@ fn real_worker_turn_finished_fires_session_idle_trigger_timer() {
         &test_context_id(&session_id),
         &worker_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, &session_id),
             outcome: turn_finished_outcome("task_finished summary as final answer", true),
         },
     );
@@ -27343,6 +27438,7 @@ fn cancelled_turn_does_not_fire_session_idle_trigger_timer() {
         &state,
         &session_id,
         CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, &session_id),
             outcome: turn_finished_outcome("cancelled run", false),
         },
     );
@@ -33531,6 +33627,7 @@ mod session_work_file_update_persistence_tests {
                 file_changes: None,
                 work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
+                core_turn_id: None,
             });
         }
 
@@ -34055,6 +34152,7 @@ fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
         let mut session = test_web_session(id, ordinal, format!("Session {id}"));
@@ -34156,6 +34254,7 @@ fn snapshot_ships_working_sessions_before_lru_within_turns_budget() {
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     };
     let mk_session = |id: &str, ordinal: u32, created_at_ms: u128, answer: Option<String>| {
         let mut session = test_web_session(id, ordinal, format!("Session {id}"));
@@ -34250,6 +34349,7 @@ fn session_view_recency_prefers_the_latest_of_focus_and_turn_activity() {
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
     }];
     assert_eq!(session_view_recency(&focus, &session), 5_000);
     let mut session_b = test_web_session("b", 1, "Session b".to_string());
@@ -40199,4 +40299,1264 @@ fn mem_reset_lease_permission_failure_after_the_lock_is_held_keeps_the_backup_an
         "mem_reset_rollback_refused_lease_taken"
     );
     let _ = std::fs::remove_dir_all(data_dir);
+}
+
+// ---------------------------------------------------------------------------
+// Bug B: a Turn the Host already projects terminal (cancelled while its Core
+// worker is still stuck inside a model request) must not swallow later input,
+// and its late TurnFinished must not close the fresh Turn started after it.
+// Attribution is by Core's authoritative turn id (`TurnStarted`/`TurnFinished`
+// carry the same `TurnToken.turn_id` as the Turn's projections), stored on the
+// activated WebTurn as `core_turn_id`. No FIFO, no ordering assumption.
+// ---------------------------------------------------------------------------
+
+fn bug_b_turn(turn_id: &str, state: &str, completion: Option<Value>) -> WebTurn {
+    WebTurn {
+        preview: None,
+        turn_id: turn_id.to_string(),
+        state: state.to_string(),
+        created_at_ms: 1,
+        interrupted_at_ms: None,
+        user_entries: Vec::new(),
+        events: Vec::new(),
+        final_answer: None,
+        completion,
+        events_slimmed: false,
+        history_event_count: 0,
+        file_changes: None,
+        work_diagrams: WorkDiagrams::default(),
+        file_change_state: TurnFileChangeAccumulator::default(),
+        core_turn_id: None,
+    }
+}
+
+fn bug_b_session_with_turn(turn_id: &str, state: &str, completion: Option<Value>) -> WebSession {
+    let mut session = test_web_session("bug_b", 0, "Bug B".to_string());
+    session.active_turn_id = Some(turn_id.to_string());
+    session.turns = vec![bug_b_turn(turn_id, state, completion)];
+    session
+}
+
+fn bug_b_pump_worker_events(state: &AppState) {
+    for (event_session_id, context_id, worker_id, event) in drain_worker_events(state) {
+        handle_scoped_worker_event(state, &event_session_id, &context_id, &worker_id, event);
+    }
+}
+
+/// A registered worker whose first model request ignores the cancel signal
+/// (a stuck transport) so only the Host and Core cancellation paths can act.
+fn bug_b_stuck_worker_session(
+    name: &str,
+) -> (
+    AppState,
+    String,
+    Arc<AtomicBool>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id(name));
+    std::fs::create_dir_all(&root).unwrap();
+    let data_dir = root.join("data");
+    let space = data_dir.join("space");
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = data_dir.clone();
+    template.initial_space = space.display().to_string();
+    state.template = Arc::new(template);
+    set_test_mem(&state, data_dir.clone(), &space.display().to_string());
+    state.sessions.lock().unwrap().clear();
+    let log_path = root.join("runtime.log");
+    state.runtime_log = RuntimeLog::with_path_and_limit(log_path.clone(), 256 * 1024);
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let session_id = register_mem_switch_worker_with_model(&state, &root, || StuckTransportModel {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    submit_turn(&state, &session_id, "stuck turn".to_string()).unwrap();
+    let started = Instant::now();
+    while entered.load(Ordering::SeqCst) == 0
+        || session_row(&state, &session_id).active_turn_id.is_none()
+    {
+        bug_b_pump_worker_events(&state);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the stuck model request was reached"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    (state, session_id, release, log_path, root)
+}
+
+/// Drains worker events until the Session has a TurnFinished wire event for
+/// `session_id`; returns every wire event seen in order.
+fn bug_b_pump_until_turn_finished(state: &AppState, session_id: &str) -> Vec<WireEvent> {
+    let mut wire_events = state.events.subscribe();
+    let started = Instant::now();
+    let mut published = Vec::new();
+    loop {
+        bug_b_pump_worker_events(state);
+        published.extend(drain_wire_events(&mut wire_events));
+        if published.iter().any(|event| {
+            matches!(event, WireEvent::TurnFinished { session_id: s, .. } if s == session_id)
+        }) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the worker's TurnFinished was routed: {published:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    published
+}
+
+#[test]
+fn host_terminal_turn_is_recognized_from_the_host_projection_alone() {
+    for (name, completion, terminal) in [
+        ("pending", None, false),
+        ("working", None, false),
+        ("interrupted", None, true),
+        ("finished", None, true),
+        (
+            "finished",
+            Some(json!({ "stop_reason": "CancelledByUser" })),
+            true,
+        ),
+        (
+            "working",
+            Some(json!({ "stop_reason": "CancelledByUser" })),
+            true,
+        ),
+    ] {
+        let session = bug_b_session_with_turn("t1", name, completion);
+        assert_eq!(
+            host_terminal_turn_id(&session),
+            terminal.then_some("t1"),
+            "state={name} terminal must be {terminal}"
+        );
+    }
+    // A queued dispatch whose WebTurn is not materialized yet is not retired:
+    // the Host has no evidence any Turn exists for that id.
+    let mut unmaterialized = test_web_session("bug_b", 0, "Bug B".to_string());
+    unmaterialized.pending_turn_id = Some("queued".to_string());
+    assert_eq!(retire_host_terminal_turn(&mut unmaterialized), None);
+    assert_eq!(
+        unmaterialized.pending_turn_id.as_deref(),
+        Some("queued"),
+        "a queued turn that is not terminal keeps its id"
+    );
+}
+
+#[test]
+fn retiring_a_host_terminal_turn_lets_a_fresh_turn_start_and_remembers_nothing() {
+    let mut session = bug_b_session_with_turn("dead", "interrupted", None);
+    assert_eq!(
+        retire_host_terminal_turn(&mut session),
+        Some("dead".to_string()),
+        "the terminal turn is retired"
+    );
+    assert!(
+        current_turn_id(&session).is_none(),
+        "a fresh turn may start"
+    );
+
+    // A live turn is never retired.
+    let mut live = bug_b_session_with_turn("live", "working", None);
+    assert_eq!(retire_host_terminal_turn(&mut live), None);
+    assert_eq!(live.active_turn_id.as_deref(), Some("live"));
+
+    // Retiring is repeatable without any bookkeeping: nothing accumulates.
+    let mut churn = bug_b_session_with_turn("dead-0", "finished", None);
+    for ordinal in 0..50 {
+        churn.active_turn_id = Some(format!("dead-{ordinal}"));
+        churn.turns = vec![bug_b_turn(&format!("dead-{ordinal}"), "finished", None)];
+        assert_eq!(
+            retire_host_terminal_turn(&mut churn),
+            Some(format!("dead-{ordinal}")),
+            "no capacity is ever exhausted"
+        );
+    }
+}
+
+#[test]
+fn turn_finished_closes_exactly_the_turn_core_named() {
+    // Retired dead turn, then a fresh turn queued and started by Core: the
+    // dead turn's late TurnFinished names the dead turn's core id and must
+    // leave the fresh turn exactly as it is.
+    let mut session = bug_b_session_with_turn("dead", "interrupted", None);
+    retire_host_terminal_turn(&mut session);
+    session.turns[0].core_turn_id = Some("turn_dead".to_string());
+    session.turns.push(bug_b_turn("fresh", "working", None));
+    session.active_turn_id = Some("fresh".to_string());
+    session.turns[1].core_turn_id = Some("turn_fresh".to_string());
+
+    assert_eq!(
+        take_finished_turn_id_for(&mut session, "turn_dead").as_deref(),
+        Some("dead"),
+        "the late finish names the dead turn"
+    );
+    assert_eq!(session.active_turn_id.as_deref(), Some("fresh"));
+    assert!(
+        session.turns[1].completion.is_none(),
+        "the fresh turn is untouched"
+    );
+
+    // The fresh turn's own finish closes it and nothing else.
+    assert_eq!(
+        take_finished_turn_id_for(&mut session, "turn_fresh").as_deref(),
+        Some("fresh")
+    );
+    assert_eq!(session.active_turn_id, None);
+
+    // An id the Host has no Turn for (or an empty id) matches nothing and
+    // clears no routing id.
+    let mut session = bug_b_session_with_turn("live", "working", None);
+    session.turns[0].core_turn_id = Some("turn_live".to_string());
+    session.pending_turn_id = Some("queued".to_string());
+    assert_eq!(
+        take_finished_turn_id_for(&mut session, "turn_unknown"),
+        None
+    );
+    assert_eq!(take_finished_turn_id_for(&mut session, ""), None);
+    assert_eq!(session.active_turn_id.as_deref(), Some("live"));
+    assert_eq!(session.pending_turn_id.as_deref(), Some("queued"));
+}
+
+#[test]
+fn core_turn_id_is_never_on_the_wire_nor_persisted() {
+    let mut turn = bug_b_turn("web_turn_1", "working", None);
+    turn.core_turn_id = Some("turn_123_7".to_string());
+    let wire = serde_json::to_string(&turn).unwrap();
+    assert!(
+        !wire.contains("turn_123_7"),
+        "core_turn_id must not be serialized: {wire}"
+    );
+    assert!(!wire.contains("core_turn_id"));
+    // Older JSON without the field still deserializes into the host type
+    // that reads it; the host-side WebTurn is Serialize-only, so the
+    // guarantee is the skip above plus the restore path rebuilding turns
+    // from stored history (which never carried the field).
+}
+
+#[test]
+fn closed_turn_settle_skips_a_host_terminal_turn_at_once_and_logs_it() {
+    let mut state = routing_test_state();
+    let log_dir = std::env::temp_dir().join(unique_web_id("bug_b_settle_log"));
+    std::fs::create_dir_all(&log_dir).unwrap();
+    state.runtime_log = RuntimeLog::with_path_and_limit(log_dir.join("runtime.log"), 64 * 1024);
+    state.sessions.lock().unwrap().insert(
+        "bug_b".to_string(),
+        bug_b_session_with_turn("dead", "interrupted", None),
+    );
+
+    let started = Instant::now();
+    settle_closed_primary_turn(&state, "bug_b").unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "a Host-terminal turn is not waited on for the whole bound: {:?}",
+        started.elapsed()
+    );
+
+    let log = std::fs::read_to_string(log_dir.join("runtime.log")).unwrap();
+    assert!(
+        log.contains("closed_turn_settle_skipped_finished_turn"),
+        "the skip is logged: {log}"
+    );
+    let _ = std::fs::remove_dir_all(log_dir);
+}
+
+#[test]
+fn a_cancelled_turn_with_a_stuck_worker_lets_mail_open_a_fresh_turn_and_its_late_finish_closes_nothing(
+) {
+    let (state, session_id, release, _log_path, root) =
+        bug_b_stuck_worker_session("bug_b_stuck_mail");
+    let dead = active_web_turn(&state, &session_id);
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: session_id.clone(),
+            target_command_id: None,
+        },
+    )
+    .unwrap();
+    let cancelled = active_web_turn(&state, &session_id);
+    assert_eq!(cancelled.turn_id, dead.turn_id);
+    assert_eq!(cancelled.state, "finished");
+    assert!(
+        cancelled.completion.is_some(),
+        "the Host projects the cancelled turn as finished"
+    );
+
+    deliver_incoming_mail_with_card(
+        &state,
+        &session_id,
+        "[mailbox] peer_box 发来 mail:\nmail body after cancel",
+        &session_id,
+        "peer_box",
+        "mail_bug_b_1",
+    )
+    .unwrap();
+
+    let session = session_row(&state, &session_id);
+    let fresh_id = session
+        .pending_turn_id
+        .clone()
+        .expect("mail opens a fresh pending turn");
+    assert_ne!(
+        fresh_id, dead.turn_id,
+        "mail must not join a turn the Host already projects as over"
+    );
+    assert_eq!(session.active_turn_id, None);
+    assert_eq!(session.cancelling_turn_id, None);
+    let fresh = session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == fresh_id)
+        .expect("fresh mail turn");
+    assert_eq!(
+        fresh.state, "pending",
+        "the Host must not report the queued turn as started"
+    );
+    assert_ne!(session.state, "working");
+    let entry = fresh
+        .user_entries
+        .iter()
+        .find(|entry| entry.kind == "mailbox")
+        .expect("mail entry on the fresh turn");
+    assert_eq!(
+        entry.mail_card.as_ref().map(|card| card.mail_id.as_str()),
+        Some("mail_bug_b_1")
+    );
+    assert!(
+        entry.text.contains("mail body after cancel"),
+        "{:?}",
+        entry.text
+    );
+    // Core itself answered the admission: the Host never decided on its own.
+    let log = std::fs::read_to_string(&_log_path).unwrap_or_default();
+    assert!(
+        log.contains("supplement_core_rejected_closed_turn"),
+        "Core rejected the supplement into the closed turn: {log}"
+    );
+
+    // The stuck worker finally returns. Its late TurnFinished names the dead
+    // turn's Core id: the fresh turn (now started by Core under its own id)
+    // must run to completion, untouched.
+    release.store(true, Ordering::SeqCst);
+    let mut saw_dead_finish_with_fresh_alive = false;
+    let started = Instant::now();
+    loop {
+        let events = drain_worker_events(&state);
+        if events.is_empty() {
+            let session = session_row(&state, &session_id);
+            let fresh_done = session
+                .turns
+                .iter()
+                .find(|turn| turn.turn_id == fresh_id)
+                .is_some_and(|turn| turn.completion.is_some());
+            if fresh_done {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "the fresh mail turn never ran: {:?}",
+                session.pending_turn_id
+            );
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        for (event_session_id, context_id, worker_id, event) in events {
+            let dead_finish = matches!(
+                &event,
+                CoreSessionWorkerEvent::TurnFinished { turn_id, .. } if *turn_id == dead.core_turn_id.clone().unwrap_or_default()
+            );
+            handle_scoped_worker_event(&state, &event_session_id, &context_id, &worker_id, event);
+            if dead_finish {
+                let session = session_row(&state, &session_id);
+                let fresh = session
+                    .turns
+                    .iter()
+                    .find(|turn| turn.turn_id == fresh_id)
+                    .expect("fresh mail turn");
+                assert!(
+                    fresh.completion.is_none(),
+                    "the retired turn's late finish must not close the fresh turn"
+                );
+                saw_dead_finish_with_fresh_alive = true;
+            }
+        }
+    }
+    assert!(
+        saw_dead_finish_with_fresh_alive,
+        "the dead turn's late finish was observed while the fresh turn was alive"
+    );
+    let session = session_row(&state, &session_id);
+    let fresh = session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == fresh_id)
+        .expect("fresh mail turn");
+    assert_eq!(fresh.state, "finished");
+    assert!(fresh.completion.is_some());
+    assert_ne!(
+        fresh.core_turn_id.as_deref(),
+        dead.core_turn_id.as_deref(),
+        "each turn carries its own Core id"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_manual_supplement_on_a_closed_old_turn_is_refused_without_a_new_turn() {
+    let (state, session_id, release, log_path, root) =
+        bug_b_stuck_worker_session("bug_b_stuck_manual");
+    let before = session_row(&state, &session_id);
+    let dead = active_web_turn(&state, &session_id);
+    assert!(
+        dead.core_turn_id.is_some(),
+        "the activated turn carries Core's id"
+    );
+    let dead_entries = dead.user_entries.len();
+    let turns_before = before.turns.len();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: session_id.clone(),
+            target_command_id: None,
+        },
+    )
+    .unwrap();
+
+    let error = handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnSupplement {
+            session_id: session_id.clone(),
+            text: "manual while the old worker is stuck".to_string(),
+            attachment_ids: None,
+            role_id: None,
+            role_ids: Vec::new(),
+        },
+    )
+    .expect_err("a supplement typed into a turn the Host already projects over is refused");
+    assert_eq!(error, "supplement_turn_closed");
+
+    let session = session_row(&state, &session_id);
+    assert_eq!(
+        session.active_turn_id.as_deref(),
+        Some(dead.turn_id.as_str()),
+        "the closed turn still owns the routing id while Core winds it down"
+    );
+    assert_eq!(session.pending_turn_id, None, "no fresh turn is queued");
+    assert_eq!(session.turns.len(), turns_before, "no turn was created");
+    let dead_after = session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == dead.turn_id)
+        .expect("dead turn");
+    assert_eq!(
+        dead_after.user_entries.len(),
+        dead_entries,
+        "the dead turn's entry list is untouched"
+    );
+    // Core judged the admission itself: the Host refused the fallback, it did
+    // not replace Core's rejection.
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log.contains("supplement_core_rejected_closed_turn"),
+        "Core rejected the supplement into the closed turn: {log}"
+    );
+    assert!(
+        log.contains("manual_supplement_closed_turn_refused"),
+        "the Host refused the closed-turn supplement: {log}"
+    );
+    // The stuck worker finally returns. Its TurnFinished names the dead
+    // turn's Core id, closes exactly it, and leaves the Session idle.
+    release.store(true, Ordering::SeqCst);
+    let published = bug_b_pump_until_turn_finished(&state, &session_id);
+    let finished = published.iter().find_map(|event| match event {
+        WireEvent::TurnFinished {
+            session_id: event_session_id,
+            turn_id,
+            ..
+        } if event_session_id == &session_id => turn_id.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        finished.as_deref(),
+        Some(dead.turn_id.as_str()),
+        "the late finish closes exactly the cancelled turn"
+    );
+    let session = session_row(&state, &session_id);
+    assert_eq!(session.active_turn_id, None);
+    assert_eq!(session.pending_turn_id, None);
+    assert_eq!(session.turns.len(), turns_before);
+    assert!(
+        !log.contains("turn_finished_unmatched"),
+        "a known Core id is matched, never logged as unmatched"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_turn_finished_for_an_unknown_core_id_is_logged_and_closes_nothing() {
+    let (state, session_id, release, log_path, root) =
+        bug_b_stuck_worker_session("bug_b_unmatched");
+    let live = active_web_turn(&state, &session_id);
+    let live_core_id = live.core_turn_id.clone().expect("Core id on the live turn");
+    // Taken before the call: a temporary lock guard borrowed into the call
+    // would still be held while the handler locks the store again.
+    let primary_worker_id = state.sessions.lock().unwrap()[&session_id]
+        .primary_worker_id
+        .clone();
+    let mut wire_events = state.events.subscribe();
+    // A TurnFinished naming a Turn this Host never activated (or an empty
+    // id, the zero-work-without-host-id path) must be fail-closed.
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        "context_bug_b",
+        &primary_worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: "turn_never_activated".to_string(),
+            outcome: TurnOutcome::final_response(
+                "",
+                UsageStats::zero(),
+                None,
+                None,
+                Duration::ZERO,
+            ),
+        },
+    );
+    let session = session_row(&state, &session_id);
+    assert_eq!(
+        session.active_turn_id.as_deref(),
+        Some(live.turn_id.as_str())
+    );
+    assert!(session
+        .turns
+        .iter()
+        .find(|t| t.turn_id == live.turn_id)
+        .unwrap()
+        .completion
+        .is_none());
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(log.contains("turn_finished_unmatched"), "logged: {log}");
+    assert!(
+        log.contains("turn_never_activated"),
+        "carries the id: {log}"
+    );
+    // Empty id: same fail-closed outcome.
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        "context_bug_b",
+        &primary_worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: String::new(),
+            outcome: TurnOutcome::final_response(
+                "",
+                UsageStats::zero(),
+                None,
+                None,
+                Duration::ZERO,
+            ),
+        },
+    );
+    assert_eq!(
+        session_row(&state, &session_id).active_turn_id.as_deref(),
+        Some(live.turn_id.as_str())
+    );
+    // Zero side effects on the wire: neither unmatched finish produced a
+    // terminal event, a history record or a queue dispatch.
+    let after_unmatched = drain_wire_events(&mut wire_events);
+    assert!(
+        after_unmatched
+            .iter()
+            .all(|event| !matches!(event, WireEvent::TurnFinished { .. })),
+        "an unmatched finish must not publish a terminal event: {after_unmatched:?}"
+    );
+    assert_eq!(
+        session_row(&state, &session_id).turns.len(),
+        1,
+        "no fresh Turn was dispatched on behalf of the unmatched finish"
+    );
+    // The real finish for the live turn still closes exactly it.
+    release.store(true, Ordering::SeqCst);
+    let published = bug_b_pump_until_turn_finished(&state, &session_id);
+    let finished = published.iter().find_map(|event| match event {
+        WireEvent::TurnFinished { turn_id, .. } => turn_id.clone(),
+        _ => None,
+    });
+    assert_eq!(finished.as_deref(), Some(live.turn_id.as_str()));
+    assert_eq!(
+        session_row(&state, &session_id)
+            .turns
+            .iter()
+            .find(|t| t.turn_id == live.turn_id)
+            .unwrap()
+            .core_turn_id
+            .as_deref(),
+        Some(live_core_id.as_str())
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_turn_finished_for_an_unknown_core_id_leaves_worker_state_and_history_untouched() {
+    // 质安 counterexample (Bug B v3): with the real worker still blocked in
+    // its model call, a TurnFinished naming an unknown Core id with a
+    // legitimate task_finished outcome used to flip worker/session to ready,
+    // rewrite the session metadata and append the unrelated summary under the
+    // live Turn. Claim-first fixes the order: an unmatched finish returns
+    // before any of that is decided.
+    let (state, session_id, release, log_path, root) =
+        bug_b_stuck_worker_session("bug_b_unmatched_v4");
+    let live = active_web_turn(&state, &session_id);
+    let before = session_row(&state, &session_id);
+    let worker_id = before.primary_worker_id.clone();
+    let worker_state = |session: &WebSession| {
+        session
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id == worker_id)
+            .map(|worker| worker.state.clone())
+    };
+    assert_eq!(worker_state(&before).as_deref(), Some("working"));
+    let store = current_session_store(&state).unwrap();
+    let history_path = store.history_path_for_session(&session_id);
+    let metadata_path = store.metadata_path_for_session(&session_id);
+    let read = |path: &std::path::Path| std::fs::read(path).unwrap_or_default();
+    let history_before = read(&history_path);
+    let metadata_before = read(&metadata_path);
+    let mut wire_events = state.events.subscribe();
+
+    let marker = "QA_UNRELATED_TASK_FINISHED_SUMMARY";
+    let mut outcome =
+        TurnOutcome::final_response(marker, UsageStats::zero(), None, None, Duration::ZERO);
+    outcome.stop_reason = Some(agent_core::TurnStopReason::TurnFinished);
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        "context_bug_b",
+        &worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: "turn_qa_unknown".to_string(),
+            outcome,
+        },
+    );
+
+    let after = session_row(&state, &session_id);
+    let history_after = read(&history_path);
+    let metadata_after = read(&metadata_path);
+    let wire = drain_wire_events(&mut wire_events);
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    release.store(true, Ordering::SeqCst);
+    bug_b_pump_worker_events(&state);
+    assert_eq!(
+        after.active_turn_id.as_deref(),
+        Some(live.turn_id.as_str()),
+        "the live Turn is still the one Core is running"
+    );
+
+    let result = json!({
+        "worker_before": worker_state(&before), "worker_after": worker_state(&after),
+        "session_before": before.state, "session_after": after.state,
+        "active_unchanged": before.active_turn_id == after.active_turn_id,
+        "pending_unchanged": before.pending_turn_id == after.pending_turn_id,
+        "cancelling_unchanged": before.cancelling_turn_id == after.cancelling_turn_id,
+        "history_unchanged": history_before == history_after,
+        "metadata_unchanged": metadata_before == metadata_after,
+        "history_contains_unrelated_summary":
+            String::from_utf8_lossy(&history_after).contains(marker),
+        "wire_terminal_count": wire.iter().filter(|event| matches!(event, WireEvent::TurnFinished { .. })).count(),
+        "unmatched_diagnostic": log.contains("turn_finished_unmatched") && log.contains("turn_qa_unknown"),
+    });
+    assert_eq!(result["active_unchanged"], true, "{result}");
+    assert_eq!(result["pending_unchanged"], true, "{result}");
+    assert_eq!(result["cancelling_unchanged"], true, "{result}");
+    assert_eq!(result["wire_terminal_count"], 0, "{result}");
+    assert_eq!(result["unmatched_diagnostic"], true, "{result}");
+    assert!(
+        worker_state(&before) == worker_state(&after)
+            && before.state == after.state
+            && history_before == history_after
+            && metadata_before == metadata_after,
+        "an unmatched finish changed authoritative state or business files: {result}"
+    );
+    assert!(
+        !result["history_contains_unrelated_summary"]
+            .as_bool()
+            .unwrap(),
+        "{result}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_late_finish_for_a_retired_turn_updates_only_that_old_turn() {
+    // The Turn the Host already projected as over finally ends in Core while
+    // a fresh Turn is the live one. The old Turn's record takes its terminal
+    // state; the live Turn's history, the worker's `working` state and the
+    // session's `working` state are untouched, and no summary of the old
+    // Turn is written anywhere.
+    let (state, session_id, release, _log_path, root) =
+        bug_b_stuck_worker_session("bug_b_retired_late_finish");
+    let dead = active_web_turn(&state, &session_id);
+    let worker_id = state.sessions.lock().unwrap()[&session_id]
+        .primary_worker_id
+        .clone();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: session_id.clone(),
+            target_command_id: None,
+        },
+    )
+    .unwrap();
+    // Core refuses a supplement into the closed Turn; the mail then opens a
+    // fresh Turn that stays pending until Core's own TurnStarted.
+    deliver_incoming_mail_with_card(
+        &state,
+        &session_id,
+        "[mailbox] peer_box 发来 mail:\nafter cancel",
+        &session_id,
+        "peer_box",
+        "mail_bug_b_late_finish",
+    )
+    .unwrap();
+    let fresh_id = session_row(&state, &session_id)
+        .pending_turn_id
+        .clone()
+        .expect("fresh pending turn");
+    assert_ne!(fresh_id, dead.turn_id);
+    // Core starts the fresh Turn while the old one is still winding down.
+    let fresh_core_id = "core_fresh_after_retire".to_string();
+    activate_core_started_turn(&state, &session_id, &worker_id, None, &fresh_core_id);
+    let before = session_row(&state, &session_id);
+    assert_eq!(before.active_turn_id.as_deref(), Some(fresh_id.as_str()));
+    assert_eq!(
+        before
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id == worker_id)
+            .map(|worker| worker.state.as_str()),
+        Some("working")
+    );
+    assert_eq!(before.state, "working");
+    let store = current_session_store(&state).unwrap();
+    let history_path = store.history_path_for_session(&session_id);
+    let history_before = std::fs::read(&history_path).unwrap_or_default();
+    let mut wire_events = state.events.subscribe();
+
+    let marker = "LATE_FINISH_OF_RETIRED_TURN";
+    let mut outcome =
+        TurnOutcome::final_response(marker, UsageStats::zero(), None, None, Duration::ZERO);
+    outcome.stop_reason = Some(agent_core::TurnStopReason::TurnFinished);
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        "context_bug_b",
+        &worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: dead.core_turn_id.clone().expect("dead turn has a Core id"),
+            outcome,
+        },
+    );
+
+    let after = session_row(&state, &session_id);
+    let history_after = std::fs::read(&history_path).unwrap_or_default();
+    let wire = drain_wire_events(&mut wire_events);
+    // Every line that existed before is still there, unchanged and in order;
+    // the only addition is the old Turn's own terminal record.
+    let keep = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| !line.contains(&dead.turn_id))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keep(&history_before),
+        keep(&history_after),
+        "no line outside the old Turn's record changed"
+    );
+    let dead_after = after
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == dead.turn_id)
+        .unwrap();
+    let fresh_after = after
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == fresh_id)
+        .unwrap();
+    let result = json!({
+        "active_after": after.active_turn_id,
+        "worker_state": after.workers.iter().find(|w| w.worker_id == worker_id).map(|w| w.state.clone()),
+        "session_state": after.state,
+        "dead_state": dead_after.state,
+        "fresh_completion": fresh_after.completion,
+        "wire_turn_ids": wire.iter().filter_map(|e| match e { WireEvent::TurnFinished { turn_id, .. } => turn_id.clone(), _ => None }).collect::<Vec<_>>(),
+        "history_has_marker": String::from_utf8_lossy(&history_after).contains(marker),
+    });
+    assert_eq!(
+        dead_after.state, "finished",
+        "the old Turn keeps its terminal record: {result}"
+    );
+    assert_eq!(
+        after.active_turn_id.as_deref(),
+        Some(fresh_id.as_str()),
+        "{result}"
+    );
+    assert_eq!(
+        after
+            .workers
+            .iter()
+            .find(|w| w.worker_id == worker_id)
+            .map(|w| w.state.as_str()),
+        Some("working"),
+        "a retired Turn's late finish must not retire the worker: {result}"
+    );
+    assert_eq!(after.state, "working", "{result}");
+    assert!(
+        fresh_after.completion.is_none(),
+        "the live Turn is untouched: {result}"
+    );
+    assert!(!result["history_has_marker"].as_bool().unwrap(), "{result}");
+    assert_eq!(
+        result["wire_turn_ids"],
+        json!([dead.turn_id]),
+        "the terminal wire event names the old Turn only: {result}"
+    );
+    release.store(true, Ordering::SeqCst);
+    bug_b_pump_worker_events(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_zero_work_cancellation_closes_the_host_pending_turn_by_its_registered_id() {
+    // Core reports the Host-registered pending id for a zero-work
+    // cancellation; the Host must close that pending turn, not the live one.
+    let (state, session_id, release, _log_path, root) =
+        bug_b_stuck_worker_session("bug_b_zero_work");
+    let live = active_web_turn(&state, &session_id);
+    let worker_id = state.sessions.lock().unwrap()[&session_id]
+        .primary_worker_id
+        .clone();
+    // The Host's projection while Core has the Turn queued behind the stuck
+    // one: registered as pending, not started, with no Core id yet.
+    let mut queued = bug_b_turn("queued_after_cancel", "pending", None);
+    queued.user_entries.push(WebTurnUserEntry {
+        kind: "task".to_string(),
+        text: "queued".to_string(),
+        attachments: Vec::new(),
+        created_at_ms: 2,
+        timeline_seq: Some(0),
+        command_id: Some("queued_cmd".to_string()),
+        delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
+        worker_roles: Vec::new(),
+        mail_card: None,
+    });
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session_id).unwrap();
+        session.turns.push(queued.clone());
+        session.pending_turn_id = Some(queued.turn_id.clone());
+        assert_eq!(
+            session.active_turn_id.as_deref(),
+            Some(live.turn_id.as_str())
+        );
+    }
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        "context_bug_b",
+        &worker_id,
+        CoreSessionWorkerEvent::TurnStarted {
+            command_id: Some("queued_cmd".to_string()),
+            turn_id: queued.turn_id.clone(),
+        },
+    );
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        "context_bug_b",
+        &worker_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: queued.turn_id.clone(),
+            outcome: TurnOutcome::stopped(
+                "",
+                agent_core::TurnStopSummary::cancelled_by_user().into_stopped_turn(),
+                Duration::ZERO,
+            ),
+        },
+    );
+    let session = session_row(&state, &session_id);
+    let queued_turn = session
+        .turns
+        .iter()
+        .find(|t| t.turn_id == queued.turn_id)
+        .unwrap();
+    assert_eq!(
+        queued_turn.state, "finished",
+        "the zero-work turn is closed by its registered id"
+    );
+    assert_eq!(
+        queued_turn.core_turn_id.as_deref(),
+        Some(queued.turn_id.as_str())
+    );
+    // The live (still running) turn is untouched by that pair.
+    let live_turn = session
+        .turns
+        .iter()
+        .find(|t| t.turn_id == live.turn_id)
+        .unwrap();
+    assert!(
+        live_turn.completion.is_none(),
+        "the live turn keeps running"
+    );
+    assert!(live_turn.core_turn_id.as_deref() != Some(queued.turn_id.as_str()));
+    release.store(true, Ordering::SeqCst);
+    bug_b_pump_worker_events(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_timer_fire_on_a_cancelled_stuck_turn_opens_a_fresh_pending_turn() {
+    let (state, session_id, release, _log_path, root) =
+        bug_b_stuck_worker_session("bug_b_stuck_timer");
+    let dead = active_web_turn(&state, &session_id);
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: session_id.clone(),
+            target_command_id: None,
+        },
+    )
+    .unwrap();
+
+    assert!(
+        deliver_timer_fire(&state, &session_id, "timer_bug_b", "tick after cancel", 0),
+        "the timer fire is admitted"
+    );
+
+    let session = session_row(&state, &session_id);
+    let fresh_id = session
+        .pending_turn_id
+        .clone()
+        .expect("the timer fire opens a fresh pending turn");
+    assert_ne!(fresh_id, dead.turn_id);
+    assert_eq!(session.active_turn_id, None);
+    let fresh = session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == fresh_id)
+        .expect("fresh timer turn");
+    assert_eq!(fresh.state, "pending");
+    let entry = fresh
+        .user_entries
+        .iter()
+        .find(|entry| entry.kind == "timer")
+        .expect("timer entry on the fresh turn");
+    assert!(entry.text.contains("tick after cancel"), "{:?}", entry.text);
+    release.store(true, Ordering::SeqCst);
+    bug_b_pump_worker_events(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_runtime_mailbox_prompt_on_a_cancelled_stuck_turn_opens_a_fresh_pending_turn() {
+    let (state, session_id, release, _log_path, root) =
+        bug_b_stuck_worker_session("bug_b_stuck_mailbox_prompt");
+    let dead = active_web_turn(&state, &session_id);
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: session_id.clone(),
+            target_command_id: None,
+        },
+    )
+    .unwrap();
+
+    deliver_mailbox_prompt(
+        &state,
+        &session_id,
+        "mail sent after cancel",
+        "mailbox_status",
+    )
+    .expect("a runtime mailbox prompt is admitted");
+
+    let session = session_row(&state, &session_id);
+    let fresh_id = session
+        .pending_turn_id
+        .clone()
+        .expect("the mailbox prompt opens a fresh pending turn");
+    assert_ne!(fresh_id, dead.turn_id);
+    assert_eq!(session.active_turn_id, None);
+    let fresh = session
+        .turns
+        .iter()
+        .find(|turn| turn.turn_id == fresh_id)
+        .expect("fresh mailbox prompt turn");
+    assert_eq!(fresh.state, "pending");
+    let entry = fresh
+        .user_entries
+        .iter()
+        .find(|entry| entry.kind == "mailbox_status")
+        .expect("mailbox prompt entry on the fresh turn");
+    assert!(
+        entry.text.contains("mail sent after cancel"),
+        "{:?}",
+        entry.text
+    );
+    release.store(true, Ordering::SeqCst);
+    bug_b_pump_worker_events(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---------------------------------------------------------------------------
+// Bug B v5: a team notice for the admin whose Turn the Host projects as over
+// while its worker is still stuck. The busy supplement is refused by Core
+// (`Ok(None)`), and that refusal must open a fresh Turn instead of being
+// flattened into success.
+// ---------------------------------------------------------------------------
+
+/// An admin Session whose real worker sits in a held model request, cancelled
+/// from the Host's side. Returns the admin id, the dead Turn id and the
+/// release switch for the stuck transport.
+fn v5_cancelled_admin_with_stuck_worker() -> (
+    AppState,
+    String,
+    String,
+    String,
+    Arc<AtomicBool>,
+    std::path::PathBuf,
+) {
+    // The seed Session only parks a real worker; its data directory also
+    // hosts the admin Session created below, so it is returned for teardown.
+    let (state, seed, seed_release, _seed_log, root) = bug_b_stuck_worker_session("v5_admin_seed");
+    seed_release.store(true, Ordering::SeqCst);
+    let (group, admin) = routing_team_create(&state, "V5 Cancel Notice", none_members());
+    assert_ne!(seed, admin);
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    attach_capture_model_with_model(
+        &state,
+        &admin,
+        StuckTransportModel {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+    );
+    submit_turn(&state, &admin, "admin original work".to_string()).unwrap();
+    let started = Instant::now();
+    while entered.load(Ordering::SeqCst) == 0
+        || session_row(&state, &admin).active_turn_id.is_none()
+    {
+        bug_b_pump_worker_events(&state);
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the admin's real worker must be inside the held request"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let dead = active_web_turn(&state, &admin).turn_id;
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::TurnCancel {
+            session_id: admin.clone(),
+            target_command_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(active_web_turn(&state, &admin).state, "finished");
+    (state, group, admin, dead, release, root)
+}
+
+fn v5_team_notices(session: &WebSession) -> Vec<(String, String)> {
+    session
+        .turns
+        .iter()
+        .flat_map(|turn| {
+            turn.user_entries
+                .iter()
+                .filter(|entry| entry.kind == teams::TEAM_NOTICE_KIND)
+                .map(move |entry| (turn.turn_id.clone(), entry.text.clone()))
+        })
+        .collect()
+}
+
+fn v5_add_one_worker(state: &AppState, group: &str, command_id: &str) -> Option<bool> {
+    let Some(WireEvent::SessionGroupMemberResult { notified, .. }) = handle_command_with_id(
+        state,
+        TEST_PORT,
+        Some(command_id),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group.to_string(),
+            add: members_with(1).into(),
+            remove: Vec::new(),
+            roles: None,
+        },
+    )
+    .unwrap() else {
+        panic!("a committed team change must return a result")
+    };
+    notified
+}
+
+#[test]
+fn a_team_notice_for_a_cancelled_stuck_admin_opens_a_fresh_pending_turn() {
+    // 质安 counterexample (v4): the admin's Turn is cancelled from the Host
+    // while its worker is still blocked. Core refuses the notice as a
+    // supplement (`Ok(None)`); that refusal must open a fresh Turn, not be
+    // reported as delivered.
+    let (state, group, admin, dead, release, root) = v5_cancelled_admin_with_stuck_worker();
+    // The Host projection right after the cancel: the Turn is over for the
+    // user, its Core worker is still inside the request, and the routing id
+    // is still the dead Turn until Core's own closure settles it.
+    let cancelled = session_row(&state, &admin);
+    assert_eq!(cancelled.active_turn_id.as_deref(), Some(dead.as_str()));
+    assert_eq!(cancelled.cancelling_turn_id.as_deref(), Some(dead.as_str()));
+    let notified = v5_add_one_worker(&state, &group, "v5-cancel-window-add");
+    let mid = session_row(&state, &admin);
+    let fresh = mid
+        .pending_turn_id
+        .clone()
+        .expect("the refused notice must open a fresh pending Turn");
+    assert_ne!(fresh, dead);
+    assert_ne!(
+        mid.active_turn_id.as_deref(),
+        Some(dead.as_str()),
+        "the dead Turn is no longer active"
+    );
+    assert!(
+        notified.is_none(),
+        "a registered fresh Turn is a delivered notice"
+    );
+    let notices = v5_team_notices(&mid);
+    assert_eq!(
+        notices.len(),
+        1,
+        "exactly one notice, on the fresh Turn: {notices:?}"
+    );
+    assert_eq!(notices[0].0, fresh);
+    assert!(notices[0].1.contains("Worker-1"), "{}", notices[0].1);
+    assert_eq!(
+        mid.turns.iter().find(|t| t.turn_id == dead).unwrap().state,
+        "finished",
+        "the old Turn stays closed"
+    );
+    // The notice is on disk under the fresh Turn before Core ever runs it.
+    let store = current_session_store(&state).unwrap();
+    let on_disk: Vec<(String, String)> =
+        read_all_history_records(&store.history_path_for_session(&admin))
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row {
+                ChatHistoryRecord::Message {
+                    kind: Some(kind),
+                    turn_id,
+                    content,
+                    ..
+                } if kind == teams::TEAM_NOTICE_KIND => Some((turn_id, content)),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(on_disk, notices);
+    release.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let mut finished = Vec::new();
+    loop {
+        bug_b_pump_worker_events(&state);
+        let row = session_row(&state, &admin);
+        if row.active_turn_id.is_none()
+            && row.pending_turn_id.is_none()
+            && row.cancelling_turn_id.is_none()
+            && row
+                .turns
+                .iter()
+                .find(|t| t.turn_id == fresh)
+                .is_some_and(|t| t.completion.is_some())
+        {
+            finished.push(fresh.clone());
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the fresh notice Turn never ran: pending={:?}",
+            row.pending_turn_id
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(finished.as_slice(), std::slice::from_ref(&fresh));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_team_notice_for_an_idle_admin_opens_a_fresh_turn_as_before() {
+    // Regression: idle admin takes the direct path, unchanged.
+    let state = routing_test_state();
+    let (group, admin) = routing_team_create(&state, "V5 Idle Notice", none_members());
+    let notified = v5_add_one_worker(&state, &group, "v5-idle-add");
+    let row = session_row(&state, &admin);
+    let fresh = row
+        .pending_turn_id
+        .clone()
+        .or_else(|| row.active_turn_id.clone())
+        .expect("idle notice opens a Turn");
+    assert!(notified.is_none());
+    let notices = v5_team_notices(&row);
+    assert_eq!(notices.len(), 1, "exactly one notice: {notices:?}");
+    assert_eq!(notices[0].0, fresh);
+    assert!(notices[0].1.contains("Worker-1"), "{}", notices[0].1);
+    // The admin itself plus the one added Worker.
+    assert_eq!(group_summary(&state, &group).members.len(), 2);
+}
+
+#[test]
+fn a_team_notice_that_can_open_no_turn_reports_failure() {
+    // Both deliveries fail: the admin Session is gone, so neither a
+    // supplement nor a fresh Turn can be registered. The result must say
+    // so and the runtime log must carry the reason.
+    let mut state = routing_test_state();
+    let (group, admin) = routing_team_create(&state, "V5 Lost Admin", none_members());
+    let root = std::env::temp_dir().join(unique_web_id("v5_notice_failed"));
+    std::fs::create_dir_all(&root).unwrap();
+    state.runtime_log = RuntimeLog::with_path_and_limit(root.join("runtime.log"), 64 * 1024);
+    state.sessions.lock().unwrap().remove(&admin);
+    let Some(WireEvent::SessionGroupMemberResult { notified, .. }) = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("v5-lost-admin-add"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group.clone(),
+            add: members_with(1).into(),
+            remove: Vec::new(),
+            roles: None,
+        },
+    )
+    .unwrap() else {
+        panic!("a committed team change must return a result")
+    };
+    assert_eq!(
+        notified,
+        Some(false),
+        "nothing was delivered: the result must not claim success"
+    );
+    let log = std::fs::read_to_string(root.join("runtime.log")).unwrap_or_default();
+    assert!(
+        log.contains("session_group_notice_failed"),
+        "the failure is logged with its reason: {log}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

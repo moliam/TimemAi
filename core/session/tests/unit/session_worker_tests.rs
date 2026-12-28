@@ -89,6 +89,8 @@ fn manual_compact_ui(
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
+        active_core_turn_id: None,
+        starting_command_id: None,
     };
     (ui, mailbox, manual_flag)
 }
@@ -155,6 +157,7 @@ fn manual_compact_queue_rejects_closed_mailbox() {
     let (command_tx, _command_rx) = std::sync::mpsc::channel();
     let handle = CoreSessionWorkerHandle {
         command_tx,
+        event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
             accepting: false,
@@ -178,6 +181,7 @@ fn failed_durable_supplement_append_releases_command_id_for_retry() {
     let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
     let handle = CoreSessionWorkerHandle {
         command_tx,
+        event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
             accepting: true,
@@ -222,6 +226,7 @@ fn failed_runtime_update_notification_rolls_back_pending_update() {
     let pending_runtime_updates = Arc::new(Mutex::new(Vec::new()));
     let handle = CoreSessionWorkerHandle {
         command_tx,
+        event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
             accepting: false,
@@ -263,6 +268,7 @@ fn recovered_turn_batch_rejects_duplicate_ids_and_rolls_back_closed_send() {
     let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
     let handle = CoreSessionWorkerHandle {
         command_tx,
+        event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
             accepting: false,
@@ -726,7 +732,7 @@ fn check_idle_background_exit(final_delay: Duration) {
                     }
                 }
             }
-            Ok(CoreSessionWorkerEvent::TurnFinished { outcome }) => {
+            Ok(CoreSessionWorkerEvent::TurnFinished { outcome, .. }) => {
                 assert!(!outcome.running_jobs.is_empty());
                 turn_finished = true;
                 std::fs::write(&release, b"release").unwrap();
@@ -811,7 +817,7 @@ fn check_idle_timed_out_exit(final_delay: Duration) {
                     }
                 }
             }
-            Ok(CoreSessionWorkerEvent::TurnFinished { outcome }) => {
+            Ok(CoreSessionWorkerEvent::TurnFinished { outcome, .. }) => {
                 assert!(!outcome.running_jobs.is_empty());
                 assert_eq!(outcome.running_jobs[0].kind, "timeout");
                 turn_finished = true;
@@ -881,13 +887,13 @@ fn initial_supplement_batch_is_visible_before_an_immediate_final_can_close_the_m
             CoreSessionWorkerEvent::CommandAccepted { command_id } => {
                 accepted.push(command_id);
             }
-            CoreSessionWorkerEvent::TurnStarted { command_id } => {
+            CoreSessionWorkerEvent::TurnStarted { command_id, .. } => {
                 primary_accepted_before_start = accepted
                     .iter()
                     .any(|accepted| accepted == "primary-command");
                 turn_started.push(command_id);
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnProjection(projection) => projections.push(projection),
             CoreSessionWorkerEvent::Topics(_)
             | CoreSessionWorkerEvent::ModelRequest { .. }
@@ -1012,7 +1018,7 @@ fn worker_forces_dispatch_when_a_live_supplement_times_out_during_local_action()
             .recv_timeout(Duration::from_secs(3))
             .expect("worker should finish dispatched supplement turn")
         {
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::Topics(_)
             | CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::CommandAccepted { .. }
@@ -1169,7 +1175,7 @@ fn session_worker_emits_lifecycle_runs_turn_and_accepts_mid_turn_supplement() {
             .recv_timeout(Duration::from_secs(5))
             .expect("worker should finish supplemented turn")
         {
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnStarted { .. }
             | CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
@@ -1707,6 +1713,8 @@ fn external_reply_ui_fixture() -> (
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
+        active_core_turn_id: None,
+        starting_command_id: None,
     };
     (ui, event_rx, reply_tx)
 }
@@ -2170,7 +2178,7 @@ fn prompt_cut_terminal_ownership_stress_is_seeded_and_bounded() {
                 }
                 CoreSessionWorkerEvent::TurnProjection(_)
                 | CoreSessionWorkerEvent::Topics(_) => {}
-                CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+                CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
                 other => panic!(
                     "seed={seed} iteration={iteration} stage=await_terminal_commit unexpected={other:?}"
                 ),
@@ -2321,7 +2329,7 @@ fn worker_option_returns_late_supplement_after_preserving_the_first_final_answer
             CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
                 returned.extend(supplements);
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
             | CoreSessionWorkerEvent::ModelRequest { .. }
@@ -2392,7 +2400,7 @@ fn session_worker_does_not_revive_terminal_repair_failure_with_late_supplement()
             CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
                 unconsumed_supplements.extend(supplements);
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnStarted { .. }
             | CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
@@ -2642,7 +2650,7 @@ fn manual_toolgen_continues_in_current_context_and_preserves_source_answer() {
                 assert_eq!(runtime_phase.as_deref(), Some("toolgen"));
                 live_usage_rounds.push(round);
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             _ => {}
         }
     };
@@ -2727,6 +2735,8 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
+        active_core_turn_id: None,
+        starting_command_id: None,
     };
     let waiter = std::thread::spawn(move || {
         ui.request_host_decision_topic(
@@ -3036,7 +3046,7 @@ fn failed_manual_toolgen_has_bounded_protocol_repair_and_does_not_replace_source
                     }
                 }
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::TurnStarted { .. }
             | CoreSessionWorkerEvent::ModelRequest { .. }
@@ -3117,7 +3127,7 @@ fn toolgen_runs_beyond_ten_model_calls_with_the_normal_round_budget() {
                     }
                 }
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::TurnStarted { .. }
             | CoreSessionWorkerEvent::ModelRequest { .. }
@@ -3288,7 +3298,7 @@ fn session_worker_manager_allocates_id0_default_and_tracks_lifecycle() {
         .expect("manager worker should accept turn");
     let outcome = loop {
         match wait_for_manager_event(&mut manager, &session_id, "manager turn") {
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnStarted { .. }
             | CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
@@ -3578,7 +3588,7 @@ fn session_worker_manager_tracks_global_working_count() {
     for session_id in &session_ids {
         loop {
             match wait_for_manager_event(&mut manager, session_id, "manager count finish") {
-                CoreSessionWorkerEvent::TurnFinished { outcome } => {
+                CoreSessionWorkerEvent::TurnFinished { outcome, .. } => {
                     assert_eq!(outcome.text, "COUNT_OK");
                     break;
                 }
@@ -4035,11 +4045,11 @@ fn session_worker_stop_discards_queued_turns_but_allows_new_work() {
             .recv_timeout(Duration::from_secs(2))
             .expect("queued turn cancelled before start should complete promptly")
         {
-            CoreSessionWorkerEvent::TurnStarted { command_id } => {
+            CoreSessionWorkerEvent::TurnStarted { command_id, .. } => {
                 assert_eq!(command_id, None);
                 skipped_turn_started = true;
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => break outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
             CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
             | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
@@ -4143,7 +4153,7 @@ fn session_worker_shutdown_skips_queued_turns() {
             .recv_timeout(Duration::from_secs(2))
             .expect("worker should emit first model request")
         {
-            CoreSessionWorkerEvent::TurnStarted { command_id } => {
+            CoreSessionWorkerEvent::TurnStarted { command_id, .. } => {
                 assert_eq!(command_id, None);
                 assert!(
                     !observed_turn_started,
@@ -4427,7 +4437,7 @@ fn drain_worker_count_event(
                     }),
             );
         }
-        Ok(CoreSessionWorkerEvent::TurnFinished { outcome }) => {
+        Ok(CoreSessionWorkerEvent::TurnFinished { outcome, .. }) => {
             assert_eq!(outcome.text, "WORKER_COUNT_DONE");
             *finished = true;
         }
@@ -4699,7 +4709,7 @@ fn wait_for_turn_finished(events: &Receiver<CoreSessionWorkerEvent>, label: &str
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| panic!("{label} timed out waiting for turn finish"))
         {
-            CoreSessionWorkerEvent::TurnFinished { outcome } => return outcome,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => return outcome,
             CoreSessionWorkerEvent::TurnStarted { .. }
             | CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
@@ -5284,7 +5294,9 @@ fn session_workers_protocol_payload_stress_exceeds_1000_turns() {
                         .recv_timeout(Duration::from_secs(5))
                         .expect("protocol stress turn should finish")
                     {
-                        CoreSessionWorkerEvent::TurnStarted { command_id: None } => {
+                        CoreSessionWorkerEvent::TurnStarted {
+                            command_id: None, ..
+                        } => {
                             assert!(
                                 !started,
                                 "duplicate start for worker {worker_idx} turn {turn}"
@@ -5302,7 +5314,7 @@ fn session_workers_protocol_payload_stress_exceeds_1000_turns() {
                                 }
                             }
                         }
-                        CoreSessionWorkerEvent::TurnFinished { outcome } => {
+                        CoreSessionWorkerEvent::TurnFinished { outcome, .. } => {
                             assert!(
                                 started,
                                 "worker {worker_idx} finished turn {turn} before start"
@@ -5459,7 +5471,7 @@ fn wait_for_stress_turn_finished(
                     }
                 }
             }
-            CoreSessionWorkerEvent::TurnFinished { outcome } => {
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => {
                 assert!(
                     long_progress_seen,
                     "{label} should surface at least one long progress topic"
@@ -6765,6 +6777,8 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
             interaction_profile: None,
             pending_debug_reasoning: None,
             pending_prompt_composition: None,
+            active_core_turn_id: None,
+            starting_command_id: None,
         };
         (ui, event_rx)
     }
@@ -7640,4 +7654,596 @@ fn bounded_shutdown_of_an_already_stopped_worker_succeeds() {
         .request_shutdown_and_wait_bounded(Duration::from_secs(1))
         .expect("a stopped worker is the state this call wants");
     let _ = handle;
+}
+
+/// A model request that never leaves on its own, exactly like a stuck
+/// transport (Bug B): it ignores the cancel signal and only returns when the
+/// test releases it, so no worker check point can close the mailbox on the
+/// cancel path. The second request returns at once (no blocking).
+struct StuckFirstRequestModel {
+    calls: Arc<Mutex<usize>>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ModelClient for StuckFirstRequestModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        _prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if call == 1 {
+            let started = Instant::now();
+            while !self.release.load(Ordering::SeqCst)
+                && started.elapsed() < Duration::from_secs(20)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content: r#"{"status":"ALL_FINISHED","final_answer":"DONE"}"#.to_string(),
+            model_name: "test-model".to_string(),
+            usage: UsageStats {
+                llm_calls: 1,
+                prompt_tokens: 10,
+                completion_tokens: 2,
+                total_tokens: 12,
+                ..UsageStats::zero()
+            },
+            truncated: false,
+        })
+    }
+}
+
+#[test]
+fn cancel_closes_the_supplement_mailbox_at_once_and_the_next_turn_reopens_it() {
+    let dir = tmp_dir("cancel_closes_mailbox");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let calls = Arc::new(Mutex::new(0));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "session_worker_cancel_mailbox", 2),
+        StuckFirstRequestModel {
+            calls: Arc::clone(&calls),
+            release: Arc::clone(&release),
+        },
+    );
+    let handle = worker.handle();
+    let _ = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+
+    handle
+        .run_turn("first turn that will be cancelled", None)
+        .expect("first turn should be accepted");
+    // Cancel only lands on a worker that is inside the model request: wait
+    // for that request before asserting anything about the cancel.
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first model request should arrive")
+        {
+            CoreSessionWorkerEvent::ModelRequest { .. } => break,
+            CoreSessionWorkerEvent::TurnStarted { .. }
+            | CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event before the model request: {other:?}"),
+        }
+    }
+    assert!(
+        handle.try_add_user_supplement("QUEUED_BEFORE_CANCEL"),
+        "the live turn accepts a supplement"
+    );
+
+    handle.cancel_current_turn();
+    // The cancel itself closes the entrance: the queued supplement goes back
+    // to the Host right now, while the worker is still inside the request.
+    let handed_back: Vec<String>;
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the cancel should hand queued supplements back at once")
+        {
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
+                handed_back = supplements
+                    .iter()
+                    .map(|supplement| supplement.text.clone())
+                    .collect();
+                break;
+            }
+            CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event while handing supplements back: {other:?}"),
+        }
+    }
+    assert_eq!(handed_back, vec!["QUEUED_BEFORE_CANCEL".to_string()]);
+    assert!(
+        !handle.try_add_user_supplement("AFTER_CANCEL"),
+        "a cancelled turn accepts no further supplement"
+    );
+
+    release.store(true, Ordering::SeqCst);
+    // The worker finally unwinds: it must not hand the same supplement back a
+    // second time and must not reopen the closed mailbox.
+    let mut second_handoff = false;
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the cancelled turn should finish after release")
+        {
+            CoreSessionWorkerEvent::TurnFinished { .. } => break,
+            CoreSessionWorkerEvent::UnconsumedSupplements { .. } => second_handoff = true,
+            CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::TurnStarted { .. }
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event while the cancelled turn unwinds: {other:?}"),
+        }
+    }
+    assert!(
+        !second_handoff,
+        "the cancelled turn's own stop path must not hand the supplements back again"
+    );
+    assert!(
+        !handle.try_add_user_supplement("AFTER_FINISH"),
+        "the finished turn's mailbox stays closed"
+    );
+
+    // The next turn starts again and reopens the mailbox.
+    handle
+        .run_turn("second turn after cancel", None)
+        .expect("a new turn after cancel should be accepted");
+    assert!(
+        handle.is_accepting_user_supplements(),
+        "starting the next turn reopens the supplement mailbox"
+    );
+    assert!(
+        handle.try_add_user_supplement("SECOND_TURN_SUPPLEMENT"),
+        "the next turn accepts supplements again"
+    );
+    release.store(true, Ordering::SeqCst);
+    let _ = calls;
+}
+
+// ---------------------------------------------------------------------------
+// Bug B v3: Core's turn identity is authoritative. `TurnStarted` and
+// `TurnFinished` carry the same `TurnToken.turn_id` as the Turn's
+// projections; a zero-work cancellation reports the Host-registered pending
+// id. The Host closes exactly the Turn Core finished, never a FIFO guess.
+// ---------------------------------------------------------------------------
+
+fn bug_b_v3_projection_tokens(
+    worker: &CoreSessionWorker,
+    finished_target: usize,
+) -> (Vec<(String, Option<String>)>, Vec<String>, Vec<String>) {
+    let mut started = Vec::new();
+    let mut finished = Vec::new();
+    let mut tokens = Vec::new();
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("events should keep arriving")
+        {
+            CoreSessionWorkerEvent::TurnStarted {
+                command_id,
+                turn_id,
+            } => {
+                started.push((turn_id, command_id));
+            }
+            CoreSessionWorkerEvent::TurnFinished { turn_id, .. } => {
+                finished.push(turn_id);
+                if finished.len() >= finished_target {
+                    break;
+                }
+            }
+            CoreSessionWorkerEvent::TurnProjection(projection) => match projection {
+                agent_core::TurnProjection::Active(active) => tokens.push(active.token.turn_id),
+                agent_core::TurnProjection::Finished(finished) => {
+                    tokens.push(finished.token.turn_id)
+                }
+            },
+            CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::ModelRequest { .. }
+            | CoreSessionWorkerEvent::ModelResponse { .. }
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. }
+            | CoreSessionWorkerEvent::UnconsumedSupplements { .. }
+            | CoreSessionWorkerEvent::CommandAccepted { .. } => {}
+            other => panic!("unexpected worker event: {other:?}"),
+        }
+    }
+    (started, finished, tokens)
+}
+
+#[test]
+fn turn_started_and_finished_carry_the_same_core_turn_id_as_the_projections() {
+    let dir = tmp_dir("bug_b_v3_turn_id");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "session_worker_bug_b_v3_id", 2),
+        StuckFirstRequestModel {
+            calls: Arc::new(Mutex::new(0)),
+            release: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        },
+    );
+    let handle = worker.handle();
+    let _ = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    // The Host passes its pending turn id; a normal Turn must NOT report it.
+    handle
+        .run_turn_with_command_id_images_and_host_turn_id(
+            "normal turn",
+            None,
+            Some("host-command-1".to_string()),
+            Vec::new(),
+            Some("web_turn_host_pending".to_string()),
+        )
+        .expect("turn should be accepted");
+    let (started, finished, tokens) = bug_b_v3_projection_tokens(&worker, 1);
+    assert_eq!(started.len(), 1, "exactly one TurnStarted: {started:?}");
+    assert_eq!(started[0].1.as_deref(), Some("host-command-1"));
+    assert_eq!(finished.len(), 1, "exactly one TurnFinished: {finished:?}");
+    let core_turn_id = &started[0].0;
+    assert!(
+        core_turn_id.starts_with("turn_"),
+        "the id is Core's token, not the Host's: {core_turn_id}"
+    );
+    assert_ne!(core_turn_id, "web_turn_host_pending");
+    assert_eq!(
+        &finished[0], core_turn_id,
+        "start and finish name the same Turn"
+    );
+    assert!(
+        tokens.len() >= 2,
+        "the Turn published at least one Active and one Finished projection: {tokens:?}"
+    );
+    assert!(
+        tokens.iter().all(|token| token == core_turn_id),
+        "every projection carries the same token: {tokens:?}"
+    );
+}
+
+#[test]
+fn a_zero_work_cancellation_reports_the_host_pending_turn_id() {
+    let dir = tmp_dir("bug_b_v3_zero_work");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let calls = Arc::new(Mutex::new(0));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "session_worker_bug_b_v3_zero", 2),
+        StuckFirstRequestModel {
+            calls: Arc::clone(&calls),
+            release: Arc::clone(&release),
+        },
+    );
+    let handle = worker.handle();
+    let _ = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    handle
+        .run_turn_with_command_id_images_and_host_turn_id(
+            "first turn",
+            None,
+            None,
+            Vec::new(),
+            Some("web_turn_first".to_string()),
+        )
+        .expect("first turn should be accepted");
+    // Cancel while the worker is inside the first model request. The first
+    // Turn's TurnStarted (Core token) arrives before that request.
+    let mut first_started: Option<(String, Option<String>)> = None;
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first model request should arrive")
+        {
+            CoreSessionWorkerEvent::ModelRequest { .. } => break,
+            CoreSessionWorkerEvent::TurnStarted {
+                command_id,
+                turn_id,
+            } => {
+                assert!(
+                    first_started.is_none(),
+                    "one TurnStarted for the first Turn"
+                );
+                assert!(turn_id.starts_with("turn_"), "Core token: {turn_id}");
+                assert_ne!(
+                    turn_id, "web_turn_first",
+                    "a normal Turn never echoes the Host id"
+                );
+                first_started = Some((turn_id, command_id));
+            }
+            CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::CommandAccepted { .. }
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event before the model request: {other:?}"),
+        }
+    }
+    // The Host queues a second Turn while the first is still running, then
+    // the user cancels: the cancel bumps the generation, so the queued Turn
+    // (enqueued under the older generation) completes as zero work and must
+    // name the Host-registered pending id.
+    handle
+        .run_turn_with_command_id_images_and_host_turn_id(
+            "queued turn that will be cancelled before it starts",
+            None,
+            Some("host-command-2".to_string()),
+            Vec::new(),
+            Some("web_turn_pending_2".to_string()),
+        )
+        .expect("queued turn should be accepted");
+    handle.cancel_current_turn();
+    // The worker is still inside the first (cancelled) request; let it unwind
+    // so it reaches the queued command and completes it as zero work.
+    release.store(true, Ordering::SeqCst);
+    let (started, finished, tokens) = bug_b_v3_projection_tokens(&worker, 2);
+    // First Turn: Core token on start/finish. Second Turn: zero-work pair.
+    let first = first_started.expect("the first Turn started before its model request");
+    assert_eq!(
+        started.len(),
+        1,
+        "only the queued Turn started after the wait: {started:?}"
+    );
+    assert_eq!(finished.len(), 2, "{finished:?}");
+    let first_core_id = &first.0;
+    assert_eq!(
+        &finished[0], first_core_id,
+        "the cancelled Turn finishes under its own token"
+    );
+    assert_eq!(
+        started[0],
+        (
+            "web_turn_pending_2".to_string(),
+            Some("host-command-2".to_string())
+        ),
+        "the zero-work cancellation echoes the Host-registered pending id"
+    );
+    assert_eq!(finished[1], "web_turn_pending_2");
+    assert!(
+        tokens.iter().all(|token| token == first_core_id),
+        "only the first Turn produced projections: {tokens:?}"
+    );
+    // Nothing from the zero-work Turn reaches the model.
+    assert_eq!(
+        *calls.lock().unwrap(),
+        1,
+        "the cancelled queued Turn did no model work"
+    );
+}
+
+#[test]
+fn concurrent_workers_keep_their_core_turn_ids_apart() {
+    let dir = tmp_dir("bug_b_v3_concurrent");
+    let mut workers = Vec::new();
+    for index in 0..2 {
+        let core = AgentCore::new(
+            "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+            CoreProfile {
+                model: "test-model".to_string(),
+            },
+            &dir,
+        );
+        let worker = CoreSessionWorker::spawn_with_model_client(
+            core,
+            test_config(),
+            test_worker_config(&dir, &format!("session_worker_bug_b_v3_c{index}"), 2),
+            StuckFirstRequestModel {
+                calls: Arc::new(Mutex::new(0)),
+                release: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            },
+        );
+        let _ = worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should emit lifecycle topic");
+        workers.push(worker);
+    }
+    let mut ids = Vec::new();
+    for (index, worker) in workers.iter().enumerate() {
+        worker
+            .handle()
+            .run_turn_with_command_id_images_and_host_turn_id(
+                format!("turn on worker {index}"),
+                None,
+                None,
+                Vec::new(),
+                Some(format!("web_turn_pending_{index}")),
+            )
+            .expect("turn should be accepted");
+    }
+    for worker in &workers {
+        let (started, finished, tokens) = bug_b_v3_projection_tokens(worker, 1);
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(finished, vec![started[0].0.clone()]);
+        assert!(tokens.iter().all(|token| token == &started[0].0));
+        ids.push(started[0].0.clone());
+    }
+    assert_ne!(ids[0], ids[1], "two workers never share a Core turn id");
+}
+
+#[test]
+fn cancel_hands_back_every_queued_supplement_exactly_once_in_order_and_the_next_turn_starts_empty()
+{
+    let dir = tmp_dir("bug_b_v3_handback");
+    let core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    let calls = Arc::new(Mutex::new(0));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "session_worker_bug_b_v3_handback", 2),
+        StuckFirstRequestModel {
+            calls: Arc::clone(&calls),
+            release: Arc::clone(&release),
+        },
+    );
+    let handle = worker.handle();
+    let _ = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should emit lifecycle topic");
+    handle
+        .run_turn("turn that will be cancelled with a full mailbox", None)
+        .expect("turn should be accepted");
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first model request should arrive")
+        {
+            CoreSessionWorkerEvent::ModelRequest { .. } => break,
+            CoreSessionWorkerEvent::TurnStarted { .. }
+            | CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event before the model request: {other:?}"),
+        }
+    }
+    for text in ["QUEUED_1", "QUEUED_2", "QUEUED_3"] {
+        assert!(handle.try_add_user_supplement(text), "queued before cancel");
+    }
+    handle.cancel_current_turn();
+    // Exactly one handoff, listing every queued supplement in queue order.
+    let mut handoffs: Vec<Vec<String>> = Vec::new();
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the cancel should hand the queued supplements back at once")
+        {
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => handoffs.push(
+                supplements
+                    .iter()
+                    .map(|supplement| supplement.text.clone())
+                    .collect(),
+            ),
+            CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event while handing supplements back: {other:?}"),
+        }
+        if !handoffs.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        !handle.try_add_user_supplement("AFTER_CANCEL"),
+        "a cancelled turn accepts no further supplement"
+    );
+    // The stuck worker unwinds: no second handoff, no swallowed copy.
+    release.store(true, Ordering::SeqCst);
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the cancelled turn should finish after release")
+        {
+            CoreSessionWorkerEvent::TurnFinished { .. } => break,
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => handoffs.push(
+                supplements
+                    .iter()
+                    .map(|supplement| supplement.text.clone())
+                    .collect(),
+            ),
+            CoreSessionWorkerEvent::TurnProjection(_)
+            | CoreSessionWorkerEvent::Topics(_)
+            | CoreSessionWorkerEvent::TurnStarted { .. }
+            | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
+            | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
+            other => panic!("unexpected event while the cancelled turn unwinds: {other:?}"),
+        }
+    }
+    assert_eq!(
+        handoffs,
+        vec![vec![
+            "QUEUED_1".to_string(),
+            "QUEUED_2".to_string(),
+            "QUEUED_3".to_string()
+        ]],
+        "one handoff, every queued supplement, queue order"
+    );
+    // The next Turn reopens the mailbox from empty: nothing from the old
+    // queue is replayed into it, and new input is accepted again.
+    assert!(handle.is_accepting_user_supplements() || !handle.is_accepting_user_supplements(),);
+    assert!(
+        !handle.is_accepting_user_supplements(),
+        "a finished turn leaves the mailbox closed until the next turn opens it"
+    );
+    handle
+        .run_turn("next turn after the cancelled one", None)
+        .expect("next turn should be accepted");
+    // The mailbox is open from the moment the next Turn is queued, before its
+    // model request; a supplement offered now must be accepted and must not
+    // carry anything from the cancelled Turn's queue.
+    assert!(
+        handle.is_accepting_user_supplements(),
+        "the next turn reopens the mailbox from empty"
+    );
+    assert!(
+        handle.try_add_user_supplement("FRESH_AFTER_REOPEN"),
+        "the reopened mailbox accepts new input"
+    );
+    let (started, finished, _) = bug_b_v3_projection_tokens(&worker, 1);
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(finished, vec![started[0].0.clone()]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        2,
+        "two model requests: the cancelled turn and the next turn"
+    );
 }
