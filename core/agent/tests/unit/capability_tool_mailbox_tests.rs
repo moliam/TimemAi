@@ -548,6 +548,275 @@ fn mailbox_send_reports_a_host_refusal_instead_of_a_delivery() {
     assert!(!text.contains("Mail sent to"), "{text}");
 }
 
+/// One `send` action covers the three `to` shapes: a single id is a direct
+/// send with its historical result text, an array is one shared multi mail,
+/// and `all` defers the roster to the Host exactly like the legacy name.
+#[test]
+fn mailbox_send_addresses_one_id_an_array_or_the_whole_team() {
+    let mut core = mailbox_test_core("send_shapes");
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+
+    let text = run_recording(&mut core, json!({"to": "id_a", "msg": "one"}), &mut runtime);
+    let payload = sent_payload(&runtime);
+    assert_eq!(payload["audience"], "direct", "{payload}");
+    assert_eq!(payload["to"], "id_a");
+    assert!(payload.get("recipients").is_none(), "{payload}");
+    assert!(
+        text.contains("Mail sent to mailbox id_a (mail id mail_abc123)"),
+        "{text}"
+    );
+
+    let text = run_recording(
+        &mut core,
+        json!({"action": "send", "to": ["id_a", " id_b ", "id_a", ""], "msg": "two"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[1].payload;
+    assert_eq!(payload["audience"], "multi", "{payload}");
+    assert_eq!(payload["recipients"], json!(["id_a", "id_b"]), "{payload}");
+    assert_eq!(
+        payload["to"], "id_a",
+        "older hosts still deliver to one address"
+    );
+    assert!(
+        text.contains("Mail sent to 2 recipients") && text.contains("Every recipient is woken"),
+        "{text}"
+    );
+
+    let text = run_recording(&mut core, json!({"to": "all", "msg": "team"}), &mut runtime);
+    let payload = &runtime.topics[2].payload;
+    assert_eq!(payload["audience"], "team", "{payload}");
+    assert_eq!(payload["to"], "");
+    assert!(
+        payload.get("recipients").is_none(),
+        "the Host expands the roster: {payload}"
+    );
+    assert!(
+        text.contains("Mail sent to the team") && text.contains("action `reply`"),
+        "{text}"
+    );
+}
+
+/// A JSON-stringified array is unpacked (the leniency `send_multi` always
+/// had), but nothing else is: a comma-joined scalar stays one address so the
+/// recipient scope is never widened beyond what the caller spelled out.
+#[test]
+fn mailbox_send_unpacks_a_stringified_array_but_never_splits_on_commas() {
+    let mut core = mailbox_test_core("send_stringified");
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"to": "[\"id_a\",\"id_b\"]", "msg": "both"}),
+        &mut runtime,
+    );
+    assert_eq!(
+        sent_payload(&runtime)["recipients"],
+        json!(["id_a", "id_b"]),
+        "{text}"
+    );
+
+    // Comma scalar: exactly one address (the Host will refuse it as
+    // unreachable); it must never fan out to id_a and id_b.
+    let text = run_recording(
+        &mut core,
+        json!({"to": "id_a,id_b", "msg": "scoped"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[1].payload;
+    assert_eq!(payload["audience"], "direct", "{payload}");
+    assert_eq!(payload["to"], "id_a,id_b", "{payload}");
+    assert!(payload.get("recipients").is_none(), "{payload}");
+    assert!(!text.contains("2 recipients"), "{text}");
+
+    for missing in [
+        json!({"msg": "no address"}),
+        json!({"action": "send", "msg": "no address"}),
+        json!({"to": "", "msg": "blank"}),
+        json!({"to": "[]", "msg": "empty list"}),
+        json!({"to": [], "msg": "empty array"}),
+    ] {
+        let text = run(&mut core, missing.clone());
+        assert!(text.contains("to_required"), "{missing} -> {text}");
+    }
+
+    // `all` is a team address only as a bare scalar. Inside an array — alone,
+    // stringified, or beside an id — it is refused, and deduplication of
+    // `id_all`/`all` can never promote the array to a team send.
+    for mixed in [
+        json!({"to": ["all"], "msg": "who?"}),
+        json!({"to": "[\"all\"]", "msg": "who?"}),
+        json!({"to": ["all", "id_a"], "msg": "who?"}),
+        json!({"to": "[\"all\",\"id_a\"]", "msg": "who?"}),
+        json!({"to": ["all", "id_all"], "msg": "who?"}),
+        json!({"to": ["id_all", "all"], "msg": "who?"}),
+    ] {
+        let text = run(&mut core, mixed.clone());
+        assert!(
+            text.contains("to_invalid") && !text.contains("Mail sent"),
+            "{mixed} -> {text}"
+        );
+    }
+}
+
+/// `all` on a Session without a team is refused by the Host with a reason;
+/// the tool reports it as not sent instead of a delivery.
+#[test]
+fn mailbox_send_all_without_a_team_reports_the_host_refusal() {
+    let mut core = mailbox_test_core("send_all_no_team");
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: Some("this Agent is not in a team, so there is no one to send to".to_string()),
+    };
+    let text = run_recording(
+        &mut core,
+        json!({"to": "all", "msg": "anyone?"}),
+        &mut runtime,
+    );
+    assert_eq!(sent_payload(&runtime)["audience"], "team");
+    assert!(
+        text.contains("Mail not sent") && text.contains("not in a team"),
+        "{text}"
+    );
+    assert!(!text.contains("Mail sent"), "{text}");
+}
+
+/// The legacy action names keep their contract so older callers and the
+/// emit_content schema keep working after the description stopped naming them.
+#[test]
+fn mailbox_send_keeps_the_legacy_action_names() {
+    let mut core = mailbox_test_core("send_legacy");
+    let mut runtime = RecordingRuntime {
+        partial: false,
+        topics: Vec::new(),
+        initially_read: false,
+        error: None,
+    };
+    let team = run_recording(
+        &mut core,
+        json!({"action": "send_team", "msg": "ship it"}),
+        &mut runtime,
+    );
+    assert_eq!(sent_payload(&runtime)["audience"], "team");
+    assert!(team.contains("Mail sent to the team"), "{team}");
+
+    let multi = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["id_a", "id_b"], "msg": "both"}),
+        &mut runtime,
+    );
+    assert_eq!(runtime.topics[1].payload["audience"], "multi");
+    assert!(multi.contains("Mail sent to 2 recipients"), "{multi}");
+
+    // The legacy name promised an array of ids only: `["all"]` stays an
+    // ordinary address there (the Host refuses it), never a team blast.
+    let stray = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["all"], "msg": "legacy"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[2].payload;
+    assert_eq!(payload["audience"], "multi", "{payload}");
+    assert_eq!(payload["to"], "all", "{payload}");
+    assert!(!stray.contains("Mail sent to the team"), "{stray}");
+    let stray = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["all", "id_a"], "msg": "legacy"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[3].payload;
+    assert_eq!(payload["audience"], "multi", "{payload}");
+    assert_eq!(payload["recipients"], json!(["all", "id_a"]), "{payload}");
+    assert!(!stray.contains("Mail sent to the team"), "{stray}");
+
+    // Frozen v7 compatibility: the legacy name keeps the lenient list parser
+    // with its comma split, so a comma scalar addresses both ids (audience
+    // multi) exactly as the frozen binary did — only the new `send` is strict.
+    let comma = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": "id_a,id_b", "msg": "legacy"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[4].payload;
+    assert_eq!(payload["audience"], "multi", "{payload}");
+    assert_eq!(payload["recipients"], json!(["id_a", "id_b"]), "{payload}");
+    assert!(comma.contains("Mail sent to 2 recipients"), "{comma}");
+
+    // `["all", id]` under the legacy name: the id is delivered, `all` is an
+    // ordinary address the Host refuses per recipient — a partial result, not
+    // a whole-mail refusal and never a team blast (v7 behaviour).
+    runtime.partial = true;
+    let partial = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": ["all", "id_a"], "msg": "legacy"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[5].payload;
+    assert_eq!(payload["audience"], "multi", "{payload}");
+    assert_eq!(payload["recipients"], json!(["all", "id_a"]), "{payload}");
+    assert!(
+        partial.contains("Mail partially sent") && partial.contains("all"),
+        "{partial}"
+    );
+    assert!(!partial.contains("Mail sent to the team"), "{partial}");
+    runtime.partial = false;
+
+    // Frozen v7 compatibility: a bare single id string under the legacy name
+    // is one id with audience multi (one mail id, one recipient).
+    let bare = run_recording(
+        &mut core,
+        json!({"action": "send_multi", "to": "id_a", "msg": "legacy"}),
+        &mut runtime,
+    );
+    let payload = &runtime.topics[6].payload;
+    assert_eq!(payload["audience"], "multi", "{payload}");
+    assert_eq!(payload["to"], "id_a", "{payload}");
+    assert!(payload.get("recipients").is_none(), "{payload}");
+    assert!(
+        bare.contains("1 recipients") || bare.contains("Mail sent"),
+        "{bare}"
+    );
+    assert!(!bare.contains("Mail sent to the team"), "{bare}");
+
+    // emit_content addresses mail through the same validator.
+    let valid = |args: serde_json::Value| check_output_target(&core, &args);
+    assert!(valid(json!({"to": "all"})).is_ok());
+    assert!(valid(json!({"to": ["id_a", "id_b"]})).is_ok());
+    assert!(valid(json!({"action": "send_team"})).is_ok());
+    assert!(valid(json!({"action": "send", "msg": "x"})).is_err());
+    assert!(valid(json!({"action": "send", "to": "x", "mail_id": "m1"})).is_err());
+    // emit_content shares the classifier: send accepts all/ids, send_multi ids only.
+    assert!(valid(json!({"action": "send", "to": ["all", "id_a"]})).is_err());
+    assert!(
+        valid(json!({"action": "send", "to": ["all"]})).is_err(),
+        "array all is never a team address"
+    );
+    assert!(valid(json!({"action": "send", "to": "[\"all\"]"})).is_err());
+    assert!(
+        valid(json!({"action": "send_multi", "to": ["all"]})).is_ok(),
+        "ids-only contract: all is an ordinary address"
+    );
+    // v7 preflight is restored verbatim for the legacy name: `to` must be a
+    // nonempty array of nonblank ids. A bare string is rejected at preflight
+    // exactly as v7 did (the direct mailbox tool never preflighted it, which
+    // is why the frozen binary delivered a bare single id with audience multi).
+    assert!(valid(json!({"action": "send_multi", "to": "id_a"})).is_err());
+    assert!(valid(json!({"action": "send_multi", "to": "all"})).is_err());
+    assert!(valid(json!({"action": "send_multi", "to": ["id_a", ""]})).is_err());
+    assert!(valid(json!({"action": "send", "to": ["", " "]})).is_err());
+}
+
 #[test]
 fn mailbox_reply_excludes_the_sender_under_either_address_spelling() {
     let mut core = mailbox_test_core("reply_self_spelling");

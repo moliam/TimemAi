@@ -255,6 +255,82 @@ fn mailbox_read_uses_owned_body_and_runtime_turn_cannot_display() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// The destination is validated by the same strict classifier the mailbox
+/// tool executes with, and it is validated before any source is collected:
+/// an invalid address fails as an address error, never as a readfile error,
+/// and no shell or file is touched on the way.
+#[test]
+fn mailbox_destination_address_errors_preempt_source_collection() {
+    let (mut core, mut sink, root) = fixture("mail_preflight");
+    let missing = root.join("does-not-exist.txt");
+    for (args, detail) in [
+        (json!({"to": ["all", "id_a"]}), "to_invalid"),
+        (json!({"to": "[]"}), "to_required"),
+        (json!({"to": []}), "to_required"),
+        (json!({"action": "send"}), "to_required"),
+    ] {
+        let out = run(
+            &mut core,
+            &mut sink,
+            json!({"parts":[{"readfile":{"path":missing}}],"mailbox":args}),
+        );
+        assert_eq!(out.status, ActionStatus::Failed, "{args}");
+        assert!(
+            out.text.contains("expected send + to") || out.text.contains(detail),
+            "address error must be reported, not a source error: {args} -> {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("readfile"),
+            "preflight must fail before touching the source: {args} -> {}",
+            out.text
+        );
+    }
+    assert!(
+        sink.events.is_empty(),
+        "no mail topic may be emitted for an invalid destination: {:?}",
+        sink.events
+    );
+    // The same classifier accepts every documented shape at preflight, and
+    // the as_final_answer label names the audience the mail layer resolved:
+    // the legacy team action and the scalar `all` both read "current team",
+    // an id list names the ids. No raw-JSON re-reading of the action.
+    for (args, label) in [
+        (json!({"to": "id_a"}), "mailbox `id_a`"),
+        (json!({"to": ["id_a", "id_b"]}), "mailbox `id_a`, `id_b`"),
+        (
+            json!({"to": "[\"id_a\",\"id_b\"]"}),
+            "mailbox `id_a`, `id_b`",
+        ),
+        (json!({"to": "all"}), "mailbox current team"),
+        (json!({"action": "send_team"}), "mailbox current team"),
+    ] {
+        let out = run(
+            &mut core,
+            &mut sink,
+            json!({"parts":[{"text":"x"}],"mailbox":args,"as_final_answer":true}),
+        );
+        assert_eq!(
+            out.status,
+            ActionStatus::Completed,
+            "{args} -> {}",
+            out.text
+        );
+        let final_text = core.take_turn_finished_summary().unwrap_or_default();
+        assert!(
+            final_text.contains(&format!("Target: {label} — accepted for delivery")),
+            "{args}: final label must name the resolved audience: {final_text}"
+        );
+    }
+    // An `all` inside an array is never promoted to the team.
+    let out = run(
+        &mut core,
+        &mut sink,
+        json!({"parts":[{"text":"x"}],"mailbox":{"to":["all"]}}),
+    );
+    assert_eq!(out.status, ActionStatus::Failed, "{}", out.text);
+}
+
 #[test]
 fn explicit_finish_and_local_only_progress() {
     let (mut core, mut sink, root) = fixture("local");

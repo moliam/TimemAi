@@ -321,7 +321,11 @@ impl Plan {
                     Some(&mut recipients),
                     crate::host::MailSendSource::EmitContent,
                 );
-                let target = if mail["action"] == "send_team" {
+                // The label names the audience the mail layer resolved, not a
+                // re-reading of raw JSON: the legacy `send_team`, the scalar
+                // `to:"all"`, and any explicit id list all come from the same
+                // classifier `execute_send` used.
+                let target = if recipients.is_empty() {
                     "current team".into()
                 } else {
                     recipients

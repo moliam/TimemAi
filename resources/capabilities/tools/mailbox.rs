@@ -1,5 +1,6 @@
 use crate::response_protocol::ParsedAction;
 use crate::{ActionExecution, ActionOutcome, ActionRuntime, AgentCore};
+use serde_json::Value;
 
 /// Default and maximum entry count surfaced by `list`/`search`.
 const MAILBOX_LIST_DEFAULT_COUNT: u64 = 20;
@@ -73,7 +74,16 @@ pub(crate) fn check_output_target(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("send")
     {
-        "send" => valid(&args["to"]) && !fields.contains_key("mail_id"),
+        // `send` addresses one id, an array of ids, or the whole team (`all`)
+        // and is validated by the same strict classifier the execution path
+        // uses. The legacy `send_multi` keeps its pre-existing contract
+        // verbatim (a nonempty array of nonblank ids), as the frozen v7 did.
+        "send" => {
+            matches!(
+                classify_send_to(args.get("to")),
+                SendAddress::Ids(_) | SendAddress::Team
+            ) && !fields.contains_key("mail_id")
+        }
         "send_multi" => {
             args["to"]
                 .as_array()
@@ -90,7 +100,7 @@ pub(crate) fn check_output_target(
     };
     if !addressed {
         return Err(
-            "expected send + to, send_multi + to array, send_team or reply + existing mail_id",
+            "expected send + to (an id, ids, or all), send_multi + to array, send_team or reply + existing mail_id",
         );
     }
     Ok(())
@@ -130,21 +140,25 @@ pub(crate) fn execute_send(
     .unwrap_or(crate::host::MAILBOX_DEFAULT_QUEUE_TIMEOUT_SECS);
     let resp_timeout = parse_secs(&str_field(action, "resp_timeout"))
         .unwrap_or(crate::host::MAILBOX_DEFAULT_RESP_TIMEOUT_SECS);
-    // Addressing modes. `send` keeps the one-recipient contract; the others
-    // are additive and all resolve to a deduplicated recipient list so the
-    // Host performs one delivery with one mail id every participant shares.
+    // Addressing modes. `send` takes one mailbox id, an array of ids, or
+    // `all` for the whole team; every mode resolves to a deduplicated
+    // recipient list so the Host performs one delivery with one mail id
+    // every participant shares. `send_team` and `send_multi` are the legacy
+    // action names for the team and array shapes and stay accepted.
+    // `all` is a team address only under the documented `send`. The legacy
+    // `send_multi` keeps its v7 path verbatim — the lenient list parser with
+    // its comma split, the `tos` alias — and simply never resolves to a team:
+    // a stray `all` there is an ordinary address the Host refuses per recipient.
     let (recipients, audience) = match kind {
-        "send" => {
-            let to = str_field(action, "to");
-            if to.is_empty() {
-                return failed(
-                    "Cannot send mail: the recipient mailbox id in `to` is required (detail: \
-             to_required). Provide the destination mailbox id, for example id_1a2b3c4d, \
-             and retry.",
-                );
+        "send" => match classify_send_to(action.raw_input.get("to")) {
+            SendAddress::Missing => return failed(SEND_TO_REQUIRED),
+            SendAddress::Invalid => return failed(SEND_TO_INVALID),
+            SendAddress::Team => (Vec::new(), "team"),
+            SendAddress::Ids(tos) => {
+                let audience = if tos.len() > 1 { "multi" } else { "direct" };
+                (tos, audience)
             }
-            (vec![to], "direct")
-        }
+        },
         // The Host owns team membership, so the recipient list is expanded
         // there from the sender's current team; the model never enumerates.
         "send_team" => (Vec::new(), "team"),
@@ -153,6 +167,8 @@ pub(crate) fn execute_send(
             tos.extend(action.input_list("tos"));
             let tos = dedupe_nonempty(tos);
             if tos.is_empty() {
+                // v7 wording verbatim: the legacy name has no team form, so
+                // the retry hint must not suggest `all`.
                 return failed(
                     "Cannot send mail: `to` must list at least one mailbox id (detail: \
              to_required). Pass an array of ids, for example [\"id_1a2b3c4d\", \"id_9f8e7d6c\"].",
@@ -307,6 +323,74 @@ pub(crate) fn execute_send(
     ActionExecution::Completed(ActionOutcome::completed(format!(
         "{head}: {resp_text}.{wake_note}{reply_note} A read receipt, timeout, or failure notice will arrive as a [mailbox] message naming this id."
     )))
+}
+
+const SEND_TO_REQUIRED: &str = "Cannot send mail: the recipient in `to` is required (detail: \
+     to_required). Pass a mailbox id, an array of ids, or \"all\" for the whole team, and retry.";
+const SEND_TO_INVALID: &str = "Cannot send mail: `to` mixes \"all\" with mailbox ids (detail: \
+     to_invalid). Send \"all\" alone for the whole team, or list the ids without \"all\".";
+
+/// The strict `send` classifier. Only the documented shapes are recognised:
+/// a native array, a JSON-stringified array (models do stringify), or one
+/// nonblank string. There is deliberately no comma fallback: `"id_a,id_b"` is
+/// one (undeliverable) address, never a widened recipient list.
+///
+/// The team address is the **scalar** `"all"` and nothing else. An `all`
+/// anywhere inside an array — native or stringified, alone or beside ids — is
+/// ambiguous and refused, so the array form can never be upgraded to a blast
+/// and deduplication can never turn `["all","id_all"]` into a team send.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SendAddress {
+    Missing,
+    Invalid,
+    Team,
+    Ids(Vec<String>),
+}
+
+pub(crate) fn classify_send_to(value: Option<&Value>) -> SendAddress {
+    let Some(value) = value else {
+        return SendAddress::Missing;
+    };
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return SendAddress::Missing;
+            }
+            // A stringified array is handled by the array rules below; a bare
+            // string is exactly one address.
+            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(text) {
+                return classify_send_items(&parsed);
+            }
+            if text.eq_ignore_ascii_case("all") {
+                return SendAddress::Team;
+            }
+            SendAddress::Ids(vec![text.to_string()])
+        }
+        Value::Array(items) => {
+            let parsed: Vec<String> = items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string).unwrap_or_default())
+                .collect();
+            classify_send_items(&parsed)
+        }
+        _ => SendAddress::Missing,
+    }
+}
+
+fn classify_send_items(items: &[String]) -> SendAddress {
+    // Judge `all` on the raw items before deduplication: `id_all` and `all`
+    // share a bare key, so dedup first would silently drop the `all` and
+    // turn the array into a direct send to `id_all`.
+    let has_all = items.iter().any(|to| to.trim().eq_ignore_ascii_case("all"));
+    let tos = dedupe_nonempty(items.to_vec());
+    if tos.is_empty() {
+        return SendAddress::Missing;
+    }
+    if has_all {
+        return SendAddress::Invalid;
+    }
+    SendAddress::Ids(tos)
 }
 
 /// Non-empty, trimmed, order-preserving deduplication of mailbox ids; two

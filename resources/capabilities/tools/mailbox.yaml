@@ -8,29 +8,25 @@ description: |
   unique mailbox ID. Outgoing mail includes yours automatically; `list` shows it.
   You cannot mail yourself.
 
-  Send with `msg` and choose `action`:
-  - `send` (default): one `to` ID; always wakes the recipient.
-  - `send_team`: all teammates in `RESIDENT DELTA: team members`; omit `to`.
-  - `send_multi`: a nonempty `to` array of IDs.
-  - `reply`: use `mail_id` to reach the original sender and other recipients, excluding yourself.
+  Send with `msg` and `to` (`action` defaults to `send`):
+  - `"to":"id_abc123"`: one recipient.
+  - `"to":["id_abc123","id_def456"]`: those recipients.
+  - `"to":"all"`: every teammate in `RESIDENT DELTA: team members`.
 
-  Mail reaches every listed recipient and wakes them, whether they are idle
-  or busy (a busy Agent reads it in its current work); no polling needed.
-  Who wakes is decided by the recipient list alone, never by the body: an
-  `@id_abc123` or `@all` in `msg` is plain text and changes nothing.
-  On partial acceptance, never resend to accepted recipients. A group read
-  receipt confirms at least one handoff, not all. Read receipts, timeouts and
-  failures appear once, in the result or a `[mailbox]` notice that survives restarts.
+  Every listed recipient is woken on delivery (busy Agents read it in their
+  current work); no polling needed. `@id_x` or `@all` in `msg` is plain text
+  and changes nothing. On partial acceptance, never resend to accepted
+  recipients.
 
-  History: `list` previews sent and received mail newest first; `search` shows
-  context around the first `query` match; `read` opens a full mail by `mail_id`.
+  History: `list` newest first; `search` by `query`; `read` by `mail_id`;
+  `reply` answers the sender and the other recipients of that mail.
 input_schema: |
   {
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "action": {"type":"string","enum":["send","send_team","send_multi","reply","list","search","read"],"description":"Defaults to send."},
-      "to": {"type":["string","array"],"items":{"type":"string"},"minItems":1,"description":"Mailbox ID (id_abc123 or abc123) for send; IDs for send_multi."},
+      "action": {"type":"string","enum":["send","send_team","send_multi","reply","list","search","read"],"description":"Defaults to send. send_team and send_multi are legacy names for send with to:\"all\" and send with an array of ids."},
+      "to": {"type":["string","array"],"items":{"type":"string"},"minItems":1,"description":"Required for send, no default: one mailbox ID (id_abc123 or abc123), an array of IDs, or \"all\" for the whole team."},
       "msg": {"type":"string","description":"Required for sends and replies. Max 64 KiB; use files for larger payloads."},
       "wakeup": {"type":"string","enum":["mention","all"],"description":"Legacy; accepted for older callers and ignored. Every recipient is woken on delivery."},
       "query": {"type":"string","description":"Case-insensitive body text for search (up to 128 words of context per side)."},
@@ -42,4 +38,8 @@ input_schema: |
     }
   }
 example_json: |
-  {"mailbox":{"to":"id_abc123","msg":"Please run the tests."}}
+  [
+    {"mailbox":{"to":"id_abc123","msg":"Please run the tests."}},
+    {"mailbox":{"to":["id_abc123","id_def456"],"msg":"FYI both."}},
+    {"mailbox":{"to":"all","msg":"Ship it."}}
+  ]
