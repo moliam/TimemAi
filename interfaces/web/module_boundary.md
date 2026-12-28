@@ -298,6 +298,36 @@ It may contain:
   `src/mem_switch_confirm_dialog.tsx`: it renders the Host boundary and emits user intent only;
   Session inspection, pending state, command delivery, and failure handling remain in the parent
   composition.
+- MEM self-rescue (`src/mem_rescue.tsx`): the interface renders the Host's verdict and never
+  judges files. A snapshot whose `server.mem_diagnostic` lists quarantined files — in the `ok`
+  state too, since endpoint/MCP/role-library/single-record isolation happens there — mounts
+  `MemDiagnosticBanner`, a `role="status"` surface under the runtime banner with the title, the
+  lead, the items (product name per kind, an unknown kind reads as generic data, the file, the
+  backup path with `user-select: all` and Copy → Copied, the Host's redacted `message`) and three
+  actions. Hide dismisses it for this run only; a reload or a new hello that still lists files
+  shows it again — hide is the parent's per-connection flag, reset by every hello, never
+  remembered across a same-document reconnect. Nothing else is disabled: composer, sidebar,
+  settings and Agent creation stay usable. Reset opens `MemResetDialog`: Cancel holds the default
+  focus, Enter never confirms, the confirmation name is the Host's `server.mem_reset_confirm_name`
+  shown as text and typed exactly (the client never derives it from a path — a POSIX name may
+  hold a `\`; without the field, an older Host, the input and the action stay disabled and the
+  dialog says the name is unavailable), `stop_running` is sent only when the user ticked the box while work
+  runs; `mem_reset_confirm_mismatch` and `mem_switch_active_sessions_confirmation_required` arrive
+  on the `command_ack` and keep the dialog with the typed name. Success is not a client state: the
+  Host reloads the workspace in place and the next hello ends the pending state (`clearAllPendingCommands`).
+  Switch sends `mem_spaces_list`; `mem_spaces_listed` is a direct connection-local read result
+  (`wire_delivery.ts`, like the temporary-items list) listing every workspace with the Host's
+  `healthy`/`reason`/`current` — the current one is disabled, an unhealthy one stays selectable —
+  and a pick goes through the existing confirmed `mem_switch` path. Download writes a redacted
+  JSON (verdict, version, space, quarantined files' kind/file/backup_path/message, time) with no
+  content, token or conversation.
+- Runtime outage is one persistent `RuntimeBanner` (`role="status"`), never a modal and never a
+  countdown: `lost` (was connected, reconnecting with backoff), `unavailable` (≥3 failed attempts,
+  Retry) and `never` (`!runtimeEverConnected && reconnectAttempt >= 3`: the terminal hint, Retry,
+  no reset — without a Host nothing can touch files). Retry calls `reconnectNowRef`, set by the
+  socket effect: it cancels the pending backoff, closes a half-open socket and connects at once;
+  an older socket's late close schedules nothing (`socket.current !== null` guard). The banner
+  disappears on the next hello. No `window.close`, no `about:blank`, no `role="timer"`.
 - A right-side Worker Role library shared across Sessions in the active memory
   space. The browser may select Roles per outgoing Session message, create and
   rename groups, and use dnd-kit for keyboard/pointer-accessible ordering and

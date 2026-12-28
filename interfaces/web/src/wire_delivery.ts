@@ -18,6 +18,9 @@ const DIRECT_EVENT_TYPES: ReadonlySet<WireEvent["type"]> = new Set([
   "session_turns",
   "session_turn_located",
   "mem_temporary_items",
+  // The workspace list answers its own command on this connection, like the
+  // temporary-items list; it is a read result, not authoritative state.
+  "mem_spaces_listed",
   "chat_search_result",
   "favorites_list",
   "favorite_created",

@@ -862,6 +862,30 @@ export type MemStorageUsage = {
 export type ModelToolResultBytes = 8192 | 10240 | 16384 | 20480 | 30720;
 export type ContextCompressThresholdPercent = 80 | 85 | 90 | 95 | 100;
 
+export type MemDiagnosticKind =
+  | "session_record" | "session_index" | "session_groups" | "mem_settings"
+  | "temporary_maintenance" | "model_endpoints" | "mcp_config" | "role_library"
+  | "message_queue";
+
+/** One workspace under the data dir as the Host judged it: `healthy` is the
+ * Host's verdict (dir present, key files parse), `reason` its stable code. */
+export type MemSpaceInfo = {
+  path: string;
+  name: string;
+  /** The reset confirmation name for this space when it is the Host's own. */
+  mem_reset_confirm_name?: string;
+  healthy: boolean;
+  reason: string | null;
+  current: boolean;
+};
+
+export type MemDiagnosticItem = {
+  kind: MemDiagnosticKind | string;
+  file: string;
+  backup_path: string | null;
+  message: string;
+};
+
 export type Snapshot = {
   server: {
     version: string;
@@ -878,6 +902,20 @@ export type Snapshot = {
     debug_mode: boolean;
     performance_trace: boolean;
     restoring?: boolean;
+    /** The Host's own verdict on its persisted data: `degraded` means at least
+        one file was quarantined and defaults took over. The client renders it
+        and never judges files itself. */
+    mem_status?: "ok" | "degraded";
+    /** Every file the Host quarantined on this start, also in the `ok` state
+        (endpoint, MCP, role-library and single-record isolation). Empty or
+        absent when nothing was quarantined. Paths are the user's own and may
+        be shown and copied; `message` is already redacted by the Host. */
+    mem_diagnostic?: MemDiagnosticItem[];
+    /** The exact text a `mem_reset` must echo back: the Host's own
+        `memory_dir.file_name()`, verbatim (a POSIX name may hold `\`). The
+        client shows and compares it and never derives it from a path;
+        absent on an older Host, where a reset is refused fail-closed. */
+    mem_reset_confirm_name?: string;
     mem: {
       space: string;
       data_dir: string;
@@ -1205,6 +1243,7 @@ export type WireEvent =
       system?: SystemResourceUsage | null;
     }
   | { type: "mem_temporary_items"; items: MemTemporaryItem[]; error?: string }
+  | { type: "mem_spaces_listed"; spaces: MemSpaceInfo[]; error?: string }
   | { type: "file_uploaded"; session_id: string; file: Attachment }
   | { type: "attachment_removed"; session_id: string; attachment_id: string }
   | {
@@ -1643,6 +1682,15 @@ export type ClientCommand =
   | { type: "mcp_session_share_group"; session_id: string }
   | { type: "mcp_server_secrets_reveal"; server_id: string }
   | { type: "mem_switch"; path: string; stop_running: boolean }
+  /** Resets the current workspace: the Host renames it as a backup and
+      restarts with an empty one. `confirm` is the workspace folder name
+      (`basename(memory_dir)`) exactly as shown; the Host validates it again
+      (`mem_reset_confirm_mismatch`) and refuses while work runs unless
+      `stop_running` is set (`mem_switch_active_sessions_confirmation_required`). */
+  | { type: "mem_reset"; confirm: string; stop_running?: boolean }
+  /** Lists every workspace under the Host's data dir; unhealthy ones are
+      listed too so the user can switch into one to rescue it. */
+  | { type: "mem_spaces_list" }
   | {
       type: "mem_temporary_retention_update";
       days: 1 | 5 | 10 | null;

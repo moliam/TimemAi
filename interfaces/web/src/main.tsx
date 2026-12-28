@@ -170,6 +170,7 @@ import {
   MemSwitchCandidate,
   MemSwitchConfirmDialog,
 } from "./mem_switch_confirm_dialog";
+import { MemDiagnosticBanner, MemSpacesDialog } from "./mem_rescue";
 import ExternalAccessRecoveryDialog from "./external_access_recovery_dialog";
 import { loadToolGenEnabled, saveToolGenEnabled } from "./beta_features";
 import {
@@ -207,6 +208,7 @@ import {
   WorkerRoleLibrary,
   SessionGroup,
   type Choice,
+  type MemSpaceInfo
 } from "./protocol";
 import {
   applyWorkerRoleMutation,
@@ -925,13 +927,9 @@ function TimemApp() {
   const [snapshotReady, setSnapshotReady] = useState(false);
   const [runtimeEverConnected, setRuntimeEverConnected] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
-  const [
-    runtimeUnavailableDialogDismissed,
-    setRuntimeUnavailableDialogDismissed,
-  ] = useState(false);
-  const [runtimeShutdownSeconds, setRuntimeShutdownSeconds] = useState<
-    number | null
-  >(null);
+  /** Reconnects now instead of waiting out the backoff; set by the socket
+      effect, so a banner button never owns socket state itself. */
+  const reconnectNowRef = useRef<(() => void) | null>(null);
   const [showToolRepo, setShowToolRepo] = useState(false);
   const [showTimers, setShowTimers] = useState(false);
   const [showMailbox, setShowMailbox] = useState(false);
@@ -1163,6 +1161,15 @@ function TimemApp() {
     Record<string, { name: string; bytes: number }>
   >({});
   const [pendingMemSwitch, setPendingMemSwitch] = useState(false);
+  // MEM self-rescue: the banner is dismissed for this run only; a reload or a
+  // snapshot that still lists quarantined files shows it again.
+  const [memDiagnosticHidden, setMemDiagnosticHidden] = useState(false);
+  const [pendingMemReset, setPendingMemReset] = useState(false);
+  const [memResetRefusal, setMemResetRefusal] = useState<"mismatch" | "active" | null>(null);
+  const [memSpacesOpen, setMemSpacesOpen] = useState(false);
+  const [memSpaces, setMemSpaces] = useState<MemSpaceInfo[] | null>(null);
+  const [memSpacesLoading, setMemSpacesLoading] = useState(false);
+  const [memSpacesError, setMemSpacesError] = useState<string | null>(null);
   const [memSwitchCandidate, setMemSwitchCandidate] =
     useState<MemSwitchCandidate | null>(null);
 
@@ -2251,6 +2258,18 @@ function TimemApp() {
     setSelectedTool(null);
     setPendingToolgenRequests(new Set());
     setPendingMemSwitch(false);
+    // A fresh baseline is the end of a reset: the Host reloaded the
+    // workspace in place and this hello carries its new verdict. Hide
+    // is per connection, never remembered across reconnects: a hello
+    // that still lists quarantined files shows the banner again, an
+    // empty one keeps it away through the derived condition.
+    setMemDiagnosticHidden(false);
+    setPendingMemReset(false);
+    setMemResetRefusal(null);
+    setMemSpacesOpen(false);
+    setMemSpaces(null);
+    setMemSpacesLoading(false);
+    setMemSpacesError(null);
     setPendingModelToolResultBytes(false);
     setPendingContextCompressThreshold(false);
     setPendingRestorePromptContext(false);
@@ -2725,6 +2744,16 @@ function TimemApp() {
               setMemSwitchCandidate(null);
             }
           }
+          if (completed?.type === "mem_reset") {
+            // The Host validates the name again and refuses while work runs;
+            // the dialog keeps the typed name so it can be corrected. Success
+            // reloads the workspace in place and arrives as a fresh Hello.
+            setPendingMemReset(false);
+            if (event.error === "mem_reset_confirm_mismatch") setMemResetRefusal("mismatch");
+            else if (event.error === "mem_switch_active_sessions_confirmation_required") setMemResetRefusal("active");
+            else setMemResetRefusal(null);
+          }
+          if (completed?.type === "mem_spaces_list") setMemSpacesLoading(false);
           if (completed?.type === "mem_temporary_items_list")
             setMemTemporaryItemsLoading(false);
           if (completed?.type === "mem_temporary_items_delete")
@@ -2863,6 +2892,11 @@ function TimemApp() {
           process_bytes: event.process_bytes,
         });
         return;
+      }
+      if (event.type === "mem_spaces_listed") {
+        setMemSpaces(event.spaces);
+        setMemSpacesError(event.error ?? null);
+        setMemSpacesLoading(false);
       }
       if (event.type === "mem_temporary_items") {
         setMemTemporaryItems(event.items);
@@ -4210,6 +4244,7 @@ function TimemApp() {
           socket.current = null;
         }
         if (stopped) return;
+        if (socket.current !== null) return; // a manual retry already owns the next connection
         setConnected(false);
         setSnapshotReady(false);
         setRecoveryRequest(null); // A new connection must not replay a manual selection.
@@ -4261,9 +4296,20 @@ function TimemApp() {
           });
       };
     };
+    reconnectNowRef.current = () => {
+      if (stopped) return;
+      if (retryTimer !== undefined) { window.clearTimeout(retryTimer); retryTimer = undefined; }
+      const stale = socket.current;
+      socket.current = null;
+      if (stale !== null) { try { stale.close(); } catch { /* already closed */ } }
+      retryAttempt = 0;
+      setReconnectAttempt(0);
+      connect();
+    };
     connect();
     return () => {
       stopped = true;
+      reconnectNowRef.current = null;
       disposeInbound?.();
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       cancelAllPendingSessionApiKeyCommands();
@@ -4630,40 +4676,35 @@ function TimemApp() {
   );
   const runtimeDisconnected = runtimeEverConnected && !connected;
   const runtimeUnavailable = runtimeDisconnected && reconnectAttempt >= 3;
-  const runtimeDisconnectedTitle = runtimeUnavailable
-    ? "Runtime unavailable"
-    : "Connection lost";
-  const runtimeDisconnectedDetail = runtimeUnavailable
-    ? "Restart timem and reopen the authenticated URL to continue."
-    : "Reconnecting to Timem runtime… sending and Agent changes are paused until it reconnects.";
-  const showRuntimeUnavailableDialog =
-    runtimeUnavailable && !runtimeUnavailableDialogDismissed;
-  useEffect(() => {
-    if (!runtimeUnavailable) setRuntimeUnavailableDialogDismissed(false);
-  }, [runtimeUnavailable]);
-  // When the runtime stays unreachable, stop burning CPU on reconnect loops
-  // and countdown to closing the page instead of spinning forever.
-  useEffect(() => {
-    if (!runtimeUnavailable) {
-      setRuntimeShutdownSeconds(null);
-      return;
+  // Never connected on this page load and the backoff has given up several
+  // times: the Host is most likely not listening. Reconnecting keeps running
+  // in the background; nothing here touches workspace files (no reset).
+  const runtimeNeverConnected = !runtimeEverConnected && reconnectAttempt >= 3;
+  const tRuntime = useT();
+  const runtimeBanner = runtimeNeverConnected
+    ? { tone: "never" as const, title: tRuntime("runtime.connectTitle"), lead: tRuntime("runtime.connectLead"), hint: tRuntime("runtime.connectHint") }
+    : runtimeUnavailable
+      ? { tone: "unavailable" as const, title: tRuntime("runtime.unavailableTitle"), lead: tRuntime("runtime.unavailableLead"), hint: null }
+      : runtimeDisconnected
+        ? { tone: "lost" as const, title: tRuntime("runtime.disconnectedTitle"), lead: tRuntime("runtime.disconnectedDetail"), hint: null }
+        : null;
+  const memDiagnostic = server?.mem_diagnostic ?? [];
+  const showMemDiagnosticBanner = memDiagnostic.length > 0 && !memDiagnosticHidden;
+  const openMemSpaces = () => {
+    setMemSpacesOpen(true);
+    setMemSpaces(null);
+    setMemSpacesError(null);
+    setMemSpacesLoading(true);
+    if (!sendCommand({ type: "mem_spaces_list" })) setMemSpacesLoading(false);
+  };
+  const submitMemReset = ({ confirm, stopRunning }: { confirm: string; stopRunning: boolean }) => {
+    setPendingMemReset(true);
+    setMemResetRefusal(null);
+    if (!sendCommand({ type: "mem_reset", confirm, ...(stopRunning ? { stop_running: true } : {}) })) {
+      setPendingMemReset(false);
+      reportUiError("Mem reset failed", "Reconnect to Timem Web before resetting the workspace.", "system");
     }
-    setRuntimeShutdownSeconds(15);
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      const remaining = 15 - Math.floor((Date.now() - startedAt) / 1000);
-      if (remaining <= 0) {
-        window.clearInterval(timer);
-        window.close();
-        // window.close() is only honored for script-opened tabs; fall back to
-        // replacing the document so no React tree keeps rendering/polling.
-        window.location.replace("about:blank");
-        return;
-      }
-      setRuntimeShutdownSeconds(remaining);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [runtimeUnavailable]);
+  };
   const sessionInteractionLockState = sessionInteractionLockReasonForState(
     pendingMemSwitch,
     connected,
@@ -6618,11 +6659,32 @@ function TimemApp() {
               }}
             />
           )}
-          {runtimeDisconnected && (
-            <div className="runtime-disconnect-banner" role="alert">
-              <strong>{runtimeDisconnectedTitle}</strong>
-              <span>{runtimeDisconnectedDetail}</span>
-            </div>
+          {runtimeBanner && (
+            <RuntimeBanner banner={runtimeBanner} onRetry={() => reconnectNowRef.current?.()} />
+          )}
+          {showMemDiagnosticBanner && server && (
+            <MemDiagnosticBanner
+              items={memDiagnostic}
+              memStatus={server.mem_status ?? "ok"}
+              confirmName={server.mem_reset_confirm_name ?? null}
+              version={server.version}
+              space={server.mem.space}
+              runningSessionCount={memSwitchRunningSessionCount(sessions)}
+              refusal={memResetRefusal}
+              pending={pendingMemReset}
+              onHide={() => setMemDiagnosticHidden(true)}
+              onSwitch={openMemSpaces}
+              onReset={submitMemReset}
+            />
+          )}
+          {memSpacesOpen && (
+            <MemSpacesDialog
+              spaces={memSpaces}
+              loading={memSpacesLoading}
+              error={memSpacesError}
+              onClose={() => setMemSpacesOpen(false)}
+              onPick={(path) => { setMemSpacesOpen(false); switchMemWorkspace(path); }}
+            />
           )}
           {showRuntime && (
             <ModelEndpointPanel
@@ -7339,13 +7401,6 @@ function TimemApp() {
               }}
             />
           )}
-        {showRuntimeUnavailableDialog && (
-          <RuntimeUnavailableDialog
-            detail={runtimeDisconnectedDetail}
-            shutdownSeconds={runtimeShutdownSeconds}
-            onClose={() => setRuntimeUnavailableDialogDismissed(true)}
-          />
-        )}
         {toolGenEnabled &&
           toolgenDialog &&
           toolgenDialog.sessionId === activeSessionKey && (
@@ -23532,65 +23587,30 @@ function formatFavoriteCapacityUsed(bytes: number) {
   return `${(mb / 1024).toFixed(1)} GB`;
 }
 
-function RuntimeUnavailableDialog({
-  detail,
-  shutdownSeconds,
-  onClose,
-}: {
-  detail: string;
-  shutdownSeconds: number | null;
-  onClose: () => void;
+/** The runtime connection banner. It is a persistent status line, never a
+    modal: the page stays usable and nothing closes itself. `lost` keeps
+    reconnecting quietly; `unavailable` (was connected, several failures) and
+    `never` (Host not reached on this page load) offer an immediate retry, and
+    `never` also points at the terminal since no Host means no self-help here. */
+function RuntimeBanner({ banner, onRetry }: {
+  banner: { tone: "lost" | "unavailable" | "never"; title: string; lead: string; hint: string | null };
+  onRetry: () => void;
 }) {
+  const t = useT();
   return (
-    <div
-      className="modal-backdrop runtime-unavailable-backdrop"
-      role="presentation"
-    >
-      <section
-        className="decision-modal runtime-unavailable-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="runtime-unavailable-title"
-        aria-describedby="runtime-unavailable-description"
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            onClose();
-          }
-        }}
-      >
-        <div className="modal-titlebar">
-          <div>
-            <span className="eyebrow">RUNTIME STATUS</span>
-            <h2 id="runtime-unavailable-title">
-              <TriangleAlert size={20} aria-hidden="true" /> Runtime unavailable
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="icon-button"
-            autoFocus
-            title="Close runtime unavailable alert"
-            aria-label="Close runtime unavailable alert"
-            onClick={onClose}
-          >
-            <X size={16} />
+    <div className="runtime-disconnect-banner" role="status" data-tone={banner.tone} data-testid="runtime-banner">
+      <div className="runtime-banner-text">
+        <strong>{banner.title}</strong>
+        <span>{banner.lead}</span>
+        {banner.hint && <span className="runtime-banner-hint">{banner.hint}</span>}
+      </div>
+      {banner.tone !== "lost" && (
+        <div className="runtime-banner-actions">
+          <button type="button" className="runtime-banner-retry" onClick={onRetry} aria-label={t("runtime.retryAria")}>
+            {t("runtime.retry")}
           </button>
         </div>
-        <p id="runtime-unavailable-description">{detail}</p>
-        <p className="runtime-unavailable-hint">
-          Timem cannot send messages or change sessions until the runtime
-          reconnects. After you close this dialog, the warning banner will
-          remain visible.
-        </p>
-        {shutdownSeconds !== null && (
-          <p className="runtime-unavailable-hint" role="timer">
-            This page will close itself in {shutdownSeconds} second
-            {shutdownSeconds === 1 ? "" : "s"} because the runtime is gone.
-          </p>
-        )}
-      </section>
+      )}
     </div>
   );
 }
