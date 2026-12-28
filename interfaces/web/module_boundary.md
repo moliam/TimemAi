@@ -454,7 +454,14 @@ line/byte/match summaries; historical `max_bytes` is validated only as a legacy
 input field and omitted from the primary summary while remaining in expanded
 redacted details. `memmgr` search/SQL uses `DatabaseSearch`, while its
 other operations use `Database`; `self_tool` queries use `Eye` with the query
-scope. A validated `cwd` with `new_path` uses `FolderInput` and an inline
+scope. The `mailbox` presentation derives the audience of a `send` from its
+`to` exactly as the tool classifies it: one id, several ids (deduplicated,
+`id_x` and `x` being one mailbox) or the bare scalar `all` for the whole
+team; a string holding a JSON array reads as that array only when every
+item is a string (the tool's `Vec<String>`), otherwise as one address, an
+`all` inside an array is a refused call with no presentation, and a native
+array with a non-string item is outside the schema and never shown. Retired
+actions are not in the schema and get no banner. A validated `cwd` with `new_path` uses `FolderInput` and an inline
 change-directory summary. The path is the requested target, never proof of a
 successful change. Built-in banners share one muted palette per theme. The icon,
 bold operation and smaller regular text (e.g. memo text or search terms, not

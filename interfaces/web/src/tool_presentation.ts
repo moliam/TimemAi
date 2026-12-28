@@ -294,15 +294,50 @@ const MAILBOX_KNOWN = new Set([
   "queue_timeout", "resp_timeout", "max_wait",
 ]);
 
-const mailboxIds = (value: unknown): string[] | undefined => {
-  if (!Array.isArray(value) || value.length === 0) return;
+/** The bare key behind a mailbox address: the Host's canonical `id_x` and a
+ * local `x` are one mailbox, so two spellings collapse to the first one
+ * seen (order kept, blanks dropped), exactly as the tool deduplicates. */
+const bareMailboxId = (value: string) => value.trim().replace(/^id_/, "");
+const dedupeAddresses = (items: string[]): string[] | undefined => {
+  const seen = new Set<string>();
   const ids: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string" || !item.trim()) return;
-    ids.push(item.trim());
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = bareMailboxId(trimmed);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ids.push(trimmed);
   }
-  return ids;
+  return ids.length ? ids : undefined;
 };
+
+/** The `to` of a send as the mailbox tool classifies it: one id, several
+ * ids, or the whole team. A string holding a JSON array parses only when
+ * every item is a string (the tool's `Vec<String>`); any other text is one
+ * address, exactly as the tool reads it. `all` is a team send only as the
+ * bare scalar (in any letter case); an `all` anywhere inside an array is
+ * ambiguous and the tool refuses it, so the call has no presentation. An
+ * array with a non-string item is outside the schema and never shown. */
+function sendAddresses(value: unknown): { kind: "send"; to: string } | { kind: "send_team" } | { kind: "send_multi"; to: string[] } | undefined {
+  const items: string[] = [];
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return undefined;
+    if (/^all$/i.test(text)) return { kind: "send_team" };
+    let parsed: unknown;
+    try { parsed = text.startsWith("[") ? JSON.parse(text) : undefined; } catch { parsed = undefined; }
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) items.push(...parsed);
+    else items.push(text);
+  } else if (Array.isArray(value)) {
+    if (!value.every((item) => typeof item === "string")) return undefined;
+    items.push(...value);
+  } else return undefined;
+  if (items.some((item) => /^all$/i.test(item.trim()))) return undefined;
+  const to = dedupeAddresses(items);
+  if (!to) return undefined;
+  return to.length > 1 ? { kind: "send_multi", to } : { kind: "send", to: to[0] };
+}
 
 export function mailboxPresentation(
   action: string,
@@ -319,27 +354,13 @@ export function mailboxPresentation(
   const body = (input: { msg?: unknown }): string | undefined =>
     typeof input.msg === "string" && input.msg.trim() ? input.msg : undefined;
   if (op === "send") {
-    if (typeof input.to !== "string" || !input.to.trim()) return;
+    const address = sendAddresses(input.to);
+    if (!address) return;
     const msg = body(input);
     if (!msg) return;
     if (input.query !== undefined || input.mail_id !== undefined
       || input.count !== undefined) return;
-    return { kind: "send", to: input.to.trim(), msg };
-  }
-  if (op === "send_team") {
-    const msg = body(input);
-    if (!msg) return;
-    if (input.to !== undefined || input.query !== undefined || input.mail_id !== undefined
-      || input.count !== undefined) return;
-    return { kind: "send_team", msg };
-  }
-  if (op === "send_multi") {
-    const to = mailboxIds(input.to);
-    const msg = body(input);
-    if (!to || !msg) return;
-    if (input.query !== undefined || input.mail_id !== undefined
-      || input.count !== undefined) return;
-    return { kind: "send_multi", to, msg };
+    return { ...address, msg };
   }
   if (op === "reply") {
     if (typeof input.mail_id !== "string" || !input.mail_id.trim()) return;

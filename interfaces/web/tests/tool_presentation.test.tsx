@@ -22,37 +22,47 @@ describe("mailbox tool presentation", () => {
     expect(html).not.toContain("&quot;to&quot;");
   });
 
-  // Every action of the mailbox schema has a presentation, so every mail
-  // call carries a banner and never folds into "tools xN".
-  it("describes team, multi and reply sends and tolerates the legacy wakeup field", () => {
-    const team = mailboxPresentation("mailbox", { action: "send_team", msg: "全员注意" })!;
+  // The current mailbox schema has one `send` whose `to` is one id, an
+  // array of ids or the bare scalar `all`; each shape gets its own banner,
+  // so every accepted call carries one and never folds into "tools xN".
+  it("presents one id, several ids and the whole team from `to`, as the tool classifies it", () => {
+    const one = mailboxPresentation("mailbox", { to: "mb-x", msg: "hi", wakeup: "mention" })!;
+    expect(one).toEqual({ kind: "send", to: "mb-x", msg: "hi" });
+    const team = mailboxPresentation("mailbox", { to: "ALL", msg: "全员注意" })!;
     expect(team).toEqual({ kind: "send_team", msg: "全员注意" });
-    const teamHtml = renderToStaticMarkup(<MailboxInvocation mailbox={team} />);
-    expect(teamHtml).toContain("mailbox-tool-action");
-    expect(teamHtml).toContain("全员注意");
-    const multi = mailboxPresentation("mailbox", { action: "send_multi", to: ["mb-a", " mb-b "], msg: "hi both", wakeup: "all" })!;
+    expect(renderToStaticMarkup(<MailboxInvocation mailbox={team} />)).toContain("mailbox-tool-action");
+    expect(renderToStaticMarkup(<MailboxInvocation mailbox={team} />)).toContain("全员注意");
+    // Dedup like the tool: `id_a`/`a` are one mailbox, order kept, blanks dropped.
+    const multi = mailboxPresentation("mailbox", { to: ["mb-a", " mb-b ", "id_mb-a", "", "mb-b"], msg: "hi both", wakeup: "all" })!;
     expect(multi).toEqual({ kind: "send_multi", to: ["mb-a", "mb-b"], msg: "hi both" });
-    const multiHtml = renderToStaticMarkup(<MailboxInvocation mailbox={multi} />);
-    expect(multiHtml).toContain("mb-a, mb-b");
-    expect(multiHtml).toContain("hi both");
+    expect(renderToStaticMarkup(<MailboxInvocation mailbox={multi} />)).toContain("mb-a, mb-b");
+    expect(renderToStaticMarkup(<MailboxInvocation mailbox={multi} />)).toContain("hi both");
+    // A stringified array is an array to the tool, and a one-item array is a direct send.
+    expect(mailboxPresentation("mailbox", { to: '["id_a","b"]', msg: "x" })).toEqual({ kind: "send_multi", to: ["id_a", "b"], msg: "x" });
+    expect(mailboxPresentation("mailbox", { to: ["only-one"], msg: "x" })).toEqual({ kind: "send", to: "only-one", msg: "x" });
+    // A stringified array with a non-string item is not a `Vec<String>` for the tool: it stays one address.
+    expect(mailboxPresentation("mailbox", { to: '["id_a",null]', msg: "x" })).toEqual({ kind: "send", to: '["id_a",null]', msg: "x" });
     const reply = mailboxPresentation("mailbox", { action: "reply", mail_id: "mail_7a3cvr", msg: "done" })!;
     expect(reply).toEqual({ kind: "reply", mailId: "mail_7a3cvr", msg: "done" });
     expect(renderToStaticMarkup(<MailboxInvocation mailbox={reply} />)).toContain("mail_7a3cvr");
-    expect(mailboxPresentation("mailbox", { to: "mb-x", msg: "hi", wakeup: "mention" })).toEqual({ kind: "send", to: "mb-x", msg: "hi" });
-    expect(builtInToolBanner("mailbox", { action: "send_team", msg: "x" })).toMatchObject({ kind: "mail_send_team" });
-    expect(builtInToolBanner("mailbox", { action: "send_multi", to: ["a", "b"], msg: "x" })).toMatchObject({ kind: "mail_send_multi", label: "a, b" });
-    expect(builtInToolBanner("mailbox", { action: "reply", mail_id: "m1", msg: "x" })).toMatchObject({ kind: "mail_reply", label: "m1" });
+    expect(builtInToolBanner("mailbox", { to: "all", msg: "x" })).toMatchObject({ kind: "mail_send_team", labelKey: "tools.bannerMailWholeTeam" });
+    expect(builtInToolBanner("mailbox", { to: ["a", "b"], msg: "x" })).toMatchObject({ kind: "mail_send_multi", label: "a, b" });
     expect(builtInToolBanner("mailbox", { to: "a", msg: "b", wakeup: "all" })).toMatchObject({ kind: "mail_send" });
   });
 
   it.each([
-    { action: "send_team" }, { action: "send_team", msg: "" }, { action: "send_team", msg: "x", to: "a" },
-    { action: "send_multi", msg: "x" }, { action: "send_multi", to: [], msg: "x" }, { action: "send_multi", to: ["a", ""], msg: "x" },
-    { action: "send_multi", to: ["a"], msg: "" }, { action: "send_multi", to: "a", msg: "x" },
+    { action: "send", msg: "x" },
+    { action: "send", to: "", msg: "x" },
+    // An `all` inside an array is ambiguous: the tool refuses it, nothing was sent.
+    { action: "send", to: ["all", "id_a"], msg: "x" }, { action: "send", to: '["all"]', msg: "x" },
+    { action: "send", to: [], msg: "x" }, { action: "send", to: [1], msg: "x" }, { action: "send", to: ["a", null], msg: "x" },
+    { action: "send", to: "a", msg: "" },
     { action: "reply", msg: "x" }, { action: "reply", mail_id: "", msg: "x" }, { action: "reply", mail_id: "m1" },
     { action: "reply", mail_id: "m1", msg: "x", to: "a" },
     { to: "a", msg: "b", wakeup: "everyone" },
-  ])("refuses malformed team, multi, reply and wakeup inputs: %j", value => {
+    // Retired actions are not in the schema any more: no current shape, no banner.
+    { action: "send_team", msg: "x" }, { action: "send_multi", to: ["a"], msg: "x" },
+  ])("refuses a send, reply or wakeup input the tool refuses: %j", value => {
     expect(mailboxPresentation("mailbox", value)).toBeUndefined();
     expect(builtInToolBanner("mailbox", value)).toBeUndefined();
   });
