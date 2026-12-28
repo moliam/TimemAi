@@ -192,6 +192,17 @@ async function startBrowser(url) {
   const dblclick = async (selector) => { const p = await hover(selector); for (let i = 1; i <= 2; i += 1) { await mouse("mousePressed", p, { button: "left", buttons: 1, clickCount: i }); await mouse("mouseReleased", p, { button: "left", buttons: 0, clickCount: i }); } };
   const key = async (name) => { for (const type of ["keyDown", "keyUp"]) await call("Input.dispatchKeyEvent", { type, key: name, code: name, windowsVirtualKeyCode: name === "Escape" ? 27 : name === "Enter" ? 13 : 0 }); };
   const typeText = async (text) => call("Input.insertText", { text });
+  // A trusted key event as the browser delivers it (an IME's Enter is a real
+  // Enter with isComposing / keyCode 229; a synthetic KeyboardEvent is not).
+  const trustedKey = async (name, { composing = false, keyCode = 0 } = {}) => {
+    const code = name === "Enter" ? 13 : name === "Escape" ? 27 : name === "ArrowDown" ? 40 : name === "ArrowUp" ? 38 : 0;
+    const base = { key: name, code: name === "Enter" ? "Enter" : name, windowsVirtualKeyCode: keyCode || code, nativeVirtualKeyCode: keyCode || code, isKeypad: false, isSystemKey: false, unmodifiedText: name.length === 1 ? name : undefined, text: name.length === 1 ? name : undefined };
+    for (const type of ["keyDown", "keyUp"]) await call("Input.dispatchKeyEvent", { type, ...base, ...(composing ? { isComposing: true, commands: ["insertCompositionText"] } : {}) });
+  };
+  const compose = async (text, selectionStart, selectionEnd) => call("Input.imeSetComposition", { text, selectionStart, selectionEnd });
+  const viewport = (width, height) => call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  const hitTest = async (selector) => evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const r = el.getBoundingClientRect(); const cx = r.left + r.width / 2, cy = r.top + r.height / 2; const hit = document.elementFromPoint(cx, cy); return { x: cx, y: cy, w: r.width, h: r.height, ok: !!hit && (hit === el || el.contains(hit)) }; })()`);
+  const focused = () => evaluate("[document.activeElement?.tagName, document.activeElement?.className, document.activeElement?.getAttribute('data-testid'), document.activeElement?.getAttribute('role')]");
   const text = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? null`);
   const count = (selector) => evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
   const exists = (selector) => evaluate(`document.querySelector(${JSON.stringify(selector)}) !== null`);
@@ -203,7 +214,7 @@ async function startBrowser(url) {
   await call("Page.navigate", { url });
   await waitFor(async () => { try { return (await count("button")) > 0 && (await exists(".session-management-actions")); } catch { return false; } }, "app did not render");
   await sleep(400);
-  return { evaluate, call, click, domClick, dblclick, hover, key, typeText, text, count, exists, attr, fill, setValue, pageErrors, wire,
+  return { evaluate, call, click, domClick, dblclick, hover, key, trustedKey, compose, viewport, hitTest, focused, typeText, text, count, exists, attr, fill, setValue, pageErrors, wire,
     close: async () => { try { socket.close(); } catch {} try { child.kill("SIGTERM"); } catch {} await sleep(200); if (child.exitCode === null) child.kill("SIGKILL"); await rm(profile, { recursive: true, force: true }).catch(() => {}); } };
 }
 
@@ -234,7 +245,7 @@ async function main() {
     // The binary serves its own embedded dist; the page under test is the
     // delivered product, not a copy.
     browser = await startBrowser(host.url);
-    const { click, domClick, dblclick, key, typeText, text, count, exists, attr, setValue, pageErrors, evaluate, wire } = browser;
+    const { click, domClick, dblclick, key, trustedKey, compose, viewport, hitTest, focused, typeText, text, count, exists, attr, setValue, pageErrors, evaluate, wire } = browser;
 
     if (legacyBinary) {
       // The mandatory confirmation: preselected admin, Host literal preview, Escape ignored.
@@ -259,19 +270,136 @@ async function main() {
     await click(".split-button-menu [role='menuitem']:last-child");
     const create = "dialog[data-testid='team-create-dialog'][open]";
     await waitFor(() => exists(create), "create dialog");
-    check((await evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " input[type=number]")})].map((n) => n.value).join(',')`)) === "0,2,1", "defaults 0/2/1");
+    check((await evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " .team-create-stepper input")})].map((n) => n.value).join(',')`)) === "0,2,1", "defaults 0/2/1");
+    check((await evaluate(`document.querySelector(${JSON.stringify(create + " .team-create-stepper input")}).type`)) === "text", "counts are text drafts (type=text, numeric inputMode)");
     check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null, "empty name refused");
-    await setValue(`${create} .team-create-name input`, "WebUI");
-    await domClick(`${create} [data-testid='team-create-submit']`);
-    await waitFor(async () => !(await exists(create)), "create dialog did not close");
-    await sleep(300);
-    let view = snapshot(client); const g = group(view, "WebUI");
+    check((await attr(`${create} [data-testid='team-create-submit']`, "aria-describedby")) === (await attr(`${create} [data-testid='team-create-problem']`, "id")) && (await attr(`${create} [data-testid='team-create-problem']`, "role")) === "alert", "disabled submit names its visible reason");
+    // Focus: the name on open; the role lines describe each role.
+    check((await focused())[1] === "team-create-name" || (await evaluate(`document.activeElement?.closest('.team-create-name') !== null`)) === true, "name focused on open", await focused());
+    check((await count(`${create} .team-create-role-use`)) === 4, "each role has a one-line use, the admin too");
+    // Keyboard into the dialog: Escape closes only the dialog and returns focus to the entry.
+    {
+      const groupsBefore = snapshot(client)?.session_groups?.length ?? 0;
+      await key("Escape"); await sleep(200);
+      check(!(await exists(create)), "Escape closes the creation dialog");
+      const a = await focused();
+      check(a[1] === "split-button-arrow", "focus returns to the entry after Escape", a);
+      check((snapshot(client)?.session_groups?.length ?? 0) === groupsBefore, "Escape created nothing");
+    }
+    // Keyboard menu: ArrowDown on the arrow opens and lands on the first item; ↓/↑ move; Esc returns to the arrow.
+    {
+      await evaluate(`document.querySelector('.session-create-actions .split-button-arrow').focus()`);
+      await trustedKey("ArrowDown"); await sleep(150);
+      check((await exists(".split-button-menu")) && (await focused())[1] === "split-button-item", "ArrowDown opens the menu on its first item", await focused());
+      const first = await text(".split-button-menu [role='menuitem']:first-child");
+      await trustedKey("ArrowDown"); await sleep(80);
+      const second = await evaluate("document.activeElement.textContent");
+      check(second !== first && (await focused())[1] === "split-button-item", "ArrowDown moves to the next item", second);
+      await trustedKey("ArrowUp"); await sleep(80);
+      check((await evaluate("document.activeElement.textContent")) === first, "ArrowUp moves back");
+      await trustedKey("Escape"); await sleep(120);
+      check(!(await exists(".split-button-menu")) && (await focused())[1] === "split-button-arrow", "Escape in the menu returns to the arrow, not BODY", await focused());
+    }
+    // Reopen; IME: a composition and its Enter never create, a deliberate Enter creates once.
+    await click(".session-create-actions .split-button-arrow");
+    await waitFor(() => exists(".split-button-menu"), "split menu");
+    await click(".split-button-menu [role='menuitem']:last-child");
+    await waitFor(() => exists(create), "create dialog");
+    {
+      const groupsBefore = snapshot(client)?.session_groups?.length ?? 0;
+      const creates = () => wire.filter((f) => f.dir === "out" && f.type === "session_group_create").length;
+      const c0 = creates();
+      await typeText("设计"); await sleep(50);
+      // An active composition, then the Enter that picks its candidate.
+      await compose("zu", 2, 2); await sleep(50);
+      await trustedKey("Enter"); await sleep(120);
+      const c1 = creates();
+      // The IME commits the composed text, then reports the composition key
+      // (keyCode 229) as real IMEs do; neither may create.
+      await typeText("组"); await sleep(50);
+      await trustedKey("Enter", { keyCode: 229 }); await sleep(120);
+      const c2 = creates();
+      check((await exists(create)) && c1 === c0 && c2 === c0, "the composition Enter (13 while composing) and the 229 key create nothing", { c0, c1, c2 });
+      const draft = await evaluate(`document.querySelector(${JSON.stringify(create + " .team-create-name input")}).value`);
+      check(draft === "设计组", "the draft keeps the committed composition text", draft);
+      const c3 = creates();
+      await trustedKey("Enter"); await sleep(300);
+      await waitFor(async () => !(await exists(create)), "create dialog did not close after the deliberate Enter");
+      check(creates() === c3 + 1, "a deliberate Enter creates exactly once", { c3, now: creates() });
+      await sleep(300);
+      const v = snapshot(client); const g = group(v, "设计组");
+      check(!!g, "team created by the deliberate Enter", v?.session_groups?.map((x) => x.name));
+      const notice = await text("[data-testid='team-entered-notice']");
+      check(!!notice && notice.includes("设计组") && /管理员-1/.test(notice), "the entered notice names the team and the admin", notice);
+    }
+    // Duplicate name: the Host refuses; the form stays, the name field is
+    // invalid, described by the reason, focused with its text selected.
+    // "WebUI" exists first (created once through the dialog); the counts 25
+    // draft is part of the same form.
+    for (const [label, name] of [["first", "WebUI"], ["duplicate", "WebUI"]]) {
+    await click(".session-create-actions .split-button-arrow");
+    await waitFor(() => exists(".split-button-menu"), "split menu");
+    await click(".split-button-menu [role='menuitem']:last-child");
+    await waitFor(() => exists(create), "create dialog");
+    await setValue(`${create} .team-create-name input`, name);
+    if (label === "first") {
+      await domClick(`${create} [data-testid='team-create-submit']`);
+      await waitFor(async () => !(await exists(create)), "first WebUI not created");
+      await sleep(300);
+      check(!!group(snapshot(client), "WebUI"), "first WebUI created", snapshot(client)?.session_groups?.map((x) => x.name));
+      continue;
+    }
+      const groupsBefore = snapshot(client)?.session_groups?.length ?? 0;
+      await domClick(`${create} [data-testid='team-create-submit']`);
+      await waitFor(async () => (await attr(`${create} .team-create-name input`, "aria-invalid")) === "true", "the duplicate was not bound to the name field", 10000);
+      const described = await attr(`${create} .team-create-name input`, "aria-describedby");
+      const reason = await evaluate(`document.getElementById(${JSON.stringify(described)})?.textContent ?? null`);
+      check(!!reason && /同名|already exists/i.test(reason ?? ""), "the duplicate reason is shown at the name", reason);
+      check((await exists(create)) && (await evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " .team-create-stepper input")})].map((n) => n.value).join(',')`)) === "0,2,1", "the form and its counts are kept after the duplicate");
+      check((await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(create + " .team-create-name input")}) && document.activeElement.selectionEnd - document.activeElement.selectionStart`)) === "WebUI".length, "the name is focused with its text selected");
+      check((snapshot(client)?.session_groups?.length ?? 0) === groupsBefore, "the duplicate created nothing");
+      // Counts: clearing shows a reason and disables; an unparsable draft too.
+      await setValue(`${create} .team-create-stepper input:nth-of-type(1)`, "");
+      await sleep(50);
+      check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null && (await count(`${create} [data-testid='team-create-problem']`)) === 1, "a cleared count disables the submit with one reason", await text(`${create} [data-testid='team-create-problem']`));
+      await setValue(`${create} .team-create-stepper-control input`, "25");
+      await sleep(50);
+      const overReason = await text(`${create} [data-testid='team-create-problem']`);
+      check(!!overReason && /最多 24|cap of 24|24/.test(overReason) && (await evaluate(`document.querySelector(${JSON.stringify(create + " .team-create-stepper-control input")}).value`)) === "25", "25 stays 25 and is explained, never silently lowered", overReason);
+      check((await evaluate(`document.querySelector(${JSON.stringify(create + " [data-testid='team-create-problem']")}).getBoundingClientRect().bottom <= document.querySelector(${JSON.stringify(create + " .team-create-actions")}).getBoundingClientRect().top + 1`)), "the reason sits in the fixed row above the actions");
+      // Step keys from the out-of-range draft: ↓ → 24, ↑ → 23 (the cap).
+      await evaluate(`document.querySelector(${JSON.stringify(create + " .team-create-stepper-control input")}).focus()`);
+      const drafts = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " .team-create-stepper input")})].map((n) => n.value).join(',')`);
+      await trustedKey("ArrowDown"); await sleep(50);
+      check((await drafts()).split(",")[0] === "24", "ArrowDown from 25 goes to 24", await drafts());
+      // 24 is still over the cap: ↑ is unavailable there (it would only go
+      // further over); ↓ goes on one at a time.
+      check((await attr(`${create} .team-create-stepper-control button:last-child`, "disabled")) !== null, "+ disabled above the cap");
+      await trustedKey("ArrowUp"); await sleep(50);
+      check((await drafts()).split(",")[0] === "24", "ArrowUp above the cap does nothing", await drafts());
+      await trustedKey("ArrowDown"); await sleep(50);
+      check((await drafts()).split(",")[0] === "23", "ArrowDown 24 → 23", await drafts());
+      check((await attr(`${create} .team-create-stepper-control button:last-child`, "disabled")) !== null, "+ stays disabled at the cap (23)");
+      // Rename after the duplicate: created exactly once.
+      await setValue(`${create} .team-create-stepper-control input`, "0");
+      check((await attr(`${create} .team-create-stepper-control button:last-child`, "disabled")) === null, "+ enabled at 0");
+      const wireBefore = wire.length;
+      await setValue(`${create} .team-create-name input`, "WebUI Two");
+      await domClick(`${create} [data-testid='team-create-submit']`);
+      await waitFor(async () => !(await exists(create)), "create dialog did not close after the rename");
+      check(wire.slice(wireBefore).filter((f) => f.dir === "out" && f.type === "session_group_create").length === 1, "the renamed team is created exactly once", wire.slice(wireBefore).filter((f) => /group/.test(f.type)));
+      check(!!group(snapshot(client), "WebUI Two"), "the renamed team exists", snapshot(client)?.session_groups?.map((x) => x.name));
+    }
+    let view = snapshot(client); const g = group(view, "WebUI Two");
     check(!!g, "team created", view?.session_groups?.map((x) => x.name));
     rosterCheck(view, g, ["管理员-1", "Worker-1", "Worker-2", "质安员-1"]);
     const admin = who(g, "admin"); const w2 = who(g, "worker", 2);
     check((await attr(`.session-row[data-session-id='${admin}'] button.session`, "aria-current")) === "page", "admin entered after creation");
-    const active = await evaluate("[document.activeElement.tagName, document.activeElement.isContentEditable]");
-    check(active[0] === "TEXTAREA" || active[1] === true, "composer focused after creation", active);
+    // The composer takes the focus once it can (the dialog's own focus
+    // hand-back comes first; a new Agent's composer mounts a few frames later).
+    let focusedComposer = false;
+    for (let i = 0; i < 40 && !focusedComposer; i += 1) { await sleep(50); focusedComposer = (await evaluate("document.activeElement.tagName === 'TEXTAREA' || document.activeElement.isContentEditable === true")); }
+    check(focusedComposer, "composer focused after creation", await evaluate("[document.activeElement.tagName, document.activeElement.isContentEditable]"));
     const block = `.session-team-block[data-team-id='${g.id}']`;
     // Members: no in-place rename, no rename/move action.
     await dblclick(`${block} .session-row[data-session-id='${w2}'] .session-name`); await sleep(150);
@@ -296,11 +424,12 @@ async function main() {
     // The Host's typed result for this exact request is the fact; the dialog
     // closes on it alone (the roster arrives separately, before it).
     const result = await waitFor(() => client.inbox.slice(resultBefore).find((e) => e.type === "session_group_member_result"), "the Host sent no member result", 10000);
-    check(!!wire.find((frame) => frame.dir === "in" && frame.type === "session_group_member_result" && frame.id === wire.find((f) => f.dir === "out" && f.type === "session_group_member_update")?.id), "the browser received the result of its own request", wire.filter((f) => /member/.test(f.type)));
+    const updateId = wire.filter((f) => f.dir === "out" && f.type === "session_group_member_update").at(-1)?.id;
+    check(!!wire.find((frame) => frame.dir === "in" && frame.type === "session_group_member_result" && frame.id === updateId), "the browser received the result of its own request", { updateId, wire: wire.filter((f) => /member/.test(f.type)) });
     try { await waitFor(async () => !(await exists(edit)), "the members dialog stayed open after the Host's result", 5000); }
     catch (error) { console.log("DIALOG", await evaluate(`JSON.stringify({ error: document.querySelector(${JSON.stringify(edit + " .team-create-error")})?.textContent ?? null, open: document.querySelector(${JSON.stringify(edit)})?.open })`)); throw error; }
     check(result.group_id === g.id, "the result names the team", result);
-    view = snapshot(client); const g2 = group(view, "WebUI");
+    view = snapshot(client); const g2 = group(view, g.name);
     rosterCheck(view, g2, ["管理员-1", "Worker-1", "Worker-3", "质安员-1"]);
     check(session(view, w2)?.archived === true, "archived by the Host");
     check((await text(`${block} .session-group-count`)) === "4", "header counts active members only", await text(`${block} .session-group-count`));

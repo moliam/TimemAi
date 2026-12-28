@@ -2826,7 +2826,9 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .split-button-arrow:hover:not(:disabled) { background: var(--management-accent-surface); color: var(--management-accent-hover); }
 .split-button-arrow[aria-expanded="true"] { background: var(--management-accent-surface); color: var(--management-accent-hover); }
 .split-button-menu { position: absolute; z-index: 12; top: calc(100% + 4px); right: -10px; width: max-content; min-width: min(168px, calc(var(--left-sidebar-width, 200px) - 36px)); max-width: calc(var(--left-sidebar-width, 200px) - 36px); padding: 4px; border: 1px solid #303936; border-radius: 7px; background: #161b1a; box-shadow: 0 8px 24px #0008; }
-.split-button-item { display: block; width: 100%; padding: 6px 9px; border: 0; border-radius: 5px; background: transparent; color: #d8e2de; font: inherit; font-size: 12px; text-align: left; white-space: nowrap; }
+/* Menu items are full-width rows at every width; the narrow-screen 32×32
+   rule for the management buttons must not shrink them. */
+.split-button-menu .split-button-item { display: flex; align-items: center; width: 100%; height: auto; min-height: 34px; padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: #d8e2de; font: inherit; font-size: 12px; text-align: left; white-space: nowrap; }
 .split-button-item:hover:not(:disabled), .split-button-item:focus-visible { background: #26302d; outline: none; }
 .split-button-item:focus-visible { outline: 2px solid #60877b; outline-offset: -2px; }
 :root[data-theme="light"] .split-button-arrow { border-left-color: #00000014; }
@@ -3922,6 +3924,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .worker-role-restore { display: grid; place-items: center; width: 32px; height: 38px; border: 0 !important; border-radius: 10px !important; padding: 0; background: transparent !important; color: #77837f !important; }
 .worker-role-restore:hover { background: #ffffff09 !important; color: #d1ddd9 !important; }
 .chat-header { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 7px; }
+/* Below the header, never over it: grows downward and wraps on every width,
+   so an 80-character name never covers the navigation or loses the admin. */
+.header-entered-notice { position: absolute; z-index: 3; left: 50%; top: 100%; transform: translateX(-50%); width: max-content; max-width: min(92vw, 560px); margin: 6px 0 0; padding: 5px 12px; border: 1px solid var(--management-border); border-radius: 999px; background: var(--management-card); color: var(--management-text); box-shadow: 0 6px 18px #0006; font-size: 12px; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; text-align: center; border-radius: 12px; pointer-events: none; }
 .header-context-actions { min-width: 0; display: flex; align-items: center; gap: 5px; grid-column: 2; grid-row: 1; justify-self: start; }
 .header-session-cluster { width: fit-content; max-width: 420px; min-width: 0; display: grid; grid-column: 1; grid-row: 1; align-self: center; align-items: center; justify-items: start; justify-self: start; text-align: left; }
 .header-model-meta-row { min-width: 0; display: flex; align-items: center; gap: 5px; margin-top: 2px; margin-left: 2px; }
@@ -3970,13 +3975,26 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   .worker-role-restore { display: none; }
   .brand-logo-toggle { pointer-events: none; }
   .brand-scale-corner { display: none; }
-  .chat-header { display: flex; }
+  .chat-header { display: flex; align-items: center; }
   .header-context-actions { display: none; }
-  .header-session-cluster { margin-right: auto; justify-items: start; text-align: left; }
-  .header-session-cluster .header-model { max-width: min(46vw, 300px); justify-content: flex-start; }
+  /* The model/context cluster takes the free track and truncates; the action
+     cluster (navigation, roles, …) is an incompressible track so a long default
+     model name never covers the navigation button on a narrow screen. */
+  .header-session-cluster { flex: 1 1 0; width: auto; max-width: none; min-width: 0; margin-right: 0; justify-items: stretch; text-align: left; }
+  .header-session-model-row { min-width: 0; }
+  .header-session-cluster .header-model-guide-anchor { min-width: 0; max-width: 100%; }
+  .header-session-cluster .header-model { max-width: 100%; min-width: 0; justify-content: flex-start; }
+  .chat-header .header-model-control-anchor { min-width: 0; max-width: 100%; }
+  .chat-header .header-session-cluster .header-model-control { max-width: 100%; min-width: 0; }
+  .chat-header .header-model-control-name { max-width: min(34vw, 168px); }
+  .chat-header .header-model-meta { max-width: 100%; }
+  .chat-header .header-model-meta-model { max-width: min(40vw, 220px); }
+  .chat-header .header-actions { flex: 0 0 auto; margin-left: 4px; }
 }
 @media (max-width: 720px) {
-  .header-session-cluster .header-model { max-width: 42vw; }
+  .chat-header .header-session-cluster .header-model { max-width: 100%; }
+  .chat-header .header-model-control-name { max-width: 30vw; }
+  .chat-header .header-model-meta-model { max-width: 34vw; }
 }
 
 /* Unified settings center: browser appearance and runtime memory controls share one home. */
@@ -8307,29 +8325,50 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 /* Team dialogs (creation, roster edit, roles confirmation of an old team):
    one centered native dialog each, the same visual language. The dialog
    closes only on the Host's result; the body scrolls, the actions stay. */
-.team-create, .team-roles-confirm { width: min(480px, calc(100vw - 32px)); max-height: calc(100vh - 32px); box-sizing: border-box; padding: 0; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); }
+.team-create, .team-roles-confirm { width: min(480px, calc(100vw - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); box-sizing: border-box; padding: 0; border: 1px solid var(--management-border); border-radius: 12px; background: var(--management-card); color: var(--management-text); }
+.team-create[open] { display: flex; flex-direction: column; }
+.team-create > .team-create-heading, .team-create > .team-create-actions, .team-create > .team-create-error, .team-create > .team-create-problem { flex: none; }
+.team-create > .team-create-problem { margin: 0 20px; }
+.team-create > .team-create-problem + .team-create-actions { padding-top: 8px; }
+.team-create > .team-create-body { flex: 1 1 auto; min-height: 0; }
 .team-create::backdrop, .team-roles-confirm::backdrop { background: #10191588; }
 .team-create-heading, .team-roles-confirm-heading { display: grid; grid-template-columns: 36px minmax(0, 1fr) 34px; gap: 11px; align-items: center; padding: 17px 20px; border-bottom: 1px solid var(--management-border); }
 .team-roles-confirm-heading { align-items: start; }
 .team-create-heading h2, .team-roles-confirm-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
 .team-create-heading p, .team-roles-confirm-heading p { margin: 4px 0 0; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
 .team-create-icon, .team-roles-confirm-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--management-accent-surface); color: var(--management-accent); }
-.team-create-body { display: grid; gap: 12px; max-height: calc(100vh - 200px); overflow: auto; padding: 16px 20px 4px; }
+.team-create-body { display: grid; gap: 12px; overflow: auto; padding: 16px 20px 4px; }
 .team-create-name { display: grid; gap: 6px; font-size: 12px; color: var(--management-muted); }
 .team-create-name input { height: 32px; border: 1px solid var(--management-border); border-radius: 7px; padding: 0 10px; font-size: 14px; background: transparent; color: var(--management-text); }
 .team-create-name input:focus { outline: 0; border-color: var(--management-accent); box-shadow: 0 0 0 2px var(--management-accent-surface); }
 .team-create-name input[aria-invalid="true"] { border-color: var(--danger, #d77b75); }
-.team-create-fixed { display: flex; align-items: baseline; gap: 8px; padding: 9px 12px; border: 1px dashed var(--management-border); border-radius: 8px; font-size: 13px; }
+.team-create-fixed { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px dashed var(--management-border); border-radius: 8px; font-size: 13px; }
+.team-create-fixed > span { display: grid; gap: 2px; }
 .team-create-fixed strong { font-size: 15px; }
-.team-create-fixed small { margin-left: auto; color: var(--management-muted); font-size: 11px; }
+.team-create-fixed > small { margin-left: auto; color: var(--management-muted); font-size: 11px; }
+.team-create-role-use { display: block; color: var(--management-muted); font-size: 11px; line-height: 1.35; font-weight: 400; }
 .team-create-stepper { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.team-create-stepper > label { display: grid; gap: 2px; min-width: 0; }
+.team-create-stepper.has-problem .team-create-stepper-control input { border-color: var(--danger, #d77b75); }
 .team-create-stepper-control { display: inline-grid; grid-template-columns: 26px 54px 26px; align-items: center; gap: 4px; }
 .team-create-stepper-control button { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border-radius: 6px; }
 .team-create-stepper-control input { width: 54px; height: 26px; text-align: center; border: 1px solid var(--management-border); border-radius: 6px; background: transparent; color: var(--management-text); font: inherit; font-variant-numeric: tabular-nums; }
 .team-create-total, .team-create-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--management-muted); }
-.team-create-total[data-over] { color: var(--danger, #d77b75); font-weight: 600; }
-.team-create-error { margin: 10px 20px 0; color: var(--danger, #d77b75); font-size: 12px; line-height: 1.5; }
+.team-create-total[data-over] { color: var(--danger-text, #d57d76); font-weight: 600; }
+.team-create-error, .team-create-problem { margin: 0; color: var(--danger-text, #d57d76); font-size: 12px; line-height: 1.5; }
+.team-create > .team-create-error { margin: 10px 20px 0; }
+:root[data-theme="light"] .team-create-error, :root[data-theme="light"] .team-create-problem, :root[data-theme="light"] .team-create-total[data-over] { color: #9f2f2a; }
 .team-create-actions, .team-roles-confirm-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 14px 20px 19px; }
+/* The one primary action is solid accent; the secondary is an outline, so the
+   two never read as the same grey. */
+.team-create-actions > button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 34px; padding: 5px 14px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-text); font-size: 13px; font-weight: 650; }
+.team-create-actions > button:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-card-hover); }
+.team-create-actions > button.primary { border-color: var(--management-accent); background: var(--management-accent); color: #0b1512; }
+.team-create-actions > button.primary:hover:not(:disabled) { border-color: var(--management-accent-hover); background: var(--management-accent-hover); }
+.team-create-actions > button:disabled { opacity: .55; }
+/* Light theme: white on #237764 is 5.3:1 (on the theme accent, 3.5:1). */
+:root[data-theme="light"] .team-create-actions > button.primary { border-color: #237764; background: #237764; color: #fff; }
+:root[data-theme="light"] .team-create-actions > button.primary:hover:not(:disabled) { border-color: #1c6454; background: #1c6454; }
 .team-members-section { display: grid; gap: 6px; }
 .team-members-section h3 { margin: 0; font-size: 12px; font-weight: 650; color: var(--management-muted); letter-spacing: .02em; }
 .team-members-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }

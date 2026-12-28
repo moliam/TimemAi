@@ -46,7 +46,7 @@ describe("recent view with team blocks", () => {
   it("creates teams only through the creation dialog, which enters the admin the Host names", () => {
     // The split button's menu opens the one creation dialog (name + counts);
     // no inline name form and no first-Agent guidance remain.
-    expect(source).toContain("onSelect: () => setTeamCreateOpen(true),");
+    expect(source).toContain("teamCreateButtonRef.current = opener; setTeamCreateOpen(true)");
     expect(source).toContain("<TeamCreateDialog");
     expect(source).not.toContain("sessionGroupEditor && !sessionGroupEditor.id");
     expect(source).not.toContain("createFirstAgent");

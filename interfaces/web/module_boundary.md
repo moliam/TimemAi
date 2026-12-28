@@ -150,6 +150,28 @@ It may contain:
   impact confirmation; additions bounded by the roster as it will be after the
   submission, active ≤ 24 as the Host projects it). The Host names every member;
   the client never assembles a roster or predicts an index.
+  Creation-dialog rules: the name field is focused on open (not the close
+  button); the name's Enter submits only outside an IME composition
+  (`nativeEvent.isComposing` / keyCode 229; no timing heuristic), so a Chinese
+  IME's candidate Enter never creates a team and the deliberate Enter after the
+  composition creates exactly once. The Host's `session_group_name_duplicate`
+  keeps the form and its counts, marks the name `aria-invalid`, describes it
+  by the bilingual reason, and refocuses it with its text selected. Counts are
+  text drafts (`CountStepper`): nothing is coerced silently — a cleared or
+  unparsable draft disables the submit with a visible reason, an over-cap
+  total (24 exactly is allowed) is explained, and ± / Arrow keys step by exactly
+  one (↓ from an over-cap 25 goes to 24, never back to the cap; ↑ is unavailable
+  at or above the cap). Each role carries a one-line use; the total uses the
+  English singular for one member. The dialog body scrolls on short screens
+  while the reason and actions stay fixed; both team dialogs consume their own
+  Escape (a drawer behind a modal does not close too) and cancel returns focus to
+  the entry (the split arrow, or the navigation button when the sidebar is
+  hidden). The `+` split button opens on ArrowDown with the first item focused
+  once mounted, moves with ↑/↓, and returns focus to its arrow on Escape/Tab.
+  After a creation the header shows a short "entered <admin>" notice read from
+  the projection, only while that admin is the active Agent, below the header
+  (never over the navigation, wrapping on narrow screens); the composer is
+  focused once it can take the focus (bounded retry, then dropped).
 - `session_team_roles_confirm.tsx` is the mandatory confirmation of a pre-roles
   team: a role select per member, the Host's `lead_session_id` preselected as admin,
   exactly one admin, preview names from the Host literals in `i18n/team_role_names.ts`

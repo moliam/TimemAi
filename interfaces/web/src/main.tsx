@@ -851,6 +851,18 @@ function TimemApp() {
   // reload or a reconnect. The Host's result names the admin, which the
   // client then selects.
   const [teamCreateOpen, setTeamCreateOpen] = useState(false);
+  // Where focus returns when the New team dialog is cancelled; the menu item
+  // passes the arrow button it was opened from.
+  const teamCreateButtonRef = useRef<HTMLButtonElement | null>(null);
+  // The Host's creation result names the admin the client enters; on a narrow
+  // screen the sidebar (and with it the new team) is hidden, so the header
+  // names the team and the admin for a moment. Projection text only.
+  const [teamEntered, setTeamEntered] = useState<{ groupId: string; adminSessionId: string } | null>(null);
+  useEffect(() => {
+    if (!teamEntered) return;
+    const timer = window.setTimeout(() => setTeamEntered(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [teamEntered]);
   // Asked by the client after the Host created a team: the admin it named is
   // entered and the composer takes the keyboard. A counter (not a boolean), so
   // two creations in a row each ask again; a dialog that closes afterwards
@@ -881,6 +893,16 @@ function TimemApp() {
     new Map(),
   );
   const [activeSessionId, setActiveSessionId] = useState("");
+  // The "entered the team's admin" notice is read from the current projection
+  // at render time, never from the creation acknowledgement, and shown only
+  // while the admin is the active Agent (a notice about another Agent over a
+  // switched view would be wrong).
+  const teamEnteredHere = teamEntered !== null && teamEntered.adminSessionId === activeSessionId;
+  const teamEnteredTeam = teamEnteredHere ? sessionGroups.find((group) => group.id === teamEntered.groupId) : undefined;
+  const teamEnteredAdminName = teamEnteredHere
+    ? (teamEnteredTeam?.members?.find((member) => member.session_id === teamEntered.adminSessionId)?.display_name
+      ?? sessions.find((session) => session.session_id === teamEntered.adminSessionId)?.display_name)
+    : undefined;
   const [selectedRoleIds, setSelectedRoleIds] = useState<
     Record<string, string[]>
   >({});
@@ -1548,7 +1570,8 @@ function TimemApp() {
     if (!showMobileSessions) return;
     mobileSidebarRef.current?.focus({ preventScroll: true });
     const dismissOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeMobileSidebar();
+      // A modal dialog above the drawer consumes its own Escape.
+      if (event.key === "Escape" && !event.defaultPrevented) closeMobileSidebar();
     };
     document.addEventListener("keydown", dismissOnEscape);
     return () => document.removeEventListener("keydown", dismissOnEscape);
@@ -5793,11 +5816,13 @@ function TimemApp() {
                 items={[
                   {
                     label: t("sessions.newAgent"),
-                    onSelect: (event) => openNewSessionDialog(event.currentTarget, null),
+                    // Focus returns to the arrow, not to the menu item that is
+                    // gone once the menu closes.
+                    onSelect: (_event, opener) => openNewSessionDialog(opener, null),
                   },
                   {
                     label: t("sessions.newGroup"),
-                    onSelect: () => setTeamCreateOpen(true),
+                    onSelect: (_event, opener) => { teamCreateButtonRef.current = opener; setTeamCreateOpen(true); },
                   },
                 ]}
               >
@@ -5999,6 +6024,9 @@ function TimemApp() {
         </aside>
         <main className="chat-shell">
           <header className="chat-header">
+            {teamEnteredHere && teamEnteredTeam?.name && teamEnteredAdminName && <p className="header-entered-notice" role="status" aria-live="polite" data-testid="team-entered-notice">
+              {t("teamEdit.enteredAdmin", { team: teamEnteredTeam.name, admin: teamEnteredAdminName })}
+            </p>}
             <div className="header-context-actions">
               <SessionInsights
                 session={activeSession}
@@ -7063,10 +7091,24 @@ function TimemApp() {
               setTeamCreateOpen(false);
               setExpandedTeamIds((current) => current.has(groupId) ? current : new Set(current).add(groupId));
               setActiveSessionId(adminSessionId);
-              closeMobileSidebar();
+              // Only the Host's ids are kept; the notice names the team and the
+              // admin from the projection as it is when it renders.
+              setTeamEntered({ groupId, adminSessionId });
+              closeMobileSidebar(false);
               setComposerFocusRequest((current) => current + 1);
             }}
-            onClose={() => setTeamCreateOpen(false)} />
+            onClose={() => {
+              setTeamCreateOpen(false);
+              // Cancelled: nothing was created, and focus returns to the entry
+              // once the modal is gone (a focus call under an open dialog is
+              // ignored). The entry is the arrow the menu was opened from, or
+              // the navigation button when the sidebar entry is not visible.
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                const entry = teamCreateButtonRef.current;
+                if (entry && entry.isConnected && window.getComputedStyle(entry).visibility !== "hidden") entry.focus({ preventScroll: true });
+                else mobileSessionButtonRef.current?.focus({ preventScroll: true });
+              }));
+            }} />
         )}
         {teamMembersEditingId && (() => {
           const group = sessionGroups.find((candidate) => candidate.id === teamMembersEditingId);
@@ -7383,11 +7425,18 @@ function SplitButton({
   onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
   items: {
     label: string;
-    onSelect: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+    /** `opener` is the arrow button the menu was opened from: the element a
+     * dialog opened from this item returns focus to when cancelled. */
+    onSelect: (event: ReactMouseEvent<HTMLButtonElement>, opener: HTMLButtonElement | null) => void;
   }[];
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const firstItemRef = useRef<HTMLButtonElement | null>(null);
+  const arrowRef = useRef<HTMLButtonElement | null>(null);
+  // Set when the menu was opened from the keyboard: the first item is focused
+  // once it is mounted, not before.
+  const focusFirstItemRef = useRef(false);
   const menuLabel = t("common.moreActions");
   return (
     <div
@@ -7397,9 +7446,29 @@ function SplitButton({
           setOpen(false);
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          event.preventDefault();
+        if (!open) {
+          // ArrowDown on the arrow button opens the menu and lands on its first
+          // item, as a menu button does (once it is mounted).
+          if (event.key === "ArrowDown" && !disabled && event.target === event.currentTarget.querySelector(".split-button-arrow")) {
+            event.preventDefault();
+            focusFirstItemRef.current = true;
+            setOpen(true);
+          }
+          return;
+        }
+        const menu = event.currentTarget.querySelector(".split-button-menu");
+        const items = menu ? Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')) : [];
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        // Escape / Tab close the menu and return focus to its arrow, not to
+        // BODY; the event is consumed so an open drawer behind it stays.
+        if (event.key === "Escape" || event.key === "Tab") {
+          event.preventDefault(); event.stopPropagation();
           setOpen(false);
+          arrowRef.current?.focus({ preventScroll: true });
+        } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && items.length > 0) {
+          event.preventDefault();
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          items[(index < 0 ? 0 : index + step + items.length) % items.length].focus();
         }
       }}
     >
@@ -7414,6 +7483,7 @@ function SplitButton({
         {children}
       </button>
       <button
+        ref={arrowRef}
         type="button"
         className="split-button-arrow"
         title={menuLabel}
@@ -7431,15 +7501,19 @@ function SplitButton({
           role="menu"
           aria-label={menuLabel}
         >
-          {items.map((item) => (
+          {items.map((item, index) => (
             <button
               key={item.label}
+              ref={index === 0 ? (element) => {
+                firstItemRef.current = element;
+                if (element && focusFirstItemRef.current) { focusFirstItemRef.current = false; element.focus({ preventScroll: true }); }
+              } : undefined}
               type="button"
               role="menuitem"
               className="split-button-item"
               onClick={(event) => {
                 setOpen(false);
-                item.onSelect(event);
+                item.onSelect(event, arrowRef.current);
               }}
             >
               {item.label}
@@ -11429,15 +11503,21 @@ function TimemThread({
     consumeStreamScrollGap(viewport);
   }, [streamContentVersion]);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  // The request lands after the creating dialog unmounted (a closing native
-  // dialog hands the focus back to its opener); the next frame is after that.
-  // The field stays disabled only while the Host says the member takes no input.
+  // The request lands once the composer can take the focus: a closing native
+  // dialog hands the focus back to its opener on removal (after the first
+  // frame), and a newly entered Agent's composer mounts a few frames later.
+  // It is retried for a bounded time and then dropped, never polled forever;
+  // the field stays disabled only while the Host says the member takes no input.
   useEffect(() => {
     if (composerFocusRequest === 0) return;
-    const frame = window.requestAnimationFrame(() => {
+    const deadline = performance.now() + 1500;
+    let frame = 0;
+    const attempt = () => {
       const textarea = composerTextareaRef.current;
-      if (textarea && !textarea.disabled) textarea.focus({ preventScroll: true });
-    });
+      if (textarea && !textarea.disabled && textarea.isConnected) textarea.focus({ preventScroll: true });
+      else if (performance.now() < deadline) frame = window.requestAnimationFrame(attempt);
+    };
+    frame = window.requestAnimationFrame(attempt);
     return () => window.cancelAnimationFrame(frame);
   }, [composerFocusRequest]);
   const attachComposerTextarea = useCallback(
