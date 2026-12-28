@@ -4997,7 +4997,10 @@ function TimemApp() {
                                         : undefined;
                                       // The team mark comes from the Host's projection only: its role
                                       // name for a member, the archive mark for a stopped one. The client
-                                      // infers neither from names, order or Worker counts.
+                                      // infers neither from names, order or Worker counts. The role is
+                                      // spoken and shown in the row's tooltip only: every member row
+                                      // carries the same name line, with no role badge under it (the
+                                      // Host already names the member by role).
                                       const teamMember = session.group_id != null && sessionGroups.some((group) => group.id === session.group_id);
                                       const roleHint = teamMember && session.team_role ? t(teamRoleLabel(session.team_role)) : undefined;
                                       const archived = session.archived === true;
@@ -5223,7 +5226,6 @@ function TimemApp() {
                                                   >
                                                     {session.display_name}
                                                   </span>
-                                                  {roleHint && <span className="session-team-role" data-team-role={session.team_role}>{roleHint}</span>}
                                                   {archived && <span className="session-archived-mark">{t("teamEdit.archivedShort")}</span>}
                                                 </span>
                                                 <span

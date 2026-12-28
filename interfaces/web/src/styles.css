@@ -4743,9 +4743,9 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   50% { color: var(--external-breath); }
 }
 .session[data-archived] .session-name { color: var(--management-muted, #7f918c); }
-.session-team-role, .session-archived-mark { flex: none; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 650; letter-spacing: .02em; line-height: 16px; }
-.session-team-role { background: var(--management-accent-surface, #1d2a26); color: var(--management-accent, #70b6a4); }
-.session-archived-mark { background: #26312e; color: #9aa8a4; }
+/* The archived mark is the one badge a member row may carry; a member's role
+   is never a badge (the Host names the member by role already). */
+.session-archived-mark { flex: none; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 650; letter-spacing: .02em; line-height: 16px; background: #26312e; color: #9aa8a4; }
 .session-group-archived-count { flex: none; margin-left: 2px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--management-border, #2a3532); color: var(--management-muted, #7f918c); font-size: 10px; font-weight: 600; letter-spacing: .02em; line-height: 15px; }
 /* Archived members: history, folded under the active roster and visually apart. */
 .session-team-archived { margin: 2px 0 2px 14px; padding-left: 8px; border-left: 1px dashed #2f3b37; }
@@ -8345,10 +8345,12 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-create-fixed { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px dashed var(--management-border); border-radius: 8px; font-size: 13px; }
 .team-create-fixed > span { display: grid; gap: 2px; }
 .team-create-fixed strong { font-size: 15px; }
-.team-create-fixed > small { margin-left: auto; color: var(--management-muted); font-size: 11px; }
+.team-create-fixed > small { color: var(--management-muted); font-size: 11px; }
 .team-create-role-use { display: block; color: var(--management-muted); font-size: 11px; line-height: 1.35; font-weight: 400; }
-.team-create-stepper { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
-.team-create-stepper > label { display: grid; gap: 2px; min-width: 0; }
+/* A role's row: its line of use spans the row; the stepper and its prompt
+   toggle share one line, so the toggle never drops alone to the left edge. */
+.team-create-stepper { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; align-items: center; font-size: 13px; }
+.team-create-stepper > label { grid-column: 1 / -1; display: grid; gap: 2px; min-width: 0; }
 .team-create-stepper.has-problem .team-create-stepper-control input { border-color: var(--danger, #d77b75); }
 .team-create-stepper-control { display: inline-grid; grid-template-columns: 26px 54px 26px; align-items: center; gap: 4px; }
 .team-create-stepper-control button { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border-radius: 6px; }
@@ -8369,33 +8371,45 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 /* Light theme: white on #237764 is 5.3:1 (on the theme accent, 3.5:1). */
 :root[data-theme="light"] .team-create-actions > button.primary { border-color: #237764; background: #237764; color: #fff; }
 :root[data-theme="light"] .team-create-actions > button.primary:hover:not(:disabled) { border-color: #1c6454; background: #1c6454; }
-/* Advanced (collapsed by default): a native disclosure inside the scrolling
-   body. Its fields are plain text areas; nothing here grows the dialog past
-   the viewport, the reason row and the actions stay fixed. */
-.team-create-advanced { border: 1px solid var(--management-border); border-radius: 8px; }
-.team-create-advanced > summary { padding: 9px 12px; font-size: 13px; font-weight: 650; color: var(--management-text); cursor: pointer; list-style: revert; }
-.team-create-advanced > summary:focus-visible { outline: 2px solid var(--management-accent); outline-offset: -2px; border-radius: 8px; }
-.team-create-advanced[open] > summary { border-bottom: 1px solid var(--management-border); }
-.team-create-advanced-body { display: grid; gap: 12px; padding: 12px; }
-.team-create-advanced-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--management-muted); }
+/* Prompts sit beside what they belong to: a small "Prompts" toggle next to
+   the team name or a role's count, and its panel opens right under it while
+   open. Closed, nothing but the toggle is on screen; the drafts stay. The
+   fields are plain text areas; the reason row and the actions stay fixed. */
+.team-create-name-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; }
+.team-create-name-row > .team-create-name { min-width: 0; }
+.team-create-name-row > .team-create-name input { min-width: 0; width: 100%; box-sizing: border-box; }
+.team-create-name-row > .team-create-prompt-toggle { align-self: end; margin-bottom: 1px; }
+.team-create-name-row > .team-create-prompt-panel { grid-column: 1 / -1; }
+.team-create-stepper > .team-create-stepper-control { justify-self: end; }
+.team-create-stepper > .team-create-prompt-toggle { justify-self: end; }
+.team-create-stepper > .team-create-prompt-panel { grid-column: 1 / -1; }
+/* The admin's row follows the same shape: its use spans the row; the fixed
+   count, its note and the prompt toggle share the next line, toggle at the
+   right edge like the other roles'. The panel opens under the row. */
+.team-create-fixed { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; align-items: center; }
+.team-create-fixed > span:first-child { grid-column: 1 / -1; }
+.team-create-fixed > .team-create-fixed-count { display: inline-flex; align-items: center; gap: 8px; min-width: 0; justify-self: end; }
+.team-create-fixed > .team-create-prompt-toggle { justify-self: end; }
+.team-create-fixed > .team-create-prompt-panel { grid-column: 1 / -1; }
+.team-create-prompt-toggle { flex: none; align-self: center; padding: 3px 8px; border: 1px solid var(--management-border); border-radius: 999px; background: transparent; color: var(--management-accent); font-size: 11px; font-weight: 650; line-height: 16px; white-space: nowrap; }
+.team-create-prompt-toggle:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-accent-surface); }
+.team-create-prompt-toggle[aria-expanded="true"] { background: var(--management-accent-surface); border-color: var(--management-accent-border); color: var(--management-text); }
+.team-create-prompt-toggle:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }
+.team-create-prompt-panel { display: grid; gap: 10px; margin-top: 8px; padding: 10px 12px 12px; border: 1px solid var(--management-border); border-radius: 8px; background: var(--management-accent-surface); }
 .team-create-prompt { display: grid; gap: 4px; min-width: 0; font-size: 12px; color: var(--management-text); }
 .team-create-prompt > span { font-weight: 650; }
-.team-create-prompt textarea { width: 100%; min-height: 66px; resize: vertical; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--management-border); border-radius: 7px; background: transparent; color: var(--management-text); font: inherit; font-size: 13px; line-height: 1.45; }
+.team-create-prompt textarea { width: 100%; min-height: 66px; resize: vertical; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-text); font: inherit; font-size: 13px; line-height: 1.45; }
 .team-create-prompt textarea:focus { outline: 0; border-color: var(--management-accent); box-shadow: 0 0 0 2px var(--management-accent-surface); }
 .team-create-prompt textarea[aria-invalid="true"] { border-color: var(--danger, #d77b75); }
 .team-create-prompt textarea:disabled { opacity: .6; }
 .team-create-prompt-bytes { color: var(--management-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.team-create-prompt-bytes[data-over], .team-create-prompt-total[data-over] { color: var(--danger-text, #d57d76); font-weight: 600; }
-.team-create-prompt-role { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 8px 10px 10px; border: 1px dashed var(--management-border); border-radius: 8px; }
-.team-create-prompt-role > legend { padding: 0 4px; font-size: 13px; font-weight: 650; color: var(--management-text); }
-.team-create-prompt-role > legend .team-create-role-use { margin-left: 6px; }
 .team-create-prompt-zero { margin: 0; font-size: 11px; color: var(--management-muted); }
 .team-create-prompt-total { margin: 0; font-size: 11px; color: var(--management-muted); font-variant-numeric: tabular-nums; }
+.team-create-prompt-bytes[data-over], .team-create-prompt-total[data-over] { color: var(--danger-text, #d57d76); font-weight: 600; }
 :root[data-theme="light"] .team-create-prompt-bytes[data-over], :root[data-theme="light"] .team-create-prompt-total[data-over] { color: #9f2f2a; }
 @media (max-width: 480px) {
-  .team-create-advanced > summary { padding: 10px 10px; }
-  .team-create-advanced-body { padding: 10px; gap: 10px; }
-  .team-create-prompt-role { padding: 6px 8px 8px; }
+  .team-create-name-row { gap: 6px; }
+  .team-create-prompt-panel { padding: 8px 10px 10px; }
 }
 .team-members-section { display: grid; gap: 6px; }
 .team-members-section h3 { margin: 0; font-size: 12px; font-weight: 650; color: var(--management-muted); letter-spacing: .02em; }

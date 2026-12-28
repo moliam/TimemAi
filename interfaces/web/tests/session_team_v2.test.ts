@@ -110,17 +110,21 @@ describe("creation prompts: sent as typed, only for the roles created, within th
     const five = "x".repeat(7000);
     expect(promptFields(drafts(five, { admin: { userSystem: five, roleSystem: five }, worker: { userSystem: five, roleSystem: "" } }), { worker: 1, quality: 0 }).filter((f) => f.submitted).reduce((sum, f) => sum + utf8Bytes(f.text), 0)).toBe(28000);
   });
-  it("declares role_system as creation-only in both languages and adds no read-back command or projection", () => {
-    expect(zh.teamEdit.roleSystemLabel).toContain("仅建队时设置");
-    expect(en.teamEdit.roleSystemLabel).toContain("set at creation only");
-    expect(zh.teamEdit.advancedSummary).toBeTruthy();
-    expect(en.teamEdit.advancedSummary).toBeTruthy();
+  it("declares the role prompt creation-only in both languages and adds no read-back command or projection", () => {
+    // Contract, not implementation: the wire has no role-prompt read-back and
+    // the projection carries no such field (the role prompt is set once here).
+    expect(zh.teamEdit.roleSystemHint).toContain("创建后不可修改");
+    expect(en.teamEdit.roleSystemHint).toContain("Not editable after creation");
+    expect(zh.teamEdit.userSystemHint).toContain("同角色成员各得一份");
+    expect(en.teamEdit.userSystemHint).toContain("gets a copy");
     expect(protocol).not.toContain("session_role_system_prompt");
     expect(protocol).not.toContain("role_system_prompt");
-    expect(create).toContain("<details ref={advancedRef} className=\"team-create-advanced\"");
-    expect(create).not.toContain("<details ref={advancedRef} className=\"team-create-advanced\" open");
-    expect(create).toContain("session_group_create_prompt_for_absent_role");
-    expect(create).toContain("session_group_create_prompt_total_too_large");
+    // Every refusal code the Host defines for the creation prompts has a label.
+    for (const code of ["session_group_create_prompt_too_large", "session_group_create_prompt_total_too_large", "session_group_create_prompt_for_absent_role", "session_group_create_prompt_content_invalid", "session_group_create_prompt_invalid", "session_group_store_too_large"]) {
+      expect(create).toContain(code);
+    }
+    expect(zh.teamEdit.errorStoreTooLarge).toBeTruthy();
+    expect(en.teamEdit.errorStoreTooLarge).toBeTruthy();
   });
 });
 

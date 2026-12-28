@@ -7,7 +7,7 @@
 // members the user ticks by name, submitted as one atomic command with the
 // impact stated before it is sent. Both dialogs keep a local draft, submit
 // once, and close only on the Host's result; an ACK is not a receipt.
-import { useEffect, useId as useIdFor, useRef, useState, type MutableRefObject } from "react";
+import { useEffect, useId as useIdFor, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { LoaderCircle, Minus, ArrowUpRight, Plus, Users, X } from "lucide-react";
 import { useT, type StringKey } from "./i18n";
@@ -138,6 +138,9 @@ function CountStepper(props: {
   id: string; label: string; description: string; text: string; value: number | undefined; problem: StringKey | null;
   min: number; max: number; disabled: boolean; describedBy?: string;
   onText: (text: string) => void; onStep: (value: number) => void;
+  /** The control at the end of the count row: the role's prompt toggle,
+   * whose panel opens right under the row while it is open. */
+  trailing?: ReactNode;
 }) {
   const t = useT();
   const useId = useIdFor();
@@ -169,7 +172,44 @@ function CountStepper(props: {
       <button type="button" className="secondary" aria-label={t("teamEdit.increase", { label: props.label })} disabled={props.disabled || !canUpper}
         onClick={() => props.onStep(upper)}><Plus size={12} aria-hidden="true" /></button>
     </div>
+    {props.trailing}
   </div>;
+}
+
+/** A "Prompts" toggle beside its owner (the team name or a role's count)
+ * and, while open, the panel right under it. The panel is a plain disclosure
+ * (button with `aria-expanded`/`aria-controls`): keyboard, touch and narrow
+ * screens reach it like any button, and closing it keeps every draft. */
+function PromptPanel(props: {
+  id: string; label: string; owner: string; open: boolean; disabled: boolean;
+  onToggle: () => void; children: ReactNode; testId: string;
+}) {
+  const t = useT();
+  const name = t("teamEdit.promptToggleFor", { owner: props.owner });
+  const panelId = `${props.id}-panel`;
+  return <>
+    <button type="button" className="team-create-prompt-toggle" data-testid={props.testId}
+      aria-expanded={props.open} aria-controls={panelId} aria-label={name} disabled={props.disabled} title={name}
+      onClick={props.onToggle}>{props.label}</button>
+    {props.open && <div className="team-create-prompt-panel" id={panelId} data-testid={`${props.testId}-panel`}>{props.children}</div>}
+  </>;
+}
+
+/** One prompt text area: its label, one line on what it does, the bytes of its
+ * text against the Host's per-item limit. */
+function PromptField(props: {
+  id: string; label: string; hint: string; value: string; bytes: number; problem: boolean; disabled: boolean;
+  describedBy: string; problemId: string; onChange: (text: string) => void;
+}) {
+  const t = useT();
+  return <label className="team-create-prompt" htmlFor={props.id}>
+    <span>{props.label}</span>
+    <small className="team-create-role-use">{props.hint}</small>
+    <textarea id={props.id} rows={3} value={props.value} disabled={props.disabled}
+      aria-invalid={props.problem || undefined} aria-describedby={`${props.id}-bytes ${props.describedBy}${props.problem ? ` ${props.problemId}` : ""}`}
+      onChange={(event) => props.onChange(event.target.value)} />
+    <small className="team-create-prompt-bytes" id={`${props.id}-bytes`} data-over={props.bytes > PROMPT_ITEM_MAX_BYTES || undefined}>{t("teamEdit.promptBytes", { bytes: props.bytes })}</small>
+  </label>;
 }
 
 /** `18` → 18; anything else (empty, "-", "1.5", "１８") → undefined. */
@@ -202,9 +242,12 @@ export function TeamCreateDialog(props: {
   // Prompt drafts (advanced section, collapsed by default): kept as typed,
   // never cleared by a refusal; a role whose count is 0 keeps its drafts.
   const [drafts, setDrafts] = useState<PromptDrafts>(emptyPromptDrafts);
+  // Which prompt panels are open; all closed by default, and closing one
+  // keeps its drafts. `null` means none.
+  const [openPrompts, setOpenPrompts] = useState<Partial<Record<"team" | TeamRole, true>>>({});
+  const togglePrompt = (key: "team" | TeamRole) => setOpenPrompts((current) => { const next = { ...current }; if (next[key]) delete next[key]; else next[key] = true; return next; });
   const request = useTeamWrite(props.transport, "team-create", (reply): reply is TeamCreatedReply => reply.type === "session_group_created");
   const nameInput = useRef<HTMLInputElement>(null);
-  const advancedRef = useRef<HTMLDetailsElement>(null);
   const composing = useRef(false);
   const problemId = `${titleId}-problem`;
   const errorId = `${titleId}-error`;
@@ -238,14 +281,27 @@ export function TeamCreateDialog(props: {
   // The Host's prompt refusal also names its field in the fixed reason row
   // (the drafts stay, the user edits and submits again).
   const hostPromptError: StringKey | null = request.error && /^teamEdit\.error(Prompt|Prompts)/.test(request.error) ? request.error : null;
+  const oversizedOwner = oversized ? (oversized.key === "team_system" ? "team" : oversized.key.split(".")[0] as TeamRole) : null;
   useEffect(() => {
-    // A prompt refusal (local or the Host's) opens the advanced section so
-    // the field the reason names is on screen.
-    if (hostPromptError && advancedRef.current) advancedRef.current.open = true;
-  }, [hostPromptError]);
-  // The displayed name and the input of each prompt field, by key; the
-  // reason names the oversized field through this table (never by parsing
-  // the key: the team prompt is not a role).
+    // The panel of an over-cap field (local) opens so the field is on screen;
+    // a Host prompt refusal opens every panel that holds text, since its
+    // code names no field.
+    if (oversizedOwner) setOpenPrompts((current) => (current[oversizedOwner] ? current : { ...current, [oversizedOwner]: true }));
+  }, [oversizedOwner]);
+  useEffect(() => {
+    if (!hostPromptError) return;
+    setOpenPrompts((current) => {
+      const next = { ...current };
+      if (drafts.teamSystem !== "") next.team = true;
+      // Only drafts that will be submitted: a role at 0 keeps its draft
+      // apart, and the Host's refusal cannot be about it.
+      for (const role of PROMPT_ROLES) {
+        if (role !== "admin" && parsed[role] === 0) continue;
+        if (drafts.roles[role].userSystem !== "" || drafts.roles[role].roleSystem !== "") next[role] = true;
+      }
+      return next;
+    });
+  }, [hostPromptError, drafts, parsed.aesthetic, parsed.worker, parsed.quality]);
   const promptFieldId = (role: TeamRole | null, kind: "userSystem" | "roleSystem") => role === null ? `${titleId}-team-system` : `${titleId}-${role}-${kind === "userSystem" ? "user" : "role"}`;
   const promptFieldNames: Record<string, string> = {
     team_system: t("teamEdit.teamSystemLabel"),
@@ -272,6 +328,22 @@ export function TeamCreateDialog(props: {
     }
   }, [request.error]);
   const close = () => { if (!request.busy) props.onClose(); };
+  // The two prompts of one role, in place under its count. A role at 0 keeps
+  // its drafts and says they are not submitted.
+  const rolePromptFields = (role: TeamRole) => {
+    const zero = role !== "admin" && parsed[role] === 0;
+    return <>
+      {zero && <p className="team-create-prompt-zero" role="status">{t("teamEdit.promptForZeroRole")}</p>}
+      {(["userSystem", "roleSystem"] as const).map((kind) => {
+        const id = promptFieldId(role, kind);
+        const key = `${role}.${kind === "userSystem" ? "user_system" : "role_system"}`;
+        return <PromptField key={kind} id={id} label={t(kind === "userSystem" ? "teamEdit.userSystemLabel" : "teamEdit.roleSystemLabel")}
+          hint={t(kind === "userSystem" ? "teamEdit.userSystemHint" : "teamEdit.roleSystemHint")}
+          value={drafts.roles[role][kind]} bytes={utf8Bytes(drafts.roles[role][kind])} problem={fieldProblem(key)} disabled={props.transport.disabled || request.busy}
+          describedBy={`${titleId}-prompt-total`} problemId={problemId} onChange={(value) => { setDrafts((current) => ({ ...current, roles: { ...current.roles, [role]: { ...current.roles[role], [kind]: value } } })); request.clearError(); }} />;
+      })}
+    </>;
+  };
   const submit = () => {
     if (!canSubmit || request.busy) return;
     const prompts = promptsForCommand(drafts, parsed);
@@ -297,6 +369,7 @@ export function TeamCreateDialog(props: {
       <button type="button" className="icon-button" title={t("common.close")} aria-label={t("common.close")} disabled={request.busy} onClick={close}><X size={16} /></button>
     </header>
     <div className="team-create-body">
+      <div className="team-create-name-row">
       <label className="team-create-name" htmlFor={`${titleId}-name`}>
         <span>{t("teamEdit.teamName")}</span>
         <input id={`${titleId}-name`} ref={nameInput} maxLength={80} value={name} disabled={props.transport.disabled || request.busy}
@@ -313,58 +386,36 @@ export function TeamCreateDialog(props: {
             if (event.key === "Enter") { event.preventDefault(); submit(); }
           }} />
       </label>
+      <PromptPanel id={`${titleId}-team`} label={t("teamEdit.promptToggle")} owner={t("teamEdit.teamSystemScope")} testId="team-create-prompt-team" open={openPrompts.team === true}
+        disabled={props.transport.disabled || request.busy} onToggle={() => togglePrompt("team")}>
+        <PromptField id={promptFieldId(null, "userSystem")} label={t("teamEdit.teamSystemLabel")} hint={t("teamEdit.teamSystemHint")}
+          value={drafts.teamSystem} bytes={utf8Bytes(drafts.teamSystem)} problem={fieldProblem("team_system")} disabled={props.transport.disabled || request.busy}
+          describedBy={`${titleId}-prompt-total`} problemId={problemId} onChange={(value) => { setDrafts((current) => ({ ...current, teamSystem: value })); request.clearError(); }} />
+      </PromptPanel>
+      </div>
+      {/* The admin (fixed at one) has its prompt toggle in its row, like
+          every other role. */}
       <div className="team-create-fixed" data-testid="team-create-admin-fixed">
-        <span>{t("teamEdit.roleAdmin")}<small className="team-create-role-use">{t("teamEdit.useAdmin")}</small></span><strong>1</strong><small>{t("teamEdit.adminFixed")}</small>
+        <span>{t("teamEdit.roleAdmin")}<small className="team-create-role-use">{t("teamEdit.useAdmin")}</small></span>
+        <span className="team-create-fixed-count"><strong>1</strong><small>{t("teamEdit.adminFixed")}</small></span>
+        <PromptPanel id={`${titleId}-admin`} label={t("teamEdit.promptToggle")} owner={t("teamEdit.roleAdmin")} testId="team-create-prompt-admin" open={openPrompts.admin === true}
+          disabled={props.transport.disabled || request.busy} onToggle={() => togglePrompt("admin")}>
+          {rolePromptFields("admin")}
+        </PromptPanel>
       </div>
       {COUNT_ROLES.map((role) => <CountStepper key={role} id={`${titleId}-${role}`}
         label={t(roleLabel(role))} description={t(ROLE_USE[role])} text={texts[role]} value={parsed[role]} problem={countProblem(role)}
         describedBy={problemId} min={0} max={TEAM_ACTIVE_MEMBER_CAP - 1} disabled={props.transport.disabled || request.busy}
         onText={(text) => { setTexts((current) => ({ ...current, [role]: text })); request.clearError(); }}
-        onStep={(value) => { setTexts((current) => ({ ...current, [role]: String(value) })); request.clearError(); }} />)}
+        onStep={(value) => { setTexts((current) => ({ ...current, [role]: String(value) })); request.clearError(); }}
+        trailing={<PromptPanel id={`${titleId}-${role}`} label={t("teamEdit.promptToggle")} owner={t(roleLabel(role))} testId={`team-create-prompt-${role}`} open={openPrompts[role] === true}
+          disabled={props.transport.disabled || request.busy} onToggle={() => togglePrompt(role)}>
+          {rolePromptFields(role)}
+        </PromptPanel>} />)}
       <p className="team-create-total" data-testid="team-create-total" data-over={over || undefined}>
         {t(!countsOk ? "teamEdit.totalPending" : over ? "teamEdit.totalOver" : total === 1 ? "teamEdit.totalOne" : "teamEdit.total", { count: total, cap: TEAM_ACTIVE_MEMBER_CAP })}
       </p>
-      {/* Advanced: collapsed by default, a native disclosure (keyboard and
-          touch for free); its drafts are kept when it is folded again. */}
-      <details ref={advancedRef} className="team-create-advanced" data-testid="team-create-advanced">
-        <summary>{t("teamEdit.advancedSummary")}</summary>
-        <div className="team-create-advanced-body">
-          <p className="team-create-advanced-hint" id={`${titleId}-advanced-hint`}>{t("teamEdit.advancedHint")}</p>
-          <label className="team-create-prompt" htmlFor={`${titleId}-team-system`}>
-            <span>{t("teamEdit.teamSystemLabel")}</span>
-            <small className="team-create-role-use">{t("teamEdit.teamSystemHint")}</small>
-            <textarea id={promptFieldId(null, "userSystem")} rows={3} value={drafts.teamSystem} disabled={props.transport.disabled || request.busy}
-              aria-invalid={fieldProblem("team_system") || undefined} aria-describedby={`${titleId}-team-system-bytes ${titleId}-advanced-hint${fieldProblem("team_system") ? ` ${problemId}` : ""}`}
-              onChange={(event) => { const value = event.target.value; setDrafts((current) => ({ ...current, teamSystem: value })); request.clearError(); }} />
-            <small className="team-create-prompt-bytes" id={`${titleId}-team-system-bytes`} data-over={utf8Bytes(drafts.teamSystem) > PROMPT_ITEM_MAX_BYTES || undefined}>
-              {t("teamEdit.promptBytes", { bytes: utf8Bytes(drafts.teamSystem) })}</small>
-          </label>
-          {PROMPT_ROLES.map((role) => {
-            const count = role === "admin" ? 1 : parsed[role];
-            const zero = count === 0;
-            return <fieldset key={role} className="team-create-prompt-role" data-testid={`team-create-prompt-${role}`}>
-              <legend>{t(roleLabel(role))}<small className="team-create-role-use">{t(role === "admin" ? "teamEdit.useAdmin" : ROLE_USE[role])}</small></legend>
-              {zero && <p className="team-create-prompt-zero" role="status">{t("teamEdit.promptForZeroRole")}</p>}
-              {(["userSystem", "roleSystem"] as const).map((kind) => {
-                const id = promptFieldId(role, kind);
-                const key = `${role}.${kind === "userSystem" ? "user_system" : "role_system"}`;
-                const text = drafts.roles[role][kind];
-                const bytes = utf8Bytes(text);
-                const problem = fieldProblem(key);
-                return <label key={kind} className="team-create-prompt" htmlFor={id}>
-                  <span>{t(kind === "userSystem" ? "teamEdit.userSystemLabel" : "teamEdit.roleSystemLabel")}</span>
-                  <small className="team-create-role-use">{t(kind === "userSystem" ? "teamEdit.userSystemHint" : "teamEdit.roleSystemHint")}</small>
-                  <textarea id={id} rows={3} value={text} disabled={props.transport.disabled || request.busy}
-                    aria-invalid={problem || undefined} aria-describedby={`${id}-bytes ${titleId}-advanced-hint${problem ? ` ${problemId}` : ""}`}
-                    onChange={(event) => { const value = event.target.value; setDrafts((current) => ({ ...current, roles: { ...current.roles, [role]: { ...current.roles[role], [kind]: value } } })); request.clearError(); }} />
-                  <small className="team-create-prompt-bytes" id={`${id}-bytes`} data-over={bytes > PROMPT_ITEM_MAX_BYTES || undefined}>{t("teamEdit.promptBytes", { bytes })}</small>
-                </label>;
-              })}
-            </fieldset>;
-          })}
-          <p className="team-create-prompt-total" data-testid="team-create-prompts-total" data-over={promptsOver || undefined}>{t(promptsOver ? "teamEdit.promptsTotalOverBytes" : "teamEdit.promptsTotalBytes", { bytes: promptsBytes })}</p>
-        </div>
-      </details>
+      {(Object.keys(openPrompts).length > 0 || promptsBytes > 0 || promptsOver) && <p className="team-create-prompt-total" id={`${titleId}-prompt-total`} data-testid="team-create-prompts-total" data-over={promptsOver || undefined}>{t(promptsOver ? "teamEdit.promptsTotalOverBytes" : "teamEdit.promptsTotalBytes", { bytes: promptsBytes })}</p>}
       <p className="team-create-hint">{t("teamEdit.createHint")}</p>
     </div>
     {submitReason && <p className="team-create-problem" id={problemId} role="alert" data-testid="team-create-problem">{t(submitReason, { count: knownTotal, cap: TEAM_ACTIVE_MEMBER_CAP, bytes: promptsBytes, field: oversized ? promptFieldNames[oversized.key] ?? oversized.key : "" })}</p>}

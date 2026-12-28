@@ -379,16 +379,17 @@ async function main() {
     if (label === "first" && promptsE2E) {
       // Prompt markers (ASCII, distinct per field): the wire shape and every
       // read-back are asserted by byte length / marker, never by printing.
-      const advanced = `${create} [data-testid='team-create-advanced']`;
-      await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).click()`);
-      await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`), "advanced did not open");
-      await setValue(`${advanced} > .team-create-advanced-body > label.team-create-prompt textarea`, "TEAM-MARK");
-      await setValue(`${advanced} [data-testid='team-create-prompt-admin'] label:nth-of-type(1) textarea`, "ADMIN-U");
-      await setValue(`${advanced} [data-testid='team-create-prompt-admin'] label:nth-of-type(2) textarea`, "ADMIN-R");
-      await setValue(`${advanced} [data-testid='team-create-prompt-worker'] label:nth-of-type(2) textarea`, "WORKER-R");
-      await setValue(`${advanced} [data-testid='team-create-prompt-quality'] label:nth-of-type(1) textarea`, "QUALITY-U");
+      // Open each panel in place (the team name's and the roles' toggles).
+      for (const key of ["team", "admin", "worker", "quality", "aesthetic"]) await domClick(`${create} [data-testid='team-create-prompt-${key}']`);
+      await sleep(120);
+      const panel = (key) => `${create} [data-testid='team-create-prompt-${key}-panel']`;
+      await setValue(`${panel("team")} textarea`, "TEAM-MARK");
+      await setValue(`${panel("admin")} label:nth-of-type(1) textarea`, "ADMIN-U");
+      await setValue(`${panel("admin")} label:nth-of-type(2) textarea`, "ADMIN-R");
+      await setValue(`${panel("worker")} label:nth-of-type(2) textarea`, "WORKER-R");
+      await setValue(`${panel("quality")} label:nth-of-type(1) textarea`, "QUALITY-U");
       // aesthetic stays at its count 0 with a draft: kept, not sent.
-      await setValue(`${advanced} [data-testid='team-create-prompt-aesthetic'] label:nth-of-type(1) textarea`, "AESTH-U-DRAFT");
+      await setValue(`${panel("aesthetic")} label:nth-of-type(1) textarea`, "AESTH-U-DRAFT");
       const wireBeforeCreate = wire.length;
       await domClick(`${create} [data-testid='team-create-submit']`);
       await waitFor(async () => !(await exists(create)), "first WebUI not created");
@@ -509,6 +510,18 @@ async function main() {
     for (let i = 0; i < 40 && !focusedComposer; i += 1) { await sleep(50); focusedComposer = (await evaluate("document.activeElement.tagName === 'TEXTAREA' || document.activeElement.isContentEditable === true")); }
     check(focusedComposer, "composer focused after creation", await evaluate("[document.activeElement.tagName, document.activeElement.isContentEditable]"));
     const block = `.session-team-block[data-team-id='${g.id}']`;
+    // No role badge under a member's name, for every role alike (the Host
+    // already names the member by role); the role is spoken and in the tooltip.
+    check((await count(`${block} .session-team-role`)) === 0, "no role badge under a member's name");
+    {
+      const rows = await evaluate(`[...document.querySelectorAll(${JSON.stringify(block + " .session-row")})].map((row) => { const identity = row.querySelector('.session-identity'); const name = row.querySelector('.session-name'); return { id: row.dataset.sessionId, nameLines: identity ? identity.children.length : -1, firstIsName: identity?.firstElementChild?.classList.contains('session-name') ?? false, text: name?.textContent ?? null, badges: identity ? [...identity.querySelectorAll('span')].filter((n) => !n.classList.contains('session-name')).map((n) => n.className) : [] }; })`);
+      check(rows.length >= 4 && rows.every((row) => row.firstIsName && row.badges.length === 0), "every member row is one name line with no badge, admin and workers alike", rows);
+      const adminRow = rows.find((row) => row.id === admin); const workerRow = rows.find((row) => row.id === w2);
+      check(adminRow?.nameLines === workerRow?.nameLines, "the admin's row and a worker's row have the same line count", { adminRow, workerRow });
+      const adminTitle = await attr(`${block} .session-row[data-session-id='${admin}'] button.session`, "title");
+      const adminDesc = await attr(`${block} .session-row[data-session-id='${admin}'] button.session`, "aria-description");
+      check(!!adminTitle && adminTitle.includes(adminRow.text) && /管理员|Admin/.test(adminTitle) && !!adminDesc && /管理员|Admin/.test(adminDesc), "the admin's role is still in its tooltip and spoken description", { adminTitle, adminDesc });
+    }
     // Members: no in-place rename, no rename/move action.
     await dblclick(`${block} .session-row[data-session-id='${w2}'] .session-name`); await sleep(150);
     check(!(await exists(`${block} .session-rename-input`)), "member not renamed in place");
@@ -553,6 +566,7 @@ async function main() {
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(arch)}).open`), "archived did not expand");
     await sleep(300);
     check((await count(`${arch} [data-session-id='${w2}']`)) === 1, "archived row visible once expanded");
+    check((await count(`${arch} [data-session-id='${w2}'] .session-archived-mark`)) === 1 && (await count(`${arch} .session-team-role`)) === 0, "an archived member keeps its archived mark and has no role badge");
     check((await count(`${block} .session-group-list > div > .session-row[data-session-id='${w2}'], ${block} .session-group-list > div > div > .session-row[data-session-id='${w2}']`)) === 0, "archived not in the active list");
     // Read-only history of the archived member.
     await click(`${arch} [data-session-id='${w2}'] button.session`);
@@ -560,7 +574,13 @@ async function main() {
     check((await count("textarea:enabled")) === 0, "no writable composer for an archived member");
     check((await count(".chat-message-delete:enabled")) === 0, "no message deletion for an archived member");
     await click(`${arch} > summary`);
-    await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(arch)}).open`), "archived did not collapse");
+    try { await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(arch)}).open`), "archived did not collapse", 3000); }
+    catch (error) {
+      // Diagnostic: what the click actually hit (the disclosure may have
+      // moved under the pointer between measuring and pressing).
+      console.log("ARCHIVED", await evaluate(`(() => { const d = document.querySelector(${JSON.stringify(arch)}); const s = d.querySelector('summary'); const r = s.getBoundingClientRect(); const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return JSON.stringify({ open: d.open, rect: [r.left, r.top, r.width, r.height], hit: hit ? hit.tagName + "." + hit.className : null, inSummary: hit ? s.contains(hit) : false, active: document.querySelector('.session-row[data-archived="true"][aria-current="page"]') !== null, viewport: [innerWidth, innerHeight] }); })()`));
+      throw error;
+    }
     check((await evaluate(`document.querySelector(${JSON.stringify(`${arch} [data-session-id="${w2}"] button.session`)}).checkVisibility() === false`)), "archived row hidden once collapsed");
     await click(`${arch} > summary`);
     await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(arch)}).open`), "archived did not reopen");
@@ -571,76 +591,116 @@ async function main() {
     await click(".split-button-main"); await waitFor(() => exists(".new-session-backdrop"), "new Agent dialog");
     check((await count(".session-group-choice")) === 0, "no team choice on creation");
     await key("Escape");
-    // Advanced prompts section: collapsed by default, keyboard-opened, drafts
-    // kept across folding, byte counts, a zero-count role kept but not sent.
+    // Prompts in place: one "Prompts" toggle beside the team name and beside
+    // each role's count (the admin too), all closed by default; a toggle
+    // opens only its own two fields under it; drafts are kept when closed;
+    // byte counts; a zero-count role keeps its draft but says it is not sent.
     {
       await click(".session-create-actions .split-button-arrow");
       await waitFor(() => exists(".split-button-menu"), "split menu");
       await click(".split-button-menu [role='menuitem']:last-child");
       await waitFor(() => exists(create), "create dialog");
-      const advanced = `${create} [data-testid='team-create-advanced']`;
-      check((await count(advanced)) === 1 && (await evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`)) === false, "the advanced section is collapsed by default");
-      check((await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).tagName`)) === "SUMMARY", "a native disclosure (keyboard and touch) heads the advanced section");
+      const toggle = (key) => `${create} [data-testid='team-create-prompt-${key}']`;
+      const panel = (key) => `${create} [data-testid='team-create-prompt-${key}-panel']`;
+      check((await count(`${create} .team-create-prompt-toggle`)) === 5, "five prompt toggles: the team name and each of the four roles", await count(`${create} .team-create-prompt-toggle`));
+      check((await count(`${create} .team-create-prompt-panel`)) === 0 && (await count(`${create} textarea`)) === 0, "closed by default: no prompt field is on screen");
+      check((await count(`${create} [data-testid='team-create-prompts-total']`)) === 0, "no prompts total line while nothing is open or filled");
+      check((await Promise.all(["team", "admin", "aesthetic", "worker", "quality"].map((key) => attr(toggle(key), "aria-expanded")))).every((v) => v === "false"), "every toggle reports collapsed");
+      // Each toggle has its own accessible name naming its owner.
+      const names = await Promise.all(["team", "admin", "aesthetic", "worker", "quality"].map((key) => attr(toggle(key), "aria-label")));
+      check(new Set(names).size === 5 && names.every((n) => !!n && /提示词|Prompts/.test(n)), "each toggle is named after what it belongs to", names);
+      // The team toggle sits beside the name; a role's beside its count.
+      const beside = await evaluate(`(() => { const r = (sel) => document.querySelector(sel).getBoundingClientRect(); const name = r(${JSON.stringify(create + " .team-create-name input")}); const team = r(${JSON.stringify(toggle("team"))}); return { teamRightOfName: team.left >= name.right - 1, teamSameRow: Math.abs(team.top + team.height / 2 - (name.top + name.height / 2)) < 20, nameRight: name.right, toggleLeft: team.left }; })()`);
+      check(beside.teamRightOfName && beside.teamSameRow, "the team toggle sits beside the team name", beside);
+      // Real layout at 1440 and at 320 (both languages): the name input and
+      // its toggle never overlap; in every role row the stepper and its toggle
+      // share one line, the toggle never alone at the left edge.
+      const layout = async (label) => evaluate(`(() => {
+        const rect = (el) => el.getBoundingClientRect();
+        const sameRow = (a, b) => Math.abs(a.top + a.height / 2 - (b.top + b.height / 2)) < Math.max(a.height, b.height) / 2;
+        const name = rect(document.querySelector(${JSON.stringify(create + " .team-create-name input")}));
+        const team = rect(document.querySelector(${JSON.stringify(toggle("team"))}));
+        const overlap = name.right > team.left + 0.5 && name.left < team.right && name.bottom > team.top && name.top < team.bottom;
+        const labelEl = document.querySelector(${JSON.stringify(create + " .team-create-name")});
+        const labelOverflow = labelEl.scrollWidth - labelEl.clientWidth;
+        const adminRow = document.querySelector(${JSON.stringify(create + " [data-testid='team-create-admin-fixed']")});
+        const adminToggle = rect(document.querySelector(${JSON.stringify(toggle("admin"))}));
+        const adminRowRect = rect(adminRow);
+        const rows = [...document.querySelectorAll(${JSON.stringify(create + " .team-create-stepper")})].map((row) => { const control = rect(row.querySelector(".team-create-stepper-control")); const tg = rect(row.querySelector(".team-create-prompt-toggle")); const use = row.querySelector(".team-create-role-use"); return { sameRow: sameRow(control, tg), toggleRightOfControl: tg.left >= control.right - 1, useAbove: use.getBoundingClientRect().bottom <= Math.min(control.top, tg.top) + 1 }; });
+        return { overlap, labelOverflow, teamSameRow: sameRow(name, team), adminToggleInsideRow: adminToggle.left >= adminRowRect.left && adminToggle.right <= adminRowRect.right + 1, rows };
+      })()`);
+      for (const [w, h, tag] of [[1440, 1000, "desktop"], [320, 480, "320"]]) {
+        await viewport(w, h); await sleep(150);
+        const l = await layout(tag);
+        check(!l.overlap && l.labelOverflow <= 1 && l.teamSameRow, `${tag}: the name input and its toggle do not overlap and share the row`, l);
+        check(l.rows.length === 3 && l.rows.every((row) => row.sameRow && row.toggleRightOfControl && row.useAbove), `${tag}: every role keeps its stepper and toggle on one line under its use line`, l.rows);
+        check(l.adminToggleInsideRow, `${tag}: the admin's toggle stays inside its row`, l.adminToggle);
+      }
+      await viewport(1440, 1000); await sleep(100);
       const groupsBefore = snapshot(client)?.session_groups?.length ?? 0;
-      // A name, so the reason row shows the prompt problems (the name's own
-      // reason would come first); nothing is submitted from this section.
-      await setValue(`${create} .team-create-name input`, "AdvancedDraft");
-      check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) === null, "the submit is enabled before any prompt problem");
-      await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).focus()`);
-      check((await evaluate("document.activeElement.tagName")) === "SUMMARY", "the summary takes the focus", await focused());
-      await trustedKey("Enter"); await sleep(150);
-      check((await evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`)) === true, "Enter on the summary opens it", await focused());
-      check((await count(`${advanced} textarea`)) === 9, "one team prompt and two per role (admin, aesthetic, worker, quality)", await count(`${advanced} textarea`));
-      check((await text(`${advanced} [data-testid='team-create-prompt-admin'] legend`) ?? "").includes(T("管理员", "Admin")), "the admin's prompt group names the admin", await text(`${advanced} [data-testid='team-create-prompt-admin'] legend`));
-      const roleLabel = (role) => `${advanced} [data-testid='team-create-prompt-${role}']`;
-      // Role system prompt is marked creation-only, in both languages.
-      check(/仅建队时设置|set at creation only/.test((await text(`${advanced} label:nth-of-type(2) > span`)) ?? ""), "the role system prompt says it is set at creation only", await text(`${advanced} label:nth-of-type(2) > span`));
-      // Fill: the team prompt (CJK, to count bytes, not characters) and the
-      // admin's two prompts; aesthetic's prompt with its count at 0.
-      const textarea = (sel) => `${sel} textarea`;
-      await setValue(textarea(`${advanced} > .team-create-advanced-body > label.team-create-prompt`), "团队公共提示");
-      await setValue(`${roleLabel("admin")} label:nth-of-type(1) textarea`, "ADMIN-USER-MARK");
-      await setValue(`${roleLabel("admin")} label:nth-of-type(2) textarea`, "ADMIN-ROLE-MARK");
-      await setValue(`${roleLabel("aesthetic")} label:nth-of-type(1) textarea`, "AESTH-USER-MARK");
-      await setValue(`${roleLabel("worker")} label:nth-of-type(2) textarea`, "WORKER-ROLE-MARK");
-      await sleep(80);
-      check((await text(`${advanced} > .team-create-advanced-body > label.team-create-prompt .team-create-prompt-bytes`)) === T("18 / 8192 字节", "18 / 8192 bytes"), "bytes are counted in UTF-8 (CJK = 3 bytes each)", await text(`${advanced} > .team-create-advanced-body > label.team-create-prompt .team-create-prompt-bytes`));
-      check((await attr(`${advanced} [data-testid='team-create-prompts-total']`, "data-over")) === null, "the total is under the cap");
+      await setValue(`${create} .team-create-name input`, "InlineDraft");
+      // Keyboard: Tab reaches the team toggle; Enter opens only the team field.
+      await evaluate(`document.querySelector(${JSON.stringify(toggle("team"))}).focus()`);
+      check((await focused())[1] === "team-create-prompt-toggle", "the toggle takes the focus", await focused());
+      await trustedKey("Enter"); await sleep(120);
+      check((await attr(toggle("team"), "aria-expanded")) === "true" && (await count(panel("team"))) === 1 && (await count(`${panel("team")} textarea`)) === 1, "Enter on the team toggle opens the team prompt alone");
+      check((await count(`${create} .team-create-prompt-panel`)) === 1, "no other panel opened");
+      await setValue(`${panel("team")} textarea`, "团队公共提示"); await sleep(80);
+      check((await text(`${panel("team")} .team-create-prompt-bytes`)) === T("18 / 8192 字节", "18 / 8192 bytes"), "bytes are counted in UTF-8 (CJK = 3 bytes each)", await text(`${panel("team")} .team-create-prompt-bytes`));
+      // A role: opens only its own two fields, under its own count.
+      await domClick(toggle("admin")); await sleep(120);
+      check((await count(`${panel("admin")} textarea`)) === 2 && (await count(`${create} .team-create-prompt-panel`)) === 2, "a role toggle opens its own two fields only", await count(`${create} .team-create-prompt-panel`));
+      const hints = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${panel("admin")} .team-create-role-use`)})].map((n) => n.textContent)`);
+      check(hints.length === 2 && /各得一份|gets a copy/.test(hints[0]) && /创建后不可修改|Not editable after creation/.test(hints[1]), "the two fields say what they do and whether they can change", hints);
+      // The admin panel sits under the admin's row, not under the name.
+      // The admin's panel is part of its row (it widens the row, as a role's
+      // panel widens the stepper's grid area), under the count line.
+      const under = await evaluate(`(() => { const panel = document.querySelector(${JSON.stringify(panel("admin"))}).getBoundingClientRect(); const row = document.querySelector(${JSON.stringify(create + " [data-testid='team-create-admin-fixed']")}).getBoundingClientRect(); const count = document.querySelector(${JSON.stringify(create + " .team-create-fixed-count")}).getBoundingClientRect(); const tg = document.querySelector(${JSON.stringify(toggle("admin"))}).getBoundingClientRect(); return { belowCount: panel.top >= count.bottom - 1, toggleBesideCount: Math.abs(tg.top + tg.height / 2 - (count.top + count.height / 2)) < 12 && tg.left >= count.right - 1, insideRow: panel.left >= row.left - 1 && panel.right <= row.right + 1 }; })()`);
+      check(under.belowCount && under.insideRow, "the admin's panel opens under its count line, inside its row", under);
+      check(under.toggleBesideCount, "the admin's toggle sits beside its fixed count on one line", under);
+      await setValue(`${panel("admin")} label:nth-of-type(1) textarea`, "ADMIN-USER-MARK");
+      await setValue(`${panel("admin")} label:nth-of-type(2) textarea`, "ADMIN-ROLE-MARK");
+      await domClick(toggle("worker")); await sleep(100);
+      await setValue(`${panel("worker")} label:nth-of-type(2) textarea`, "WORKER-ROLE-MARK");
+      await domClick(toggle("aesthetic")); await sleep(100);
+      await setValue(`${panel("aesthetic")} label:nth-of-type(1) textarea`, "AESTH-USER-MARK");
       // aesthetic's count to 0: its group says the draft is kept but not sent.
-      await setValue(`${create} .team-create-stepper input`, "0");
-      await sleep(80);
-      check((await count(`${roleLabel("aesthetic")} .team-create-prompt-zero`)) === 1, "a role at 0 says its draft is kept and not submitted", await text(`${roleLabel("aesthetic")} .team-create-prompt-zero`));
-      check((await evaluate(`document.querySelector(${JSON.stringify(`${roleLabel("aesthetic")} label:nth-of-type(1) textarea`)}).value`)) === "AESTH-USER-MARK", "the zero-count role's draft stays");
-      // Over the item cap: the field is marked, the reason names it, the submit is disabled.
-      await setValue(`${roleLabel("worker")} label:nth-of-type(1) textarea`, "x".repeat(8193));
-      await sleep(80);
-      check((await attr(`${roleLabel("worker")} label:nth-of-type(1) textarea`, "aria-invalid")) === "true" && (await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null, "an over-8 KiB prompt marks its field and disables the submit", await text(`${create} [data-testid='team-create-problem']`));
-      check((await evaluate(`document.querySelector(${JSON.stringify(create)}).open && document.querySelector(${JSON.stringify(advanced)}).open`)) === true, "the advanced section stays open with the reason");
-      check((await text(`${create} [data-testid='team-create-problem']`))?.includes(T("Worker", "Worker")) ?? false, "the reason names the oversized field", await text(`${create} [data-testid='team-create-problem']`));
-      await setValue(`${roleLabel("worker")} label:nth-of-type(1) textarea`, "");
-      await sleep(80);
-      // The team prompt over the cap (CJK: 9000 bytes for 3000 characters)
-      // names the team field, never a role.
-      const teamPrompt = textarea(`${advanced} > .team-create-advanced-body > label.team-create-prompt`);
-      await setValue(teamPrompt, "字".repeat(3000)); await sleep(80);
-      check((await attr(teamPrompt, "aria-invalid")) === "true" && (await text(`${create} [data-testid='team-create-problem']`))?.includes(T("团队公共提示", "Team prompt")) === true, "an over-cap team prompt marks the team field and names it", await text(`${create} [data-testid='team-create-problem']`));
+      await setValue(`${create} .team-create-stepper input`, "0"); await sleep(80);
+      check((await count(`${panel("aesthetic")} .team-create-prompt-zero`)) === 1, "a role at 0 says its draft is kept and not submitted", await text(`${panel("aesthetic")} .team-create-prompt-zero`));
+      // Close and reopen: drafts kept; the panel is gone while closed.
+      await domClick(toggle("worker")); await sleep(80);
+      check((await count(panel("worker"))) === 0, "closing removes the panel");
+      await domClick(toggle("worker")); await sleep(80);
+      check((await evaluate(`document.querySelector(${JSON.stringify(`${panel("worker")} label:nth-of-type(2) textarea`)}).value`)) === "WORKER-ROLE-MARK", "reopening keeps the draft");
+      check((await count(`${create} [data-testid='team-create-prompts-total']`)) === 1, "the total line shows while panels are open");
+      // Over the item cap (ASCII): the field is marked, the reason names it,
+      // the submit is disabled; the open panel stays.
+      await setValue(`${panel("worker")} label:nth-of-type(1) textarea`, "x".repeat(8193)); await sleep(80);
+      check((await attr(`${panel("worker")} label:nth-of-type(1) textarea`, "aria-invalid")) === "true" && (await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null, "an over-8 KiB prompt marks its field and disables the submit", await text(`${create} [data-testid='team-create-problem']`));
+      check((await text(`${create} [data-testid='team-create-problem']`))?.includes(T("Worker", "Worker")) === true, "the reason names the oversized field", await text(`${create} [data-testid='team-create-problem']`));
+      await setValue(`${panel("worker")} label:nth-of-type(1) textarea`, ""); await sleep(80);
+      // The team prompt over the cap (CJK: 9000 bytes) names the team field;
+      // a closed panel with an over-cap field opens itself.
+      await domClick(toggle("team")); await sleep(80);
+      check((await count(panel("team"))) === 0, "the team panel is closed");
+      await domClick(toggle("team")); await sleep(80);
+      await setValue(`${panel("team")} textarea`, "字".repeat(3000)); await sleep(80);
+      await domClick(toggle("team")); await sleep(80);
+      check((await count(panel("team"))) === 0, "the team panel closes on request even with an over-cap draft");
+      await domClick(toggle("team")); await sleep(80);
+      check((await attr(`${panel("team")} textarea`, "aria-invalid")) === "true" && (await text(`${create} [data-testid='team-create-problem']`))?.includes(T("团队公共提示", "Team prompt")) === true, "an over-cap team prompt marks the team field and names it", await text(`${create} [data-testid='team-create-problem']`));
       check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null, "the over-cap team prompt disables the submit");
-      await setValue(teamPrompt, "团队公共提示"); await sleep(80);
+      await setValue(`${panel("team")} textarea`, "团队公共提示"); await sleep(80);
       check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) === null, "the submit is enabled again once every prompt fits");
-      // Fold and unfold: drafts kept.
-      await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).focus()`);
-      await key("Enter"); await sleep(80);
-      await key("Enter"); await sleep(80);
-      check((await evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`)) === true && (await evaluate(`document.querySelector(${JSON.stringify(`${roleLabel("admin")} label:nth-of-type(2) textarea`)}).value`)) === "ADMIN-ROLE-MARK", "folding and unfolding keeps the drafts");
-      // Narrow screen: the section fits and its text areas are usable.
+      // Narrow screen: the panels fit and their text areas are usable.
       await viewport(320, 480); await sleep(150);
-      const fits = await evaluate(`(() => { const d = document.querySelector(${JSON.stringify(create)}); const a = document.querySelector(${JSON.stringify(advanced)}); const ta = a.querySelector('textarea'); const r = ta.getBoundingClientRect(); const dr = d.getBoundingClientRect(); return { inDialog: r.left >= dr.left && r.right <= dr.right + 1, w: r.width, dialogW: dr.width }; })()`);
-      check(fits.inDialog && fits.w > 200, "at 320 the prompt text areas fit the dialog", fits);
+      const fits = await evaluate(`(() => { const d = document.querySelector(${JSON.stringify(create)}); const ta = document.querySelector(${JSON.stringify(`${panel("admin")} textarea`)}); const tg = document.querySelector(${JSON.stringify(toggle("admin"))}); const r = ta.getBoundingClientRect(); const dr = d.getBoundingClientRect(); const tr = tg.getBoundingClientRect(); return { inDialog: r.left >= dr.left && r.right <= dr.right + 1, w: r.width, toggleIn: tr.left >= dr.left && tr.right <= dr.right + 1, toggleH: tr.height }; })()`);
+      check(fits.inDialog && fits.w >= 180 && fits.toggleIn && fits.toggleH >= 24, "at 320 the panels and toggles fit the dialog", fits);
       await viewport(1440, 1000); await sleep(100);
       // Cancel: nothing created; the drafts die with the dialog.
       await key("Escape"); await sleep(200);
       check(!(await exists(create)) && (snapshot(client)?.session_groups?.length ?? 0) === groupsBefore, "cancel after filling prompts creates nothing");
-      check((await focused())[1] === "split-button-arrow", "focus returns to the entry after the advanced cancel", await focused());
+      check((await focused())[1] === "split-button-arrow", "focus returns to the entry after the prompts cancel", await focused());
     }
     console.log(`checks failed ${issues.length} ${JSON.stringify(issues)}`);
     if (issues.length) process.exitCode = 1;

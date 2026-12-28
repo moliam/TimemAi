@@ -37,7 +37,7 @@ It may contain:
   token change, never replay a POST, and read status on the new connection.
 
 - The sidebar external-input mark claims only what the Host's per-channel projection `session.external_input` (`{ general_api, feishu: { listening, total } }`, snapshot or `session_external_input_changed`) says, classified by `externalInputMark` (`view_model.ts`): every saved binding listening → `globe-check` alone; some listening → `globe-check` plus a ring badge (`.external-partial`); saved bindings with none listening → `unplug` (or `code-xml` when the General API is open, `.external-stopped`) plus a dash badge — never a check-marked globe; General API alone → `code-xml` (`.external-api`); nothing → the robot/status mark. An older Host's single `accepts_external_input` bit and a client whose snapshot is not live (`connected && snapshotReady`) light nothing: unknown is not listening. Titles and the row description carry 「飞书监听中 n/n」/「飞书未监听 0/n」 plus the API state (available / not enabled) and never claim the cloud; the mark renders no text. While the Agent is working the mark stays in the slot and breathes colour (`external-mark-breathe`, theme-paired, off under reduced motion) instead of the amber working dot; shapes are told apart by glyph and badge form, not colour. Keep lifecycle indicators separate; never probe each Agent, infer from panel drafts, or assume a saved Feishu profile is running.
-- Every Agent row carries the robot mark in one icon slot, standalone rows (`--team-icon` is undefined outside a team block, so the slot falls back to 16px) exactly like team rows; a working/interrupted/unread status takes that slot instead of sitting beside it. The external-input mark of a row outranks every other mark and is shown alone. A team member row shows the Host’s role (`team_role`, Host literal name) and an archived mark (`data-archived`, "archived, history read-only" in the description and tooltip) instead of a rename affordance; names stay regular (400), selection uses the row background. The role never changes icon or status styling. Team members retain a 24px hit area with a 1px separation; equal tracks keep tree branches centered.
+- Every Agent row carries the robot mark in one icon slot, standalone rows (`--team-icon` is undefined outside a team block, so the slot falls back to 16px) exactly like team rows; a working/interrupted/unread status takes that slot instead of sitting beside it. The external-input mark of a row outranks every other mark and is shown alone. A team member row carries an archived mark (`data-archived`, "archived, history read-only" in the description and tooltip) instead of a rename affordance; its role (`team_role`, Host literal name) is spoken in the row's `aria-description` and shown in its tooltip only, never as a badge under the name: every member row has the same single name line (the Host already names the member by role), with no role-specific slot. Names stay regular (400), selection uses the row background. The role never changes icon or status styling. Team members retain a 24px hit area with a 1px separation; equal tracks keep tree branches centered.
 - Sidebar Agent rename stores only an editor draft and a pending guard. Only `session_renamed` or a fresh Host snapshot may publish a name; submission and ACK never do. A rejected or unsent rename, or a blank submitted name, leaves the old name and shows a dismissible alert in the sidebar, including for a non-selected Agent. Escape and unchanged completion do not submit or show an error.
 - The Agent menu "Accept external requests" entry (only when `server.supports_external_access`) opens `external_access_panel.tsx`: a settings dialog that reads `GET /api/external-access/:session_id` and saves the whole settings with `PUT` (previous values + `mem_epoch`). It renders only the Host projection (status pill saved-not-running vs listening, `feishu_error`), edits a local draft, never shows profile secrets or `user_name`, sends no prompt, and treats a 200 that still reports not-running as "saved, not running" rather than a reconnect. App ID resolution rules live in `external_access.ts` (unique ready match selects; ambiguous/unknown/unready stay unselected).
 - Each ready snapshot after initial connection, refresh or WebSocket reconnect (`server.restoring !== true`, `supports_external_access`) mounts `external_access_recovery_dialog.tsx` and requests `POST /api/external-access-recovery` `{"purpose":"auto"}` → `{items, mem_epoch, ticket}`. Only the Host decides which Feishu bindings were successfully connected and subsequently lost; an empty list stays silent. The Host stores intent per binding, preserves it on unchanged saves and clears it on removal or App ID change. Legacy records without intent require a manual connection first. Settings use `{"purpose":"manual"}` (legacy `{}`) with a separate ticket for saved inactive bindings and read-only General status. Automatic offers start unchecked. Confirming posts `{ticket, mem_epoch, session_id, profile}` once per selected row in list order and records skipped rows without a request; a row is never sent twice, and a claim from another Host process / MEM (different mem identity) is dropped without submitting. The dialog owns the checkbox draft, claim request and per-row delivery; only Host responses establish outcomes. Copy lives under `externalAccess.recovery*` (flat keys), styles under `.external-access-recovery-*` in `external_access_panel.css` at the panel's density. Type follows the product panels, not the OS: the eyebrow and the row flags use `--insights-title-font` (bundled display face) at a real 600 and the title is 600 — an odd weight such as 680 is rounded to bold by system fallbacks, and a stack that only names fonts the OS may lack (Inter/Arial/PingFang/YaHei) renders Linux with Liberation Sans and reads like a system alert.
@@ -172,20 +172,28 @@ It may contain:
   the projection, only while that admin is the active Agent, below the header
   (never over the navigation, wrapping on narrow screens); the composer is
   focused once it can take the focus (bounded retry, then dropped).
-  **Advanced section (collapsed by default, a native `<details>`)**: system
-  prompts for this creation only — the team prompt (one, the Host's existing
-  team-wide source that later members share too), and per role (admin,
-  aesthetic, worker, quality) an additional user system prompt (the member's
-  own slot, editable afterwards through the existing per-Agent prompt dialog)
-  and a role system prompt (a separate Core source appended after the built-in
-  duties; creation-only — no read-back command, no projection, no edit entry).
-  Drafts are sent as typed (`promptsForCommand`: empty texts omitted, a role
-  whose count is 0 omitted, an all-empty `prompts` omitted) and kept through a
-  refusal, a fold, or a count going to 0. The client pre-checks the Host's
-  limits in UTF-8 bytes (8 KiB per text, 32 KiB together, only submitted texts
-  counted): the field is `aria-invalid`, the fixed reason row names it, the
-  submit is disabled; the Host's own refusals map the same way and the
-  section opens so the field is on screen. Nothing is trimmed or filtered.
+  **Prompts in place (creation only)**: a small "Prompts" toggle sits beside
+  the team name and beside each role's count (the admin too), all closed by
+  default — a plain disclosure (button with `aria-expanded`/`aria-controls`,
+  named after its owner) whose panel opens right under its row and shows only
+  what belongs to it: the team prompt alone (one, the Host's existing team-wide
+  source that members joining later share too); per role a personal system
+  prompt (each member of that role created now gets a copy in the Host's
+  per-Agent slot, editable afterwards through the existing per-Agent prompt
+  dialog) and a role system prompt (a separate Core source appended after the
+  built-in duties; set here only — no read-back command, no projection, no
+  edit entry). Neither applies to members added later. The line of use spans
+  each role's row and the count sits on one line with its toggle, at every
+  width. Closing a panel keeps its drafts; a role at 0 keeps its drafts and
+  says they are not submitted. Drafts are sent as typed (`promptsForCommand`:
+  empty texts omitted, a role whose count is 0 omitted, an all-empty `prompts`
+  omitted). The client pre-checks the Host's limits in UTF-8 bytes (8 KiB per
+  text, 32 KiB together, only submitted texts counted): the field is
+  `aria-invalid`, the fixed reason row names it, the submit is disabled and
+  the field's panel is open; the Host's own refusals map the same way and open
+  the panels whose text will be submitted. A total line appears only while a
+  panel is open, text exists, or the total is over. Nothing is trimmed or
+  filtered.
 - `session_team_roles_confirm.tsx` is the mandatory confirmation of a pre-roles
   team: a role select per member, the Host's `lead_session_id` preselected as admin,
   exactly one admin, preview names from the Host literals in `i18n/team_role_names.ts`
