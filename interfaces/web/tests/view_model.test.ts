@@ -6159,6 +6159,14 @@ describe("new session workspace suggestions", () => {
     expect(result[2]).toEqual({ path: "/repo/three", inUse: 0, working: false, current: false });
   });
 
+  it("keeps two directories that differ only in a trailing space apart", () => {
+    // A path is sent as the Host projects it; trimming here would silently
+    // merge the two into one and pick a directory the user did not choose.
+    const result = suggestSessionWorkspaces([at("a", "/repo/one"), at("b", "/repo/one ")], [], "a");
+    expect(result.map((item) => item.path)).toEqual(["/repo/one", "/repo/one "]);
+    expect(result.every((item) => item.inUse === 1)).toBe(true);
+  });
+
   it("preserves roots, separators and distinct parents for workspaces with the same leaf", () => {
     const paths = ["/", "/projects/alpha/src", "/projects/beta/src/", "C:\\", "C:\\projects\\src", "src"];
     const suggestions = suggestSessionWorkspaces([], paths, null);

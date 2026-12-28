@@ -1328,7 +1328,13 @@ export type ClientCommand =
    * only; never applied to later additions). Empty strings are omitted, a role
    * whose count is 0 is omitted, and an all-empty `prompts` is omitted; the
    * Host validates every field and refuses the whole creation otherwise. */
-  | { type: "session_group_create"; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>>; prompts?: TeamCreatePrompts }
+  | { type: "session_group_create"; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>>; prompts?: TeamCreatePrompts;
+    /** The initial working directory of every member created now (the admin
+     * too), each persisted on its own Session and changed later per Agent.
+     * Omitted = the Host's default directory, as before (the client omits
+     * the field for an empty draft and never sends a blank string; the Host
+     * refuses one). Otherwise the Host validates it like a single Agent's
+     * `workspace_dir` and refuses the whole creation. */ workspace_dir?: string }
   | { type: "session_group_update"; group_id: string; name: string }
   | { type: "session_group_delete"; group_id: string }
   | { type: "session_groups_reorder"; groups: SessionGroup[] }

@@ -467,8 +467,10 @@ export function suggestSessionWorkspaces(
     return entry;
   };
   for (const session of sessions) {
-    const dir = session.current_dir?.trim();
-    if (!dir) continue;
+    // The path is kept exactly as the Host projects it: two directories
+    // that differ only in a trailing space are two directories, never merged.
+    const dir = session.current_dir;
+    if (!dir || dir.trim() === "") continue;
     const entry = ensure(dir);
     entry.inUse += 1;
     entry.working ||= workspaceBusy(session);

@@ -207,7 +207,9 @@ async function startBrowser(url) {
       try { const e = JSON.parse(m.params.response.payloadData); const inner = e.event ?? e; if (/session_group|command_ack/.test(inner.type)) {
         // The prompts of a creation are recorded as shape only (which fields, how many bytes): the text itself never reaches the log.
         const shape = inner.type === "session_group_create" && inner.prompts ? { team: inner.prompts.team_system !== undefined ? new TextEncoder().encode(inner.prompts.team_system).length : null, roles: Object.fromEntries(Object.entries(inner.prompts.roles ?? {}).map(([role, entry]) => [role, { user: entry.user_system !== undefined ? new TextEncoder().encode(entry.user_system).length : null, role: entry.role_system !== undefined ? new TextEncoder().encode(entry.role_system).length : null }])) } : null;
-        wire.push({ dir: m.method.endsWith("Received") ? "in" : "out", type: inner.type, id: inner.request_id ?? inner.command_id, status: inner.status, error: inner.error, ...(shape ? { prompts: shape } : {}) });
+        // The initial directory is a path the test chose itself (never a user's): recorded as sent.
+        const dir = inner.type === "session_group_create" ? { dir: inner.workspace_dir ?? null } : null;
+        wire.push({ dir: m.method.endsWith("Received") ? "in" : "out", type: inner.type, id: inner.request_id ?? inner.command_id, status: inner.status, error: inner.error, ...(shape ? { prompts: shape } : {}), ...(dir ? { workspace: dir.dir } : {}) });
       } } catch {}
     }
   });
@@ -465,7 +467,8 @@ async function main() {
       const reason = await evaluate(`document.getElementById(${JSON.stringify(described)})?.textContent ?? null`);
       check(!!reason && /同名|already exists/i.test(reason ?? ""), "the duplicate reason is shown at the name", reason);
       check((await exists(create)) && (await evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " .team-create-stepper input")})].map((n) => n.value).join(',')`)) === "0,2,1", "the form and its counts are kept after the duplicate");
-      check((await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(create + " .team-create-name input")}) && document.activeElement.selectionEnd - document.activeElement.selectionStart`)) === "WebUI".length, "the name is focused with its text selected");
+      const focusState = await evaluate(`(() => { const a = document.activeElement; return { tag: a?.tagName, cls: a?.className, inDialog: !!a?.closest("dialog.team-create"), sel: a?.selectionEnd - a?.selectionStart, value: a?.value }; })()`);
+      check((await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(create + " .team-create-name input")})`)) && focusState.sel === "WebUI".length, "the name is focused with its text selected", focusState);
       check((snapshot(client)?.session_groups?.length ?? 0) === groupsBefore, "the duplicate created nothing");
       // Counts: clearing shows a reason and disables; an unparsable draft too.
       await setValue(`${create} .team-create-stepper input:nth-of-type(1)`, "");
@@ -499,6 +502,9 @@ async function main() {
       check(wire.slice(wireBefore).filter((f) => f.dir === "out" && f.type === "session_group_create").length === 1, "the renamed team is created exactly once", wire.slice(wireBefore).filter((f) => /group/.test(f.type)));
       check(!!group(snapshot(client), "WebUI Two"), "the renamed team exists", snapshot(client)?.session_groups?.map((x) => x.name));
     }
+    // The creation result names the admin first; the other members' Sessions
+    // arrive as their own events. Wait for the Host's facts, not for a timer.
+    await waitFor(async () => { const v = snapshot(client); const g0 = group(v, "WebUI Two"); return !!g0 && live(g0).length === 4 && live(g0).every((m) => session(v, m.session_id)); }, "every created member's Session is projected");
     let view = snapshot(client); const g = group(view, "WebUI Two");
     check(!!g, "team created", view?.session_groups?.map((x) => x.name));
     rosterCheck(view, g, ["管理员-1", "Worker-1", "Worker-2", "质安员-1"]);
@@ -573,7 +579,15 @@ async function main() {
     await waitFor(() => evaluate(`document.querySelector('.session-row[data-session-id="${w2}"] button.session[data-archived="true"][aria-current="page"]') !== null`), "archived member not entered");
     check((await count("textarea:enabled")) === 0, "no writable composer for an archived member");
     check((await count(".chat-message-delete:enabled")) === 0, "no message deletion for an archived member");
-    await click(`${arch} > summary`);
+    // The pointer press and release must land on the same summary; entering the
+    // archived member just before can still be re-laying out the sidebar, so a
+    // click that did not toggle is repeated once (the fact asserted is the
+    // collapse, not the click count).
+    for (let attempt = 0; attempt < 2 && (await evaluate(`document.querySelector(${JSON.stringify(arch)}).open`)); attempt++) {
+      await sleep(250);
+      await click(`${arch} > summary`);
+      await sleep(300);
+    }
     try { await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(arch)}).open`), "archived did not collapse", 3000); }
     catch (error) {
       // Diagnostic: what the click actually hit (the disclosure may have
@@ -620,7 +634,7 @@ async function main() {
       // only freeze the copy); it is checked once by eye in both languages.
       check((await count(noteSel)) === 1 && (await text(noteSel)).trim().length > 0, "one note is present by default", await count(noteSel));
       // The bottom hint of the form stays as it was, apart from the new note.
-      check((await evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " .team-create-hint")})].filter((el) => !el.hasAttribute("data-testid")).length`)) === 1, "the form's own bottom hint is kept", await count(`${create} .team-create-hint`));
+      check((await evaluate(`(() => { const hints = [...document.querySelectorAll(${JSON.stringify(create + " .team-create-body .team-create-hint")})]; return hints.length >= 2 && hints[0].hasAttribute("data-testid") && hints.at(-1).textContent.trim().length > 0 && !hints.at(-1).hasAttribute("data-testid"); })()`)), "the note is first in the body and the form's own bottom hint is still last", await count(`${create} .team-create-hint`));
       for (const [w, h, tag] of [[1440, 1000, "desktop"], [320, 480, "320"]]) {
         await viewport(w, h); await sleep(150);
         const n = await evaluate(`(() => {
@@ -727,6 +741,74 @@ async function main() {
       await key("Escape"); await sleep(200);
       check(!(await exists(create)) && (snapshot(client)?.session_groups?.length ?? 0) === groupsBefore, "cancel after filling prompts creates nothing");
       check((await focused())[1] === "split-button-arrow", "focus returns to the entry after the prompts cancel", await focused());
+    }
+    // Initial workspace directory: empty by default (the Host's default, as
+    // before, and nothing is sent); a picked or typed path goes as typed and
+    // every member created now starts there; a refused directory is explained
+    // at the field with every draft kept and nothing half-built; clearing
+    // returns to the default. The directory is a synthetic one with spaces and
+    // Chinese in its name; nothing of the real environment is touched.
+    {
+      const dirPath = join(space, "项目 目录 with spaces");
+      await mkdir(dirPath, { recursive: true });
+      // A standalone Agent already working there puts the directory among the suggestions.
+      // (created directly in that directory: the suggestion list is derived from the Agents' current directories)
+      await command(client, "session_create", { display_name: "目录侦察", workspace_dir: dirPath, model_endpoint_id: "roster" });
+      await waitFor(() => (snapshot(client)?.sessions ?? []).some((s) => s.display_name === "目录侦察" && s.current_dir === dirPath), "scout session in the synthetic directory");
+      const open = async () => { await click(".session-create-actions .split-button-arrow"); await waitFor(() => exists(".split-button-menu"), "split menu"); await click(".split-button-menu [role='menuitem']:last-child"); await waitFor(() => exists(create), "create dialog"); await sleep(150); };
+      const dirInput = `${create} [data-testid='team-create-workspace'] input`;
+      const clearBtn = `${create} [data-testid='team-create-workspace'] .team-create-workspace-clear`;
+      const groupsN = () => snapshot(client)?.session_groups?.length ?? 0;
+      await open();
+      check((await count(`${create} [data-testid='team-create-workspace']`)) === 1 && (await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`)) === "" && !(await exists(clearBtn)), "the directory field is empty by default with no clear button", await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`));
+      // The field sits under the name row and above the admin row, in the body's flow.
+      const order = await evaluate(`(() => { const q = (sel) => document.querySelector(${JSON.stringify(create)}).querySelector(sel).getBoundingClientRect(); return { workspaceBelowName: q("[data-testid='team-create-workspace']").top >= q(".team-create-name-row").bottom - 1, adminBelowWorkspace: q("[data-testid='team-create-admin-fixed']").top >= q("[data-testid='team-create-workspace']").bottom - 1 }; })()`);
+      check(order.workspaceBelowName && order.adminBelowWorkspace, "the directory sits under the team name and above the roles", order);
+      // The suggestions list names the synthetic directory; picking it fills the field and shows the clear button.
+      const items = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${create} .team-create-workspace-list .session-workspace-item`)})].map((b) => b.title)`);
+      check(items.includes(dirPath), "the suggestions include the directory in use by an Agent", items);
+      await click(`${create} .team-create-workspace-list .session-workspace-item[title=${JSON.stringify(dirPath)}]`); await sleep(100);
+      check((await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`)) === dirPath && (await exists(clearBtn)), "picking a suggestion fills the field and offers the clear button");
+      await setValue(`${create} .team-create-name input`, "目录队"); await sleep(80);
+      // Clearing only resets the directory: the name draft stays.
+      await domClick(clearBtn); await sleep(80);
+      check((await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`)) === "" && !(await exists(clearBtn)) && (await evaluate(`document.querySelector(${JSON.stringify(`${create} .team-create-name input`)}).value`)) === "目录队", "clearing empties the directory only; the name draft stays");
+      // A relative path is refused by the Host before anything is created; the field is marked, the reason shown, the drafts kept.
+      const before0 = groupsN(); const members0 = snapshot(client).sessions.length;
+      await setValue(dirInput, "relative/dir"); await sleep(80);
+      const c0 = wire.filter((f) => f.dir === "out" && f.type === "session_group_create").length;
+      await domClick(`${create} [data-testid='team-create-submit']`);
+      await waitFor(async () => (await attr(dirInput, "aria-invalid")) === "true", "relative directory refused at the field");
+      await sleep(300);
+      const refused = wire.filter((f) => f.dir === "in" && f.type === "command_ack" && f.status === "rejected").at(-1);
+      check(refused?.error === "workspace_must_be_absolute", "the Host refuses a relative path with its own code", refused);
+      check(groupsN() === before0 && snapshot(client).sessions.length === members0 && !(await exists("[data-testid='team-entered-notice']")), "a refused directory creates nothing: no team, no member");
+      check((await text(`${create} .team-create-error`))?.includes(T("绝对路径", "absolute")) === true, "the reason is shown in the page language", await text(`${create} .team-create-error`));
+      check((await attr(dirInput, "aria-invalid")) === "true" && (await attr(dirInput, "aria-describedby")) !== null, "the field is marked and described by the reason");
+      check((await evaluate(`document.activeElement === document.querySelector(${JSON.stringify(dirInput)})`)) === true, "the refused directory field takes the focus");
+      check((await evaluate(`document.querySelector(${JSON.stringify(dirInput)}).value`)) === "relative/dir" && (await evaluate(`document.querySelector(${JSON.stringify(`${create} .team-create-name input`)}).value`)) === "目录队", "the drafts survive the refusal");
+      // The synthetic directory (spaces and Chinese): sent as typed, every member starts there.
+      await setValue(dirInput, dirPath); await sleep(80);
+      await domClick(`${create} [data-testid='team-create-submit']`);
+      await waitFor(async () => !(await exists(create)), "create dialog closes after the directory creation");
+      await sleep(300);
+      const sent = wire.filter((f) => f.dir === "out" && f.type === "session_group_create").at(-1);
+      check(sent?.workspace === dirPath, "the directory goes as typed (not trimmed into another path)", sent);
+      const v1 = snapshot(client); const g1 = group(v1, "目录队");
+      check(!!g1, "the team with the directory was created", v1?.session_groups?.map((x) => x.name));
+      const dirs1 = g1 ? live(g1).map((m) => ({ role: m.role, dir: session(v1, m.session_id)?.current_dir })) : [];
+      check(dirs1.length === 4 && dirs1.every((d) => d.dir === dirPath), "every member created now, admin and all three roles, starts in the chosen directory", dirs1);
+      // Narrow screen: the directory row fits; the clear button is a 24px+ target.
+      await open();
+      await setValue(dirInput, dirPath); await sleep(100);
+      for (const [w, h, tag] of [[1440, 1000, "desktop"], [320, 480, "320"]]) {
+        await viewport(w, h); await sleep(150);
+        const l = await evaluate(`(() => { const r = (el) => el.getBoundingClientRect(); const input = r(document.querySelector(${JSON.stringify(dirInput)})); const clear = r(document.querySelector(${JSON.stringify(clearBtn)})); const block = r(document.querySelector(${JSON.stringify(`${create} [data-testid='team-create-workspace']`)}) && document.querySelector(${JSON.stringify(`${create} [data-testid='team-create-workspace']`)})); const body = document.querySelector(${JSON.stringify(`${create} .team-create-body`)}); return { noOverlap: input.right <= clear.left + 0.5 || input.bottom <= clear.top, clearSize: [clear.width, clear.height], inputInsideBlock: input.left >= block.left - 0.5 && input.right <= block.right + 0.5, inputW: input.width, fitsX: body.scrollWidth <= body.clientWidth + 1, inDialog: block.bottom <= r(document.querySelector(${JSON.stringify(create)})).bottom }; })()`);
+        check(l.noOverlap && l.clearSize[0] >= 24 && l.clearSize[1] >= 24 && l.inputInsideBlock && l.inputW >= 180 && l.fitsX, `${tag}: the directory input and its clear button fit without overflow`, l);
+      }
+      await viewport(1440, 1000); await sleep(100);
+      await key("Escape"); await sleep(200);
+      check(!(await exists(create)), "cancel after choosing a directory creates nothing");
     }
     console.log(`checks failed ${issues.length} ${JSON.stringify(issues)}`);
     if (issues.length) process.exitCode = 1;

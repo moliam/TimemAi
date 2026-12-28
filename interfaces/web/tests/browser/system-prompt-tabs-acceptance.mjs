@@ -129,15 +129,23 @@ async function startHost() {
     const peer = makePeer(socket, (command) => {
       commands.push(command);
       const reply = (event) => peer.send({ ...event, request_id: command.command_id });
-      if (command.type === "session_system_prompt_get") reply({ type: "session_system_prompt_result", session_id: command.session_id, text: agentPrompts.get(command.session_id) ?? "" });
-      else if (command.type === "session_system_prompt_update") { agentPrompts.set(command.session_id, command.text); reply({ type: "session_system_prompt_result", session_id: command.session_id, text: command.text }); }
+      // Like the real Host: every prompt command is acknowledged `accepted`
+      // first and its typed result follows. A client that treats the ACK as
+      // the result disposes its wait before the result arrives (the editor
+      // stayed empty and disabled); the delay makes that ordering certain.
+      const ackThen = (result) => {
+        reply({ type: "command_ack", command_id: command.command_id, status: "accepted" });
+        setTimeout(result, 80);
+      };
+      if (command.type === "session_system_prompt_get") { const text = agentPrompts.get(command.session_id) ?? ""; ackThen(() => reply({ type: "session_system_prompt_result", session_id: command.session_id, text })); }
+      else if (command.type === "session_system_prompt_update") { agentPrompts.set(command.session_id, command.text); ackThen(() => reply({ type: "session_system_prompt_result", session_id: command.session_id, text: command.text })); }
       else if (command.type === "session_group_system_prompt_get") {
         // The Host checks the requester's membership before reading.
         if (!membersOf(command.group_id).includes(command.session_id)) reply({ type: "command_ack", command_id: command.command_id, status: "rejected", error: "session_group_system_prompt_not_member" });
-        else reply({ type: "session_group_system_prompt_result", group_id: command.group_id, text: teamPrompts.get(command.group_id) ?? "" });
+        else { const text = teamPrompts.get(command.group_id) ?? ""; ackThen(() => reply({ type: "session_group_system_prompt_result", group_id: command.group_id, text })); }
       } else if (command.type === "session_group_system_prompt_update") {
         if (!membersOf(command.group_id).includes(command.session_id)) reply({ type: "command_ack", command_id: command.command_id, status: "rejected", error: "session_group_system_prompt_not_member" });
-        else { teamPrompts.set(command.group_id, command.text); finishTeamSave = () => reply({ type: "session_group_system_prompt_result", group_id: command.group_id, text: command.text }); }
+        else { teamPrompts.set(command.group_id, command.text); reply({ type: "command_ack", command_id: command.command_id, status: "accepted" }); finishTeamSave = () => reply({ type: "session_group_system_prompt_result", group_id: command.group_id, text: command.text }); }
       }
     });
     peers.add(peer);
@@ -148,7 +156,7 @@ async function startHost() {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
-    commands, teamPrompts, membership,
+    commands, teamPrompts, membership, agentPrompts,
     finishTeamSave() { finishTeamSave(); },
     send(event) { const seq = ++eventSeq; for (const peer of peers) peer.send({ type: "semantic_event", event_seq: seq, event }); },
     close() { return new Promise((resolve) => server.close(resolve)); },
@@ -251,6 +259,9 @@ async function main() {
     await waitFor(() => browser.evaluate(`!!${dialog}`), "dialog opens for a standalone Agent");
     assert(await browser.evaluate(`${dialog}.querySelectorAll('[role="tablist"]').length === 0`), "a standalone Agent has no tabs");
     await waitFor(() => browser.evaluate(`${textarea}.value === 'LONE_AGENT_PROMPT'`), "agent prompt loaded");
+    // The ACK that precedes the result must not end the wait: the editor is
+    // enabled once the real value is in (on the old build it stayed disabled).
+    await waitFor(() => browser.evaluate(`!${textarea}.disabled`), "agent editor enabled after the result (not stuck on the ACK)");
     assert(await browser.evaluate(`!${dialog}.textContent.includes('TEAM_RULE_TEXT')`), "team text never shown for a standalone Agent");
     await browser.evaluate(`${dialog}.querySelector('.session-system-prompt-heading button.icon-button').click()`);
     await waitFor(() => browser.evaluate(`!${dialog}`), "dialog closes");
@@ -350,6 +361,37 @@ async function main() {
     assert(await browser.evaluate(`${textarea}.value === 'TEAM_RULE_V2'`), "a foreign reply never overwrites the team editor");
     await browser.evaluate(`${dialog}.querySelector('.session-system-prompt-heading button.icon-button').click()`);
     await waitFor(() => browser.evaluate(`!${dialog}`), "dialog closes");
+
+    // ⑤ The fixed defect, end to end on the member's own prompt with the real
+    // ordering (ACK, then result): type Chinese, save, close, reopen: the
+    // Host's value reads back. Then clear it: an empty prompt saves and reads
+    // back empty; the editor is enabled for an empty value too.
+    await browser.evaluate(`document.querySelector('.system-prompt-button').click()`);
+    await waitFor(() => browser.evaluate(`!!${dialog} && ${tabs}.length === 2 && !${textarea}.disabled`), "dialog reopens with an enabled agent editor");
+    // Closing the dialog discards an unsaved draft (as before); the reopened
+    // editor reads the Host's value.
+    await waitFor(() => browser.evaluate(`${textarea}.value === 'MEMBER_AGENT_PROMPT'`), "the reopened editor reads the Host's value, not the discarded draft");
+    const typeInto = async (value) => browser.evaluate(`(() => { const n = ${textarea}; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(n, ${JSON.stringify(value)}); n.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await typeInto("只回答中文，回答前先列出依据。");
+    await waitFor(() => browser.evaluate(`!${saveButton}.disabled`), "save enabled for the Chinese draft");
+    await browser.evaluate(`${saveButton}.click()`);
+    await waitFor(() => browser.evaluate(`${status}.textContent === '已保存'`), "Chinese prompt saved");
+    assert(host.agentPrompts.get("s-member") === "只回答中文，回答前先列出依据。", "host holds the Chinese prompt");
+    assert(await browser.evaluate(`!${textarea}.disabled`), "the editor is enabled again after saving");
+    await browser.evaluate(`${dialog}.querySelector('.session-system-prompt-heading button.icon-button').click()`);
+    await waitFor(() => browser.evaluate(`!${dialog}`), "dialog closes after saving");
+    await browser.evaluate(`document.querySelector('.system-prompt-button').click()`);
+    await waitFor(() => browser.evaluate(`!!${dialog} && ${textarea}.value === '只回答中文，回答前先列出依据。'`), "reopened editor reads the saved Chinese prompt");
+    assert(await browser.evaluate(`!${textarea}.disabled`), "reopened editor is enabled");
+    await typeInto("");
+    await waitFor(() => browser.evaluate(`!${saveButton}.disabled`), "save enabled for the cleared prompt");
+    await browser.evaluate(`${saveButton}.click()`);
+    await waitFor(() => browser.evaluate(`${status}.textContent === '已保存'`), "cleared prompt saved");
+    assert(host.agentPrompts.get("s-member") === "", "host holds the empty prompt");
+    await browser.evaluate(`${dialog}.querySelector('.session-system-prompt-heading button.icon-button').click()`);
+    await waitFor(() => browser.evaluate(`!${dialog}`), "dialog closes after clearing");
+    await browser.evaluate(`document.querySelector('.system-prompt-button').click()`);
+    await waitFor(() => browser.evaluate(`!!${dialog} && ${textarea}.value === '' && !${textarea}.disabled`), "reopened editor is empty and enabled");
     console.log("PASS system prompt tabs acceptance: standalone has no tabs; team member shows [本 Agent, 团队 Timem dev] with the team tab last; team tab loads via session_group_system_prompt_get, saves via session_group_system_prompt_update with previous; Agent prompt never touched; ArrowRight moves tabs");
   } finally {
     await browser.close();

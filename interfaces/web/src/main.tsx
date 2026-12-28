@@ -7087,6 +7087,7 @@ function TimemApp() {
           <TeamCreateDialog
             transport={{ disabled: runtimeLocked || !connected, send: sendCommand, forget: (id) => sentCommandsRef.current.delete(id),
               reply: systemPromptReply as React.MutableRefObject<Map<string, (reply: never) => boolean>> }}
+            sessions={sessions} workspaces={server?.workspace_dirs ?? []} activeSessionId={activeSessionId}
             onCreated={(groupId, adminSessionId) => {
               // The Host named the admin: enter it, with the team open, and the
               // composer focused. The roster is the Host's; nothing is added here.

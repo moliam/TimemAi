@@ -208,6 +208,12 @@ function PromptEditor({ scope, team, selected, transport: { disabled, send, forg
     // moved on) must never overwrite this editor's text.
     if ("session_id" in response && (isTeam || response.session_id !== sessionId)) return false;
     if ("group_id" in response && (!isTeam || response.group_id !== groupId)) return false;
+    // An ACK (accepted or committed) only says the Host took the command; it
+    // is not the typed result. Consuming it here disposed the wait and the
+    // registration before the result arrived, so the editor stayed empty and
+    // disabled with no error. The wait (and its timeout) goes on until the
+    // Host's result or refusal.
+    if ("accepted" in response) return false;
     const current = stopWaiting();
     setBusy(false);
     if ("error" in response) setError(errorLabel(response.error));

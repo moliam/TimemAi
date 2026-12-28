@@ -7,12 +7,13 @@
 // members the user ticks by name, submitted as one atomic command with the
 // impact stated before it is sent. Both dialogs keep a local draft, submit
 // once, and close only on the Host's result; an ACK is not a receipt.
-import { useEffect, useId as useIdFor, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { useEffect, useId as useIdFor, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { LoaderCircle, Minus, ArrowUpRight, Plus, Users, X } from "lucide-react";
 import { useT, type StringKey } from "./i18n";
 import { clientId, type ClientCommand, type Session, type SessionGroup, type TeamCreatePrompts, type TeamRole, type WireEvent } from "./protocol";
 import { TEAM_ROLES, roleLabel } from "./session_team_roles_confirm";
+import { suggestSessionWorkspaces, tailPath, type SuggestedWorkspace } from "./view_model";
 import { useTeamRequest, type TeamTransport } from "./session_team_request";
 
 /** One line on what each role does in a team, in the product's words (the
@@ -101,6 +102,11 @@ function writeErrorLabel(error: string): StringKey {
     case "session_group_create_prompt_content_invalid": return "teamEdit.errorPromptInvalid";
     case "session_group_create_prompt_invalid": return "teamEdit.errorPromptUnknownField";
     case "session_group_store_too_large": return "teamEdit.errorStoreTooLarge";
+    // The initial directory is validated exactly like a single Agent's.
+    case "workspace_must_be_absolute": return "sessions.createErrorWorkspaceMustBeAbsolute";
+    case "workspace_not_found": return "sessions.createErrorWorkspaceNotFound";
+    case "workspace_not_directory": return "sessions.createErrorWorkspaceNotDirectory";
+    case "workspace_not_supported": return "sessions.createErrorWorkspaceNotSupported";
     default:
       // An older Host's generic refusal of an unknown command field.
       return error.startsWith("invalid_browser_command:") ? "teamEdit.errorPromptUnknownField" : "teamEdit.errorUnconfirmed";
@@ -227,6 +233,12 @@ export function isCompositionKey(event: { key: string; nativeEvent?: { isComposi
 
 export function TeamCreateDialog(props: {
   transport: TeamTransport;
+  /** Every Agent and the configured workspaces, for the directory
+   * suggestions (the same source as the new Agent dialog); `activeSessionId`
+   * marks the directory in use. */
+  sessions: readonly Pick<Session, "session_id" | "current_dir" | "state" | "active_turn_id" | "workers">[];
+  workspaces: readonly string[];
+  activeSessionId: string | null;
   /** The admin's Session id once the Host created the team: the caller
    * selects it and focuses the composer. */
   onCreated: (groupId: string, adminSessionId: string) => void;
@@ -236,6 +248,13 @@ export function TeamCreateDialog(props: {
   const titleId = useIdFor();
   const dialog = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState("");
+  // The initial directory of every member created now: a text draft, empty by
+  // default (the Host's default directory, as before); a typed or picked path
+  // is sent as typed and the Host alone judges it. Kept through a refusal.
+  const [workspaceDir, setWorkspaceDir] = useState("");
+  // The same suggestions as the new Agent dialog; recomputed only when their
+  // source changes, not on every keystroke elsewhere in the form.
+  const suggestions = useMemo(() => suggestSessionWorkspaces(props.sessions, [...props.workspaces], props.activeSessionId), [props.sessions, props.workspaces, props.activeSessionId]);
   // Count drafts are text so the field can be cleared or hold a wrong value
   // visibly; the command only carries parsed counts.
   const [texts, setTexts] = useState<Record<CountRole, string>>({ aesthetic: String(DEFAULT_MEMBER_COUNTS.aesthetic), worker: String(DEFAULT_MEMBER_COUNTS.worker), quality: String(DEFAULT_MEMBER_COUNTS.quality) });
@@ -247,7 +266,10 @@ export function TeamCreateDialog(props: {
   const [openPrompts, setOpenPrompts] = useState<Partial<Record<"team" | TeamRole, true>>>({});
   const togglePrompt = (key: "team" | TeamRole) => setOpenPrompts((current) => { const next = { ...current }; if (next[key]) delete next[key]; else next[key] = true; return next; });
   const request = useTeamWrite(props.transport, "team-create", (reply): reply is TeamCreatedReply => reply.type === "session_group_created");
+  // A directory the Host refused is explained at the field; the drafts stay.
+  const workspaceProblem: StringKey | null = request.error && /^sessions\.createErrorWorkspace/.test(request.error) ? request.error : null;
   const nameInput = useRef<HTMLInputElement>(null);
+  const workspaceInput = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const problemId = `${titleId}-problem`;
   const errorId = `${titleId}-error`;
@@ -326,7 +348,10 @@ export function TeamCreateDialog(props: {
       nameInput.current?.focus();
       nameInput.current?.select();
     }
-  }, [request.error]);
+    // A refused directory is explained at the field and the field is focused.
+    if (workspaceProblem) workspaceInput.current?.focus();
+  }, [request.error, workspaceProblem]);
+  const workspaceListId = `${titleId}-workspaces`;
   const close = () => { if (!request.busy) props.onClose(); };
   // The two prompts of one role, in place under its count. A role at 0 keeps
   // its drafts and says they are not submitted.
@@ -349,7 +374,7 @@ export function TeamCreateDialog(props: {
     const prompts = promptsForCommand(drafts, parsed);
     request.submit({ type: "session_group_create", name: name.trim(), members: {
       aesthetic: parsed.aesthetic as number, worker: parsed.worker as number, quality: parsed.quality as number,
-    }, ...(prompts ? { prompts } : {}) }, (result) => {
+    }, ...(prompts ? { prompts } : {}), ...(workspaceDir.trim() ? { workspace_dir: workspaceDir } : {}) }, (result) => {
       // Success does not also call onClose: the caller focuses the composer
       // here and returns focus to the entry on cancel; both would race.
       props.onCreated(result.group_id, result.admin_session_id);
@@ -394,6 +419,38 @@ export function TeamCreateDialog(props: {
           value={drafts.teamSystem} bytes={utf8Bytes(drafts.teamSystem)} problem={fieldProblem("team_system")} disabled={props.transport.disabled || request.busy}
           describedBy={`${titleId}-prompt-total`} problemId={problemId} onChange={(value) => { setDrafts((current) => ({ ...current, teamSystem: value })); request.clearError(); }} />
       </PromptPanel>
+      </div>
+      {/* The initial directory of the members created now, under the name row
+          (the new Agent dialog's picker: type a path or pick a used one). Empty
+          means the Host's default, exactly as before this field existed. */}
+      <div className="team-create-workspace" data-testid="team-create-workspace">
+        <label className="team-create-workspace-field" htmlFor={`${titleId}-workspace`}>
+          <span>{t("teamEdit.workspaceLabel")}</span>
+          <input id={`${titleId}-workspace`} ref={workspaceInput} type="text" list={workspaceListId} value={workspaceDir}
+            disabled={props.transport.disabled || request.busy} placeholder={t("teamEdit.workspacePlaceholder")} autoComplete="off" spellCheck={false}
+            aria-invalid={workspaceProblem ? true : undefined} aria-describedby={workspaceProblem ? errorId : undefined}
+            onChange={(event) => { setWorkspaceDir(event.target.value); request.clearError(); }}
+            onKeyDown={(event) => {
+              if (composing.current || isCompositionKey(event)) return;
+              if (event.key === "Enter") { event.preventDefault(); submit(); }
+            }} />
+        </label>
+        {workspaceDir !== "" && <button type="button" className="team-create-workspace-clear" title={t("teamEdit.workspaceClear")} aria-label={t("teamEdit.workspaceClear")}
+          disabled={props.transport.disabled || request.busy} onClick={() => { setWorkspaceDir(""); request.clearError(); workspaceInput.current?.focus(); }}><X size={14} aria-hidden="true" /></button>}
+        <datalist id={workspaceListId}>
+          {suggestions.map((item) => <option value={item.path} key={item.path}>{tailPath(item.path, 64)}</option>)}
+        </datalist>
+        <p className="team-create-hint team-create-workspace-hint" id={`${titleId}-workspace-hint`}>{t("teamEdit.workspaceHint")}</p>
+        {suggestions.length > 0 && <ul className="session-workspace-list team-create-workspace-list" aria-label={t("beta.workspaceListAria")}>
+          {suggestions.map((item) => { const selected = item.path === workspaceDir; return <li key={item.path}>
+            <button type="button" className={selected ? "session-workspace-item selected" : "session-workspace-item"} title={item.path} aria-pressed={selected}
+              disabled={props.transport.disabled || request.busy} onClick={() => { setWorkspaceDir(item.path); request.clearError(); }}>
+              <span className="session-workspace-path"><bdi dir="ltr">{item.path}</bdi></span>
+              {item.current ? <span className="session-workspace-tag current">{t("beta.workspaceCurrent")}</span> : item.inUse > 0 ? <span className="session-workspace-tag">{t("beta.workspaceInUse", { count: item.inUse })}</span> : null}
+              {item.working && <span className="session-workspace-working" aria-hidden="true" />}
+            </button>
+          </li>; })}
+        </ul>}
       </div>
       {/* The admin (fixed at one) has its prompt toggle in its row, like
           every other role. */}

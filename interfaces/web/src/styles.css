@@ -8338,10 +8338,21 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-create-heading p, .team-roles-confirm-heading p { margin: 4px 0 0; color: var(--management-muted); font-size: 12px; line-height: 1.5; }
 .team-create-icon, .team-roles-confirm-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--management-accent-surface); color: var(--management-accent); }
 .team-create-body { display: grid; gap: 12px; overflow: auto; padding: 16px 20px 4px; }
-.team-create-name { display: grid; gap: 6px; font-size: 12px; color: var(--management-muted); }
-.team-create-name input { height: 32px; border: 1px solid var(--management-border); border-radius: 7px; padding: 0 10px; font-size: 14px; background: transparent; color: var(--management-text); }
-.team-create-name input:focus { outline: 0; border-color: var(--management-accent); box-shadow: 0 0 0 2px var(--management-accent-surface); }
-.team-create-name input[aria-invalid="true"] { border-color: var(--danger, #d77b75); }
+.team-create-name, .team-create-workspace-field { display: grid; gap: 6px; font-size: 12px; color: var(--management-muted); }
+/* The initial directory under the name row: the input and its clear button on
+   one line, the suggestions below, like the new Agent dialog. */
+.team-create-workspace { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; align-items: start; min-width: 0; }
+.team-create-workspace-field { grid-column: 1 / 2; min-width: 0; }
+.team-create-workspace-field input { min-width: 0; width: 100%; box-sizing: border-box; }
+.team-create-workspace-clear { grid-column: 2 / 3; align-self: end; display: grid; place-items: center; min-width: 24px; min-height: 24px; margin-bottom: 4px; padding: 4px; border: 1px solid var(--management-border); border-radius: 7px; background: transparent; color: var(--management-muted); cursor: pointer; }
+.team-create-workspace-clear:where(:hover:not(:disabled)) { color: var(--management-text); border-color: var(--management-accent); }
+.team-create-workspace-clear:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }
+.team-create-workspace-clear:disabled { opacity: .6; cursor: default; }
+.team-create-workspace-hint { grid-column: 1 / -1; }
+.team-create-workspace-list { grid-column: 1 / -1; }
+.team-create-name input, .team-create-workspace-field input { height: 32px; border: 1px solid var(--management-border); border-radius: 7px; padding: 0 10px; font-size: 14px; background: transparent; color: var(--management-text); }
+.team-create-name input:focus, .team-create-workspace-field input:focus { outline: 0; border-color: var(--management-accent); box-shadow: 0 0 0 2px var(--management-accent-surface); }
+.team-create-name input[aria-invalid="true"], .team-create-workspace-field input[aria-invalid="true"] { border-color: var(--danger, #d77b75); }
 .team-create-fixed { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 1px dashed var(--management-border); border-radius: 8px; font-size: 13px; }
 .team-create-fixed > span { display: grid; gap: 2px; }
 .team-create-fixed strong { font-size: 15px; }

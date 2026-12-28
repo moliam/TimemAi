@@ -72,6 +72,13 @@ It may contain:
   (requirements v1); legacy v0 endpoints keep it because the Host validates
   that pair strictly.
 - The Session toolbar System prompt dialog keeps a local draft and reads and saves through correlated Host replies. Each mounted editor routes its one outstanding reply by request ID even when hidden. Leaving the team removes its reply handler and resets tab selection. An ACK is not a save receipt; a conflicting or unconfirmed save requires a fresh read.
+  ACKs are not typed results, regardless of ordering: the editor's reply
+  consumer returns `false` for an `accepted`/`committed` ACK, keeps its
+  wait, timeout and registration, and only the typed result (or a refusal)
+  fills the field. (Consuming the ACK left the editor empty and disabled
+  with no error — a result that came after the wait was disposed was
+  dropped.) The scripted Host of the acceptance test acknowledges like the
+  real one, so the old build fails it.
   Inside a team the dialog is a two-tab editor: `本 Agent` first, the team
   prompt last (`团队 · <name>`, only when the Host lists the Session's
   `group_id`). Each tab is its own editor keyed by scope (`agent` /
@@ -198,6 +205,22 @@ It may contain:
   team comes with preset system prompts naming each role's duties and how the
   members work together, and custom prompts can be added for the work. It is
   the body's first paragraph, not a section, and scrolls with the body.
+  **Initial directory**: under the name row, the new Agent dialog's picker
+  (type a path with a `datalist`, or pick a directory an Agent already uses;
+  the same `suggestSessionWorkspaces` source, computed once per source
+  change). The draft is empty by default and an empty draft means the Host's
+  default directory — the field is then omitted, so a creation without a
+  choice is exactly what it was before. A chosen path is sent as typed
+  (`workspace_dir`, trimmed only to decide "empty"); the Host alone validates
+  it before any member is created and refuses the whole creation
+  (`workspace_must_be_absolute`, `workspace_not_found`,
+  `workspace_not_directory`, `workspace_not_supported`): the field is
+  `aria-invalid`, described by the reason, focused, and every draft stays.
+  A clear button (24px target) resets only the directory; the name and
+  counts are untouched. Every member created now, the admin included, starts
+  in that directory on its own Session (`current_dir`); later additions and
+  other Agents are not affected. No new projection field: the client reads
+  the members' `current_dir`.
 - `session_team_roles_confirm.tsx` is the mandatory confirmation of a pre-roles
   team: a role select per member, the Host's `lead_session_id` preselected as admin,
   exactly one admin, preview names from the Host literals in `i18n/team_role_names.ts`
