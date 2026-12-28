@@ -906,7 +906,8 @@ fn role_system_prompt_validates_like_the_other_prompts() {
 
 /// The role texts are the product wording, byte for byte: the double spaces
 /// and line breaks of the admin prompt and the curly quotes of the others
-/// are part of it and no trim, collapse or reflow touches them.
+/// are part of it and no trim, collapse or reflow touches them. The standing
+/// instruction about lessons closes the admin prompt only.
 #[test]
 fn team_role_texts_keep_their_verbatim_spacing() {
     assert_eq!(TEAM_ROLE_INTRO.lines().count(), 4);
@@ -915,13 +916,29 @@ fn team_role_texts_keep_their_verbatim_spacing() {
         "{TEAM_ROLE_INTRO:?}"
     );
     assert!(TEAM_ROLE_INTRO.ends_with("全面达标性验收。"));
-    assert_eq!(TEAM_ROLE_PROMPT_ADMIN.split("\n").count(), 3);
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("team.  Refer to team's info to know your members. \n"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("order,  to make"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.  \nUse multi-Agent"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("Agent’s working context"));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("purposeful,  but clear and thorough."));
+    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("purposeful,  but clear and thorough.\n"));
+    // The admin prompt ends with the standing instruction about lessons; the
+    // three double spaces in it are part of the wording, and it comes last.
+    // The whole paragraph is what the admin alone carries: not its prefix.
+    const STANDING_LESSON: &str = "IMPORTANT:  Whenever the user corrects how you use multiple agents and team, distill the feedback into practical lessons and integrate them into your Timem.md,  directing your better future performance.  You should also occasionally teach your member how to efficiently cooperate.";
+    assert!(TEAM_ROLE_PROMPT_ADMIN.ends_with(&format!("\n{STANDING_LESSON}")));
+    assert_eq!(
+        TEAM_ROLE_PROMPT_ADMIN.split("\n").count(),
+        4,
+        "three paragraphs of leadership plus the standing instruction"
+    );
+    for other in [
+        TEAM_ROLE_PROMPT_AESTHETIC,
+        TEAM_ROLE_PROMPT_WORKER,
+        TEAM_ROLE_PROMPT_QUALITY,
+    ] {
+        assert!(!other.contains(STANDING_LESSON));
+    }
     assert_eq!(TEAM_ROLE_PROMPT_AESTHETIC.lines().count(), 1);
     assert!(TEAM_ROLE_PROMPT_AESTHETIC.starts_with("You’re the team’s go-to expert"));
     assert!(TEAM_ROLE_PROMPT_AESTHETIC.ends_with("design and implementation."));
