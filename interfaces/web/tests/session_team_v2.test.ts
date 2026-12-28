@@ -4,7 +4,7 @@ import { zh } from "../src/i18n/strings.zh";
 import { en } from "../src/i18n/strings.en";
 import { HOST_ROLE_NAME } from "../src/i18n/team_role_names";
 import { draftProblem, preselectRoles, previewNames, roleLabel } from "../src/session_team_roles_confirm";
-import { DEFAULT_MEMBER_COUNTS, TEAM_ACTIVE_MEMBER_CAP, splitRoster } from "../src/session_team_create";
+import { DEFAULT_MEMBER_COUNTS, PROMPT_ITEM_MAX_BYTES, PROMPTS_TOTAL_MAX_BYTES, TEAM_ACTIVE_MEMBER_CAP, promptsForCommand, promptFields, splitRoster, utf8Bytes } from "../src/session_team_create";
 import type { SessionGroup, SessionGroupMember, TeamRole } from "../src/protocol";
 
 const read = (name: string) => readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8");
@@ -78,6 +78,49 @@ describe("team roster edit and creation", () => {
     expect(create).toMatch(/type: "session_group_member_update"[\s\S]*?\.\.\.\(adding > 0 \? \{ add \} : \{\}\)/);
     expect(main).not.toContain("moveSessionToTeam");
     expect(main).not.toContain('type: "session_group_move"');
+  });
+});
+
+describe("creation prompts: sent as typed, only for the roles created, within the Host's limits", () => {
+  const drafts = (teamSystem: string, roles: Partial<Record<TeamRole, { userSystem: string; roleSystem: string }>>) => ({
+    teamSystem, roles: { admin: { userSystem: "", roleSystem: "" }, aesthetic: { userSystem: "", roleSystem: "" }, worker: { userSystem: "", roleSystem: "" }, quality: { userSystem: "", roleSystem: "" }, ...roles },
+  });
+  it("omits empty texts, roles whose count is 0, and the whole prompts object when nothing is filled", () => {
+    expect(promptsForCommand(drafts("", {}), { aesthetic: 0, worker: 2, quality: 1 })).toBeUndefined();
+    expect(promptsForCommand(drafts("", { quality: { userSystem: "  keep my spaces  ", roleSystem: "" } }), { aesthetic: 0, worker: 2, quality: 1 }))
+      .toEqual({ roles: { quality: { user_system: "  keep my spaces  " } } });
+    // A role with count 0 keeps its draft but sends nothing, even when the count is not a whole number.
+    // aesthetic (count 0) and quality (count not a whole number) send nothing;
+    // the admin is always created.
+    expect(promptsForCommand(drafts("team", { aesthetic: { userSystem: "a", roleSystem: "b" }, worker: { userSystem: "", roleSystem: "w" } }), { aesthetic: 0, worker: 2, quality: undefined }))
+      .toEqual({ team_system: "team", roles: { worker: { role_system: "w" } } });
+  });
+  it("omits an unparsable count's role too (only a positive whole number is created)", () => {
+    expect(promptsForCommand(drafts("", { worker: { userSystem: "w", roleSystem: "" } }), { worker: undefined, quality: 0 })).toBeUndefined();
+  });
+  it("counts the submitted texts only, in UTF-8 bytes, against 8 KiB each and 32 KiB together", () => {
+    const cjk = "字".repeat(3000); // 9000 bytes: over one item, under the total
+    const fields = promptFields(drafts("", { worker: { userSystem: cjk, roleSystem: "" }, quality: { userSystem: "kept", roleSystem: "" } }), { aesthetic: 0, worker: 0, quality: 1 });
+    expect(utf8Bytes(cjk)).toBe(9000);
+    expect(utf8Bytes("kept")).toBe(4);
+    // worker's count is 0: its text is kept in the draft but counted as not submitted.
+    expect(fields.filter((f) => f.submitted && f.text !== "").map((f) => f.key)).toEqual(["quality.user_system"]);
+    expect(PROMPT_ITEM_MAX_BYTES).toBe(8192);
+    expect(PROMPTS_TOTAL_MAX_BYTES).toBe(32768);
+    const five = "x".repeat(7000);
+    expect(promptFields(drafts(five, { admin: { userSystem: five, roleSystem: five }, worker: { userSystem: five, roleSystem: "" } }), { worker: 1, quality: 0 }).filter((f) => f.submitted).reduce((sum, f) => sum + utf8Bytes(f.text), 0)).toBe(28000);
+  });
+  it("declares role_system as creation-only in both languages and adds no read-back command or projection", () => {
+    expect(zh.teamEdit.roleSystemLabel).toContain("仅建队时设置");
+    expect(en.teamEdit.roleSystemLabel).toContain("set at creation only");
+    expect(zh.teamEdit.advancedSummary).toBeTruthy();
+    expect(en.teamEdit.advancedSummary).toBeTruthy();
+    expect(protocol).not.toContain("session_role_system_prompt");
+    expect(protocol).not.toContain("role_system_prompt");
+    expect(create).toContain("<details ref={advancedRef} className=\"team-create-advanced\"");
+    expect(create).not.toContain("<details ref={advancedRef} className=\"team-create-advanced\" open");
+    expect(create).toContain("session_group_create_prompt_for_absent_role");
+    expect(create).toContain("session_group_create_prompt_total_too_large");
   });
 });
 

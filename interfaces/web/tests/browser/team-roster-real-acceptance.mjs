@@ -50,8 +50,36 @@ async function waitFor(check, message, timeout = 10000) {
 
 const confirm = "Now let me think seriously twice before I announce stop. Review user's task list. Is my delivery consistent with user's demand? Yes.";
 // One fake model for both binaries: a short final, or the native task_finished tool.
+/** System text of each model request, in arrival order (never logged). */
+const modelSystems = [];
+/** Shape of each model request (keys and roles only), for diagnostics. */
+const modelShapes = [];
+const promptsE2E = process.env.TIMEM_PROMPTS_E2E === "1";
 const model = createServer(async (req, res) => {
   let body = ""; for await (const chunk of req) body += chunk;
+  // The capability probe is not a model turn: only turns are recorded.
+  if (promptsE2E && !body.includes("timem_capability_probe")) {
+    try {
+      const parsedBody = JSON.parse(body);
+      const parts = [];
+      if (typeof parsedBody.system === "string") parts.push(parsedBody.system);
+      else if (parsedBody.system) parts.push(JSON.stringify(parsedBody.system));
+      if (Array.isArray(parsedBody.messages)) for (const m of parsedBody.messages) if (m.role === "system" || m.role === "developer") parts.push(typeof m.content === "string" ? m.content : JSON.stringify(m.content));
+      // The user text of the turn identifies whose request this is (a unique
+      // marker per ask), so a concurrent Agent's request is never mistaken for it.
+      const userMessages = Array.isArray(parsedBody.messages) ? parsedBody.messages.filter((m) => m.role === "user") : [];
+      const userText = userMessages.map((m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\n");
+      // The protocol may carry the resident context in the first user message
+      // rather than the system slot: the "prompt text" checked below is the
+      // system message plus that first user message, which is what the model
+      // reads before the user's own text.
+      const firstUser = userMessages[0] ? (typeof userMessages[0].content === "string" ? userMessages[0].content : JSON.stringify(userMessages[0].content)) : "";
+      // The ordered text the model reads: every message in request order.
+      const ordered = (Array.isArray(parsedBody.messages) ? parsedBody.messages : []).map((m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\n");
+      modelSystems.push({ system: ordered, user: userText });
+      modelShapes.push({ keys: Object.keys(parsedBody).slice(0, 12), roles: Array.isArray(parsedBody.messages) ? parsedBody.messages.slice(0, 3).map((m) => m.role) : null, systemType: parsedBody.system === undefined ? "none" : typeof parsedBody.system });
+    } catch { modelSystems.push({ system: "", user: "" }); }
+  }
   if (body.includes("timem_capability_probe")) { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ choices: [{ message: { content: "probe unsupported" } }] })); return; }
   const parsed = JSON.parse(body);
   res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -176,7 +204,11 @@ async function startBrowser(url) {
   socket.addEventListener("message", ({ data }) => {
     const m = JSON.parse(String(data));
     if (m.method === "Network.webSocketFrameReceived" || m.method === "Network.webSocketFrameSent") {
-      try { const e = JSON.parse(m.params.response.payloadData); const inner = e.event ?? e; if (/session_group|command_ack/.test(inner.type)) wire.push({ dir: m.method.endsWith("Received") ? "in" : "out", type: inner.type, id: inner.request_id ?? inner.command_id, status: inner.status, error: inner.error }); } catch {}
+      try { const e = JSON.parse(m.params.response.payloadData); const inner = e.event ?? e; if (/session_group|command_ack/.test(inner.type)) {
+        // The prompts of a creation are recorded as shape only (which fields, how many bytes): the text itself never reaches the log.
+        const shape = inner.type === "session_group_create" && inner.prompts ? { team: inner.prompts.team_system !== undefined ? new TextEncoder().encode(inner.prompts.team_system).length : null, roles: Object.fromEntries(Object.entries(inner.prompts.roles ?? {}).map(([role, entry]) => [role, { user: entry.user_system !== undefined ? new TextEncoder().encode(entry.user_system).length : null, role: entry.role_system !== undefined ? new TextEncoder().encode(entry.role_system).length : null }])) } : null;
+        wire.push({ dir: m.method.endsWith("Received") ? "in" : "out", type: inner.type, id: inner.request_id ?? inner.command_id, status: inner.status, error: inner.error, ...(shape ? { prompts: shape } : {}) });
+      } } catch {}
     }
   });
   const evaluate = async (expression) => { const r = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(`${(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text).split("\n")[0]} :: ${expression.slice(0, 200)}`); return r.result.value; };
@@ -196,7 +228,9 @@ async function startBrowser(url) {
   // Enter with isComposing / keyCode 229; a synthetic KeyboardEvent is not).
   const trustedKey = async (name, { composing = false, keyCode = 0 } = {}) => {
     const code = name === "Enter" ? 13 : name === "Escape" ? 27 : name === "ArrowDown" ? 40 : name === "ArrowUp" ? 38 : 0;
-    const base = { key: name, code: name === "Enter" ? "Enter" : name, windowsVirtualKeyCode: keyCode || code, nativeVirtualKeyCode: keyCode || code, isKeypad: false, isSystemKey: false, unmodifiedText: name.length === 1 ? name : undefined, text: name.length === 1 ? name : undefined };
+    // Enter carries its text ("\r") so the browser also performs the default
+    // activation of a focused control (a disclosure summary, a button).
+    const base = { key: name, code: name === "Enter" ? "Enter" : name, windowsVirtualKeyCode: keyCode || code, nativeVirtualKeyCode: keyCode || code, isKeypad: false, isSystemKey: false, unmodifiedText: name === "Enter" ? "\r" : name.length === 1 ? name : undefined, text: name === "Enter" && keyCode !== 229 ? "\r" : name.length === 1 ? name : undefined };
     for (const type of ["keyDown", "keyUp"]) await call("Input.dispatchKeyEvent", { type, ...base, ...(composing ? { isComposing: true, commands: ["insertCompositionText"] } : {}) });
   };
   const compose = async (text, selectionStart, selectionEnd) => call("Input.imeSetComposition", { text, selectionStart, selectionEnd });
@@ -276,7 +310,7 @@ async function main() {
     check((await attr(`${create} [data-testid='team-create-submit']`, "aria-describedby")) === (await attr(`${create} [data-testid='team-create-problem']`, "id")) && (await attr(`${create} [data-testid='team-create-problem']`, "role")) === "alert", "disabled submit names its visible reason");
     // Focus: the name on open; the role lines describe each role.
     check((await focused())[1] === "team-create-name" || (await evaluate(`document.activeElement?.closest('.team-create-name') !== null`)) === true, "name focused on open", await focused());
-    check((await count(`${create} .team-create-role-use`)) === 4, "each role has a one-line use, the admin too");
+    check((await count(`${create} .team-create-fixed .team-create-role-use, ${create} .team-create-stepper .team-create-role-use`)) === 4, "each role has a one-line use, the admin too");
     // Keyboard into the dialog: Escape closes only the dialog and returns focus to the entry.
     {
       const groupsBefore = snapshot(client)?.session_groups?.length ?? 0;
@@ -342,6 +376,80 @@ async function main() {
     await click(".split-button-menu [role='menuitem']:last-child");
     await waitFor(() => exists(create), "create dialog");
     await setValue(`${create} .team-create-name input`, name);
+    if (label === "first" && promptsE2E) {
+      // Prompt markers (ASCII, distinct per field): the wire shape and every
+      // read-back are asserted by byte length / marker, never by printing.
+      const advanced = `${create} [data-testid='team-create-advanced']`;
+      await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).click()`);
+      await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`), "advanced did not open");
+      await setValue(`${advanced} > .team-create-advanced-body > label.team-create-prompt textarea`, "TEAM-MARK");
+      await setValue(`${advanced} [data-testid='team-create-prompt-admin'] label:nth-of-type(1) textarea`, "ADMIN-U");
+      await setValue(`${advanced} [data-testid='team-create-prompt-admin'] label:nth-of-type(2) textarea`, "ADMIN-R");
+      await setValue(`${advanced} [data-testid='team-create-prompt-worker'] label:nth-of-type(2) textarea`, "WORKER-R");
+      await setValue(`${advanced} [data-testid='team-create-prompt-quality'] label:nth-of-type(1) textarea`, "QUALITY-U");
+      // aesthetic stays at its count 0 with a draft: kept, not sent.
+      await setValue(`${advanced} [data-testid='team-create-prompt-aesthetic'] label:nth-of-type(1) textarea`, "AESTH-U-DRAFT");
+      const wireBeforeCreate = wire.length;
+      await domClick(`${create} [data-testid='team-create-submit']`);
+      await waitFor(async () => !(await exists(create)), "first WebUI not created");
+      await sleep(300);
+      const sent = wire.slice(wireBeforeCreate).find((f) => f.dir === "out" && f.type === "session_group_create");
+      check(!!sent?.prompts, "the creation carried prompts", sent);
+      check(sent?.prompts?.team === 9 && sent?.prompts?.roles?.admin?.user === 7 && sent?.prompts?.roles?.admin?.role === 7 && sent?.prompts?.roles?.worker?.role === 8 && sent?.prompts?.roles?.quality?.user === 9, "the prompts went as typed, by byte length", sent?.prompts);
+      check(sent?.prompts?.roles && !("aesthetic" in sent.prompts.roles) && sent.prompts.roles.worker?.user === null && sent.prompts.roles.quality?.role === null, "a zero-count role and empty texts are not sent", sent?.prompts?.roles);
+      const g0 = group(snapshot(client), "WebUI");
+      const admin0 = who(g0, "admin"); const worker0 = who(g0, "worker", 1); const quality0 = who(g0, "quality");
+      // Read-back through the existing per-Agent slot and team prompt.
+      const userPromptOf = async (sessionId) => { const r = await command(client, "session_system_prompt_get", { session_id: sessionId }); return (await r((e) => e.type === "session_system_prompt_result" && e.session_id === sessionId))?.text; };
+      check((await userPromptOf(admin0)) === "ADMIN-U", "the admin's own slot holds its user system prompt");
+      check((await userPromptOf(worker0)) === "", "a member without a user system prompt has an empty slot");
+      check((await userPromptOf(quality0)) === "QUALITY-U", "the quality member's slot holds its user system prompt");
+      const teamPrompt = await command(client, "session_group_system_prompt_get", { session_id: admin0, group_id: g0.id });
+      check((await teamPrompt((e) => e.type === "session_group_system_prompt_result" && e.group_id === g0.id))?.text === "TEAM-MARK", "the team prompt is the Host's team-wide source");
+      // Model-received: one request per member; the role prompt follows the
+      // runtime guidance under its own RESIDENT DELTA head. Markers and order
+      // only.
+      const ask = async (sessionId, label) => {
+        const before = modelSystems.length;
+        const r = await command(client, "turn_submit", { session_id: sessionId, text: `ping ${label}` });
+        await r((e) => e.type === "turn_completed" || e.type === "turn_finished" || e.type === "session_turn_finished" || /turn_(completed|finished)/.test(e.type), "turn did not finish");
+        const marker = `ping ${label}`;
+        const mine = await waitFor(() => modelSystems.slice(before).find((entry) => entry.user.includes(marker) && entry.system.length > 0), "the model received no request for this turn", 10000);
+        return mine.system;
+      };
+      const adminSystem = await ask(admin0, "admin");
+      // Diagnostic (structure only): which known heads/markers the admin's
+      // first system text contains, and its first 160 characters.
+      console.log("note: admin resident order", JSON.stringify([...adminSystem.matchAll(/RESIDENT DELTA: ([^\n]{0,40})/g)].map((m) => m[1]).slice(0, 10)));
+      const head = (text, name) => text.indexOf(`RESIDENT DELTA: ${name}`);
+      const headRuntime = head(adminSystem, "runtime's additional system prompt");
+      const headRole = head(adminSystem, "role's additional system prompt");
+      const adminDuty = adminSystem.indexOf("You are the leader of the team.");
+      check(headRuntime >= 0 && adminDuty > headRuntime && adminDuty < headRole, "the built-in duties sit in the runtime guidance", { headRuntime, adminDuty });
+      // Section heads start a line; the system prompt's own prose mentions the
+      // `RESIDENT DELTA:` syntax inline and is not a section.
+      const skillsHead = adminSystem.indexOf("\nRESIDENT DELTA: skills\n");
+      check(headRole > headRuntime && adminSystem.indexOf("ADMIN-R") > headRole && adminSystem.indexOf("ADMIN-R") < skillsHead, "the role system prompt is its own RESIDENT DELTA section right after the runtime guidance", { headRole, markerAt: adminSystem.indexOf("ADMIN-R"), skillsHead });
+      check(head(adminSystem, "user's additional system prompt") >= 0 && adminSystem.includes("ADMIN-U") && head(adminSystem, "team's additional system prompt") > head(adminSystem, "user's additional system prompt") && adminSystem.includes("TEAM-MARK"), "the user slot and then the team prompt reach the model too");
+      const workerSystem = await ask(worker0, "worker");
+      check(workerSystem.includes("WORKER-R") && !workerSystem.includes("ADMIN-R") && !workerSystem.includes("ADMIN-U") && !workerSystem.includes("QUALITY-U"), "a worker receives its own role prompt only, never another member's", { hasWorkerRole: workerSystem.includes("WORKER-R"), adminRoleLeak: workerSystem.includes("ADMIN-R"), adminUserLeak: workerSystem.includes("ADMIN-U") });
+      const qualitySystem = await ask(quality0, "quality");
+      check(qualitySystem.includes("QUALITY-U") && !qualitySystem.includes("WORKER-R") && !qualitySystem.includes("ADMIN-R"), "the quality member receives its user prompt and no other member's prompts");
+      check(modelSystems.every((entry) => !entry.system.includes("AESTH-U-DRAFT") && !entry.user.includes("AESTH-U-DRAFT")), "a zero-count role's draft never reaches any model request");
+      // Restart the Host on the same space: the prompts persist.
+      const restartSessions = [admin0, worker0, quality0];
+      client.ws.close(); await stopHost(host); host = null;
+      host = await startHost(binary, space); client = clientFor(host); await client.open(); await ownHost(client, space);
+      await waitFor(() => hostRestored(client.inbox), "Host restore after restart did not finish", 90000);
+      check((await userPromptOf(admin0)) === "ADMIN-U", "the admin's user system prompt survives a restart");
+      const adminSystem2 = await ask(admin0, "admin-after-restart");
+      check(adminSystem2.includes("ADMIN-R") && adminSystem2.indexOf("RESIDENT DELTA: role's additional system prompt") > adminSystem2.indexOf("RESIDENT DELTA: runtime's additional system prompt"), "the role system prompt survives a restart, in the same place");
+      const workerSystem2 = await ask(worker0, "worker-after-restart");
+      check(workerSystem2.includes("WORKER-R") && !workerSystem2.includes("ADMIN-R"), "a worker's role prompt survives a restart without leaking the admin's");
+      // Re-enter the team's admin in the browser (the restart reloaded the page).
+      await waitFor(async () => (await count(".session-team-block")) >= 1, "teams not listed after restart");
+      continue;
+    }
     if (label === "first") {
       await domClick(`${create} [data-testid='team-create-submit']`);
       await waitFor(async () => !(await exists(create)), "first WebUI not created");
@@ -425,7 +533,11 @@ async function main() {
     // closes on it alone (the roster arrives separately, before it).
     const result = await waitFor(() => client.inbox.slice(resultBefore).find((e) => e.type === "session_group_member_result"), "the Host sent no member result", 10000);
     const updateId = wire.filter((f) => f.dir === "out" && f.type === "session_group_member_update").at(-1)?.id;
-    check(!!wire.find((frame) => frame.dir === "in" && frame.type === "session_group_member_result" && frame.id === updateId), "the browser received the result of its own request", { updateId, wire: wire.filter((f) => /member/.test(f.type)) });
+    // The browser's own WebSocket frame is reported by CDP asynchronously
+    // after the Host sent it: wait for it (bounded), then assert.
+    let browserResult = null;
+    try { browserResult = await waitFor(() => wire.find((frame) => frame.dir === "in" && frame.type === "session_group_member_result" && frame.id === updateId) ?? null, "the browser's result frame", 5000); } catch {}
+    check(!!browserResult, "the browser received the result of its own request", { updateId, wire: wire.filter((f) => /member/.test(f.type)) });
     try { await waitFor(async () => !(await exists(edit)), "the members dialog stayed open after the Host's result", 5000); }
     catch (error) { console.log("DIALOG", await evaluate(`JSON.stringify({ error: document.querySelector(${JSON.stringify(edit + " .team-create-error")})?.textContent ?? null, open: document.querySelector(${JSON.stringify(edit)})?.open })`)); throw error; }
     check(result.group_id === g.id, "the result names the team", result);
@@ -459,6 +571,77 @@ async function main() {
     await click(".split-button-main"); await waitFor(() => exists(".new-session-backdrop"), "new Agent dialog");
     check((await count(".session-group-choice")) === 0, "no team choice on creation");
     await key("Escape");
+    // Advanced prompts section: collapsed by default, keyboard-opened, drafts
+    // kept across folding, byte counts, a zero-count role kept but not sent.
+    {
+      await click(".session-create-actions .split-button-arrow");
+      await waitFor(() => exists(".split-button-menu"), "split menu");
+      await click(".split-button-menu [role='menuitem']:last-child");
+      await waitFor(() => exists(create), "create dialog");
+      const advanced = `${create} [data-testid='team-create-advanced']`;
+      check((await count(advanced)) === 1 && (await evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`)) === false, "the advanced section is collapsed by default");
+      check((await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).tagName`)) === "SUMMARY", "a native disclosure (keyboard and touch) heads the advanced section");
+      const groupsBefore = snapshot(client)?.session_groups?.length ?? 0;
+      // A name, so the reason row shows the prompt problems (the name's own
+      // reason would come first); nothing is submitted from this section.
+      await setValue(`${create} .team-create-name input`, "AdvancedDraft");
+      check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) === null, "the submit is enabled before any prompt problem");
+      await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).focus()`);
+      check((await evaluate("document.activeElement.tagName")) === "SUMMARY", "the summary takes the focus", await focused());
+      await trustedKey("Enter"); await sleep(150);
+      check((await evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`)) === true, "Enter on the summary opens it", await focused());
+      check((await count(`${advanced} textarea`)) === 9, "one team prompt and two per role (admin, aesthetic, worker, quality)", await count(`${advanced} textarea`));
+      check((await text(`${advanced} [data-testid='team-create-prompt-admin'] legend`) ?? "").includes(T("管理员", "Admin")), "the admin's prompt group names the admin", await text(`${advanced} [data-testid='team-create-prompt-admin'] legend`));
+      const roleLabel = (role) => `${advanced} [data-testid='team-create-prompt-${role}']`;
+      // Role system prompt is marked creation-only, in both languages.
+      check(/仅建队时设置|set at creation only/.test((await text(`${advanced} label:nth-of-type(2) > span`)) ?? ""), "the role system prompt says it is set at creation only", await text(`${advanced} label:nth-of-type(2) > span`));
+      // Fill: the team prompt (CJK, to count bytes, not characters) and the
+      // admin's two prompts; aesthetic's prompt with its count at 0.
+      const textarea = (sel) => `${sel} textarea`;
+      await setValue(textarea(`${advanced} > .team-create-advanced-body > label.team-create-prompt`), "团队公共提示");
+      await setValue(`${roleLabel("admin")} label:nth-of-type(1) textarea`, "ADMIN-USER-MARK");
+      await setValue(`${roleLabel("admin")} label:nth-of-type(2) textarea`, "ADMIN-ROLE-MARK");
+      await setValue(`${roleLabel("aesthetic")} label:nth-of-type(1) textarea`, "AESTH-USER-MARK");
+      await setValue(`${roleLabel("worker")} label:nth-of-type(2) textarea`, "WORKER-ROLE-MARK");
+      await sleep(80);
+      check((await text(`${advanced} > .team-create-advanced-body > label.team-create-prompt .team-create-prompt-bytes`)) === T("18 / 8192 字节", "18 / 8192 bytes"), "bytes are counted in UTF-8 (CJK = 3 bytes each)", await text(`${advanced} > .team-create-advanced-body > label.team-create-prompt .team-create-prompt-bytes`));
+      check((await attr(`${advanced} [data-testid='team-create-prompts-total']`, "data-over")) === null, "the total is under the cap");
+      // aesthetic's count to 0: its group says the draft is kept but not sent.
+      await setValue(`${create} .team-create-stepper input`, "0");
+      await sleep(80);
+      check((await count(`${roleLabel("aesthetic")} .team-create-prompt-zero`)) === 1, "a role at 0 says its draft is kept and not submitted", await text(`${roleLabel("aesthetic")} .team-create-prompt-zero`));
+      check((await evaluate(`document.querySelector(${JSON.stringify(`${roleLabel("aesthetic")} label:nth-of-type(1) textarea`)}).value`)) === "AESTH-USER-MARK", "the zero-count role's draft stays");
+      // Over the item cap: the field is marked, the reason names it, the submit is disabled.
+      await setValue(`${roleLabel("worker")} label:nth-of-type(1) textarea`, "x".repeat(8193));
+      await sleep(80);
+      check((await attr(`${roleLabel("worker")} label:nth-of-type(1) textarea`, "aria-invalid")) === "true" && (await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null, "an over-8 KiB prompt marks its field and disables the submit", await text(`${create} [data-testid='team-create-problem']`));
+      check((await evaluate(`document.querySelector(${JSON.stringify(create)}).open && document.querySelector(${JSON.stringify(advanced)}).open`)) === true, "the advanced section stays open with the reason");
+      check((await text(`${create} [data-testid='team-create-problem']`))?.includes(T("Worker", "Worker")) ?? false, "the reason names the oversized field", await text(`${create} [data-testid='team-create-problem']`));
+      await setValue(`${roleLabel("worker")} label:nth-of-type(1) textarea`, "");
+      await sleep(80);
+      // The team prompt over the cap (CJK: 9000 bytes for 3000 characters)
+      // names the team field, never a role.
+      const teamPrompt = textarea(`${advanced} > .team-create-advanced-body > label.team-create-prompt`);
+      await setValue(teamPrompt, "字".repeat(3000)); await sleep(80);
+      check((await attr(teamPrompt, "aria-invalid")) === "true" && (await text(`${create} [data-testid='team-create-problem']`))?.includes(T("团队公共提示", "Team prompt")) === true, "an over-cap team prompt marks the team field and names it", await text(`${create} [data-testid='team-create-problem']`));
+      check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) !== null, "the over-cap team prompt disables the submit");
+      await setValue(teamPrompt, "团队公共提示"); await sleep(80);
+      check((await attr(`${create} [data-testid='team-create-submit']`, "disabled")) === null, "the submit is enabled again once every prompt fits");
+      // Fold and unfold: drafts kept.
+      await evaluate(`document.querySelector(${JSON.stringify(advanced + " > summary")}).focus()`);
+      await key("Enter"); await sleep(80);
+      await key("Enter"); await sleep(80);
+      check((await evaluate(`document.querySelector(${JSON.stringify(advanced)}).open`)) === true && (await evaluate(`document.querySelector(${JSON.stringify(`${roleLabel("admin")} label:nth-of-type(2) textarea`)}).value`)) === "ADMIN-ROLE-MARK", "folding and unfolding keeps the drafts");
+      // Narrow screen: the section fits and its text areas are usable.
+      await viewport(320, 480); await sleep(150);
+      const fits = await evaluate(`(() => { const d = document.querySelector(${JSON.stringify(create)}); const a = document.querySelector(${JSON.stringify(advanced)}); const ta = a.querySelector('textarea'); const r = ta.getBoundingClientRect(); const dr = d.getBoundingClientRect(); return { inDialog: r.left >= dr.left && r.right <= dr.right + 1, w: r.width, dialogW: dr.width }; })()`);
+      check(fits.inDialog && fits.w > 200, "at 320 the prompt text areas fit the dialog", fits);
+      await viewport(1440, 1000); await sleep(100);
+      // Cancel: nothing created; the drafts die with the dialog.
+      await key("Escape"); await sleep(200);
+      check(!(await exists(create)) && (snapshot(client)?.session_groups?.length ?? 0) === groupsBefore, "cancel after filling prompts creates nothing");
+      check((await focused())[1] === "split-button-arrow", "focus returns to the entry after the advanced cancel", await focused());
+    }
     console.log(`checks failed ${issues.length} ${JSON.stringify(issues)}`);
     if (issues.length) process.exitCode = 1;
   } finally {

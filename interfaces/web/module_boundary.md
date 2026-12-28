@@ -172,6 +172,20 @@ It may contain:
   the projection, only while that admin is the active Agent, below the header
   (never over the navigation, wrapping on narrow screens); the composer is
   focused once it can take the focus (bounded retry, then dropped).
+  **Advanced section (collapsed by default, a native `<details>`)**: system
+  prompts for this creation only — the team prompt (one, the Host's existing
+  team-wide source that later members share too), and per role (admin,
+  aesthetic, worker, quality) an additional user system prompt (the member's
+  own slot, editable afterwards through the existing per-Agent prompt dialog)
+  and a role system prompt (a separate Core source appended after the built-in
+  duties; creation-only — no read-back command, no projection, no edit entry).
+  Drafts are sent as typed (`promptsForCommand`: empty texts omitted, a role
+  whose count is 0 omitted, an all-empty `prompts` omitted) and kept through a
+  refusal, a fold, or a count going to 0. The client pre-checks the Host's
+  limits in UTF-8 bytes (8 KiB per text, 32 KiB together, only submitted texts
+  counted): the field is `aria-invalid`, the fixed reason row names it, the
+  submit is disabled; the Host's own refusals map the same way and the
+  section opens so the field is on screen. Nothing is trimmed or filtered.
 - `session_team_roles_confirm.tsx` is the mandatory confirmation of a pre-roles
   team: a role select per member, the Host's `lead_session_id` preselected as admin,
   exactly one admin, preview names from the Host literals in `i18n/team_role_names.ts`

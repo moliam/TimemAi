@@ -11,7 +11,7 @@ import { useEffect, useId as useIdFor, useRef, useState, type MutableRefObject }
 import { createPortal } from "react-dom";
 import { LoaderCircle, Minus, ArrowUpRight, Plus, Users, X } from "lucide-react";
 import { useT, type StringKey } from "./i18n";
-import { clientId, type ClientCommand, type Session, type SessionGroup, type TeamRole, type WireEvent } from "./protocol";
+import { clientId, type ClientCommand, type Session, type SessionGroup, type TeamCreatePrompts, type TeamRole, type WireEvent } from "./protocol";
 import { TEAM_ROLES, roleLabel } from "./session_team_roles_confirm";
 import { useTeamRequest, type TeamTransport } from "./session_team_request";
 
@@ -25,6 +25,55 @@ export const TEAM_ACTIVE_MEMBER_CAP = 24;
 export const DEFAULT_MEMBER_COUNTS: Record<Exclude<TeamRole, "admin">, number> = { aesthetic: 0, worker: 2, quality: 1 };
 type CountRole = Exclude<TeamRole, "admin">;
 const COUNT_ROLES: readonly CountRole[] = ["aesthetic", "worker", "quality"];
+/** Every role the creation form takes prompts for, the admin first. */
+const PROMPT_ROLES: readonly TeamRole[] = ["admin", ...COUNT_ROLES];
+
+/** Per-role prompt drafts of the creation form. */
+type RolePrompts = { userSystem: string; roleSystem: string };
+type PromptDrafts = { teamSystem: string; roles: Record<TeamRole, RolePrompts> };
+const EMPTY_ROLE_PROMPTS: RolePrompts = { userSystem: "", roleSystem: "" };
+function emptyPromptDrafts(): PromptDrafts {
+  return { teamSystem: "", roles: { admin: { ...EMPTY_ROLE_PROMPTS }, aesthetic: { ...EMPTY_ROLE_PROMPTS }, worker: { ...EMPTY_ROLE_PROMPTS }, quality: { ...EMPTY_ROLE_PROMPTS } } };
+}
+/** The Host's limits: one prompt text, and every prompt text of one creation
+ * together (UTF-8 bytes, as the Host counts them). */
+export const PROMPT_ITEM_MAX_BYTES = 8192;
+export const PROMPTS_TOTAL_MAX_BYTES = 32768;
+export function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+/** One entry per prompt text of the creation: the field it belongs to, its
+ * text, and whether the creation carries it at all (a role whose count is 0
+ * keeps its draft but sends nothing). */
+export type PromptField = { key: string; text: string; submitted: boolean };
+export function promptFields(drafts: PromptDrafts, counts: Partial<Record<TeamRole, number | undefined>>): PromptField[] {
+  const fields: PromptField[] = [{ key: "team_system", text: drafts.teamSystem, submitted: true }];
+  for (const role of PROMPT_ROLES) {
+    const count = role === "admin" ? 1 : counts[role];
+    const submitted = count !== undefined && count > 0;
+    fields.push({ key: `${role}.user_system`, text: drafts.roles[role].userSystem, submitted });
+    fields.push({ key: `${role}.role_system`, text: drafts.roles[role].roleSystem, submitted });
+  }
+  return fields;
+}
+/** The `prompts` of the creation command: empty texts are omitted, a role
+ * whose count is 0 is omitted, an all-empty object is omitted. Nothing is
+ * trimmed or rewritten: the user's text goes to the Host as typed. */
+export function promptsForCommand(drafts: PromptDrafts, counts: Partial<Record<TeamRole, number | undefined>>): TeamCreatePrompts | undefined {
+  const roles: NonNullable<TeamCreatePrompts["roles"]> = {};
+  for (const role of PROMPT_ROLES) {
+    const count = role === "admin" ? 1 : counts[role];
+    if (count === undefined || count === 0) continue;
+    const entry: { user_system?: string; role_system?: string } = {};
+    if (drafts.roles[role].userSystem !== "") entry.user_system = drafts.roles[role].userSystem;
+    if (drafts.roles[role].roleSystem !== "") entry.role_system = drafts.roles[role].roleSystem;
+    if (Object.keys(entry).length > 0) roles[role] = entry;
+  }
+  const prompts: TeamCreatePrompts = {};
+  if (drafts.teamSystem !== "") prompts.team_system = drafts.teamSystem;
+  if (Object.keys(roles).length > 0) prompts.roles = roles;
+  return Object.keys(prompts).length > 0 ? prompts : undefined;
+}
 
 export type TeamWriteReply =
   | Extract<WireEvent, { type: "session_group_created" }>
@@ -46,7 +95,15 @@ function writeErrorLabel(error: string): StringKey {
     case "session_is_team_member": return "teamEdit.errorTeamMember";
     case "session_team_migration_required": return "teamEdit.errorMigrationRequired";
     case "restoring": return "teamEdit.errorRestoring";
-    default: return "teamEdit.errorUnconfirmed";
+    case "session_group_create_prompt_too_large": return "teamEdit.errorPromptItemTooLarge";
+    case "session_group_create_prompt_total_too_large": return "teamEdit.errorPromptsTotalTooLarge";
+    case "session_group_create_prompt_for_absent_role": return "teamEdit.errorPromptForAbsentRole";
+    case "session_group_create_prompt_content_invalid": return "teamEdit.errorPromptInvalid";
+    case "session_group_create_prompt_invalid": return "teamEdit.errorPromptUnknownField";
+    case "session_group_store_too_large": return "teamEdit.errorStoreTooLarge";
+    default:
+      // An older Host's generic refusal of an unknown command field.
+      return error.startsWith("invalid_browser_command:") ? "teamEdit.errorPromptUnknownField" : "teamEdit.errorUnconfirmed";
   }
 }
 
@@ -142,8 +199,12 @@ export function TeamCreateDialog(props: {
   // Count drafts are text so the field can be cleared or hold a wrong value
   // visibly; the command only carries parsed counts.
   const [texts, setTexts] = useState<Record<CountRole, string>>({ aesthetic: String(DEFAULT_MEMBER_COUNTS.aesthetic), worker: String(DEFAULT_MEMBER_COUNTS.worker), quality: String(DEFAULT_MEMBER_COUNTS.quality) });
+  // Prompt drafts (advanced section, collapsed by default): kept as typed,
+  // never cleared by a refusal; a role whose count is 0 keeps its drafts.
+  const [drafts, setDrafts] = useState<PromptDrafts>(emptyPromptDrafts);
   const request = useTeamWrite(props.transport, "team-create", (reply): reply is TeamCreatedReply => reply.type === "session_group_created");
   const nameInput = useRef<HTMLInputElement>(null);
+  const advancedRef = useRef<HTMLDetailsElement>(null);
   const composing = useRef(false);
   const problemId = `${titleId}-problem`;
   const errorId = `${titleId}-error`;
@@ -162,9 +223,38 @@ export function TeamCreateDialog(props: {
     if (parsed[role] !== undefined) return over ? "teamEdit.errorTotalOver" : null;
     return texts[role].trim() === "" ? "teamEdit.errorCountEmpty" : "teamEdit.errorCountWhole";
   };
+  // Prompt limits as the Host judges them: each submitted text ≤ 8 KiB and
+  // their sum ≤ 32 KiB. The first problem is the one shown; the field itself
+  // is marked, the drafts stay.
+  const fields = promptFields(drafts, parsed);
+  const submittedFields = fields.filter((field) => field.submitted && field.text !== "");
+  const oversized = submittedFields.find((field) => utf8Bytes(field.text) > PROMPT_ITEM_MAX_BYTES) ?? null;
+  const promptsBytes = submittedFields.reduce((sum, field) => sum + utf8Bytes(field.text), 0);
+  const promptsOver = oversized === null && promptsBytes > PROMPTS_TOTAL_MAX_BYTES;
+  const promptProblem: StringKey | null = oversized ? "teamEdit.errorPromptItemTooLarge" : promptsOver ? "teamEdit.errorPromptsTotalTooLarge" : null;
   const submitReason: StringKey | null = !nameOk ? (nameProblem ?? "teamEdit.errorNameBlank")
-    : !countsOk ? "teamEdit.errorCountWhole" : over ? "teamEdit.errorTotalOver" : null;
+    : !countsOk ? "teamEdit.errorCountWhole" : over ? "teamEdit.errorTotalOver" : promptProblem;
   const canSubmit = submitReason === null;
+  // The Host's prompt refusal also names its field in the fixed reason row
+  // (the drafts stay, the user edits and submits again).
+  const hostPromptError: StringKey | null = request.error && /^teamEdit\.error(Prompt|Prompts)/.test(request.error) ? request.error : null;
+  useEffect(() => {
+    // A prompt refusal (local or the Host's) opens the advanced section so
+    // the field the reason names is on screen.
+    if (hostPromptError && advancedRef.current) advancedRef.current.open = true;
+  }, [hostPromptError]);
+  // The displayed name and the input of each prompt field, by key; the
+  // reason names the oversized field through this table (never by parsing
+  // the key: the team prompt is not a role).
+  const promptFieldId = (role: TeamRole | null, kind: "userSystem" | "roleSystem") => role === null ? `${titleId}-team-system` : `${titleId}-${role}-${kind === "userSystem" ? "user" : "role"}`;
+  const promptFieldNames: Record<string, string> = {
+    team_system: t("teamEdit.teamSystemLabel"),
+    ...Object.fromEntries(PROMPT_ROLES.flatMap((role) => [
+      [`${role}.user_system`, `${t(roleLabel(role))} · ${t("teamEdit.userSystemLabel")}`],
+      [`${role}.role_system`, `${t(roleLabel(role))} · ${t("teamEdit.roleSystemLabel")}`],
+    ])),
+  };
+  const fieldProblem = (key: string): boolean => oversized !== null && oversized.key === key;
   useEffect(() => {
     const node = dialog.current;
     if (node && !node.open) node.showModal();
@@ -184,9 +274,10 @@ export function TeamCreateDialog(props: {
   const close = () => { if (!request.busy) props.onClose(); };
   const submit = () => {
     if (!canSubmit || request.busy) return;
+    const prompts = promptsForCommand(drafts, parsed);
     request.submit({ type: "session_group_create", name: name.trim(), members: {
       aesthetic: parsed.aesthetic as number, worker: parsed.worker as number, quality: parsed.quality as number,
-    } }, (result) => {
+    }, ...(prompts ? { prompts } : {}) }, (result) => {
       // Success does not also call onClose: the caller focuses the composer
       // here and returns focus to the entry on cancel; both would race.
       props.onCreated(result.group_id, result.admin_session_id);
@@ -233,10 +324,51 @@ export function TeamCreateDialog(props: {
       <p className="team-create-total" data-testid="team-create-total" data-over={over || undefined}>
         {t(!countsOk ? "teamEdit.totalPending" : over ? "teamEdit.totalOver" : total === 1 ? "teamEdit.totalOne" : "teamEdit.total", { count: total, cap: TEAM_ACTIVE_MEMBER_CAP })}
       </p>
+      {/* Advanced: collapsed by default, a native disclosure (keyboard and
+          touch for free); its drafts are kept when it is folded again. */}
+      <details ref={advancedRef} className="team-create-advanced" data-testid="team-create-advanced">
+        <summary>{t("teamEdit.advancedSummary")}</summary>
+        <div className="team-create-advanced-body">
+          <p className="team-create-advanced-hint" id={`${titleId}-advanced-hint`}>{t("teamEdit.advancedHint")}</p>
+          <label className="team-create-prompt" htmlFor={`${titleId}-team-system`}>
+            <span>{t("teamEdit.teamSystemLabel")}</span>
+            <small className="team-create-role-use">{t("teamEdit.teamSystemHint")}</small>
+            <textarea id={promptFieldId(null, "userSystem")} rows={3} value={drafts.teamSystem} disabled={props.transport.disabled || request.busy}
+              aria-invalid={fieldProblem("team_system") || undefined} aria-describedby={`${titleId}-team-system-bytes ${titleId}-advanced-hint${fieldProblem("team_system") ? ` ${problemId}` : ""}`}
+              onChange={(event) => { const value = event.target.value; setDrafts((current) => ({ ...current, teamSystem: value })); request.clearError(); }} />
+            <small className="team-create-prompt-bytes" id={`${titleId}-team-system-bytes`} data-over={utf8Bytes(drafts.teamSystem) > PROMPT_ITEM_MAX_BYTES || undefined}>
+              {t("teamEdit.promptBytes", { bytes: utf8Bytes(drafts.teamSystem) })}</small>
+          </label>
+          {PROMPT_ROLES.map((role) => {
+            const count = role === "admin" ? 1 : parsed[role];
+            const zero = count === 0;
+            return <fieldset key={role} className="team-create-prompt-role" data-testid={`team-create-prompt-${role}`}>
+              <legend>{t(roleLabel(role))}<small className="team-create-role-use">{t(role === "admin" ? "teamEdit.useAdmin" : ROLE_USE[role])}</small></legend>
+              {zero && <p className="team-create-prompt-zero" role="status">{t("teamEdit.promptForZeroRole")}</p>}
+              {(["userSystem", "roleSystem"] as const).map((kind) => {
+                const id = promptFieldId(role, kind);
+                const key = `${role}.${kind === "userSystem" ? "user_system" : "role_system"}`;
+                const text = drafts.roles[role][kind];
+                const bytes = utf8Bytes(text);
+                const problem = fieldProblem(key);
+                return <label key={kind} className="team-create-prompt" htmlFor={id}>
+                  <span>{t(kind === "userSystem" ? "teamEdit.userSystemLabel" : "teamEdit.roleSystemLabel")}</span>
+                  <small className="team-create-role-use">{t(kind === "userSystem" ? "teamEdit.userSystemHint" : "teamEdit.roleSystemHint")}</small>
+                  <textarea id={id} rows={3} value={text} disabled={props.transport.disabled || request.busy}
+                    aria-invalid={problem || undefined} aria-describedby={`${id}-bytes ${titleId}-advanced-hint${problem ? ` ${problemId}` : ""}`}
+                    onChange={(event) => { const value = event.target.value; setDrafts((current) => ({ ...current, roles: { ...current.roles, [role]: { ...current.roles[role], [kind]: value } } })); request.clearError(); }} />
+                  <small className="team-create-prompt-bytes" id={`${id}-bytes`} data-over={bytes > PROMPT_ITEM_MAX_BYTES || undefined}>{t("teamEdit.promptBytes", { bytes })}</small>
+                </label>;
+              })}
+            </fieldset>;
+          })}
+          <p className="team-create-prompt-total" data-testid="team-create-prompts-total" data-over={promptsOver || undefined}>{t(promptsOver ? "teamEdit.promptsTotalOverBytes" : "teamEdit.promptsTotalBytes", { bytes: promptsBytes })}</p>
+        </div>
+      </details>
       <p className="team-create-hint">{t("teamEdit.createHint")}</p>
     </div>
-    {submitReason && <p className="team-create-problem" id={problemId} role="alert" data-testid="team-create-problem">{t(submitReason, { count: knownTotal, cap: TEAM_ACTIVE_MEMBER_CAP })}</p>}
-    {request.error && <p className="team-create-error" id={errorId} role="alert">{t(request.error)}</p>}
+    {submitReason && <p className="team-create-problem" id={problemId} role="alert" data-testid="team-create-problem">{t(submitReason, { count: knownTotal, cap: TEAM_ACTIVE_MEMBER_CAP, bytes: promptsBytes, field: oversized ? promptFieldNames[oversized.key] ?? oversized.key : "" })}</p>}
+    {request.error && <p className="team-create-error" id={errorId} role="alert">{t(request.error, { bytes: promptsBytes })}</p>}
     <footer className="team-create-actions">
       <button type="button" className="secondary" disabled={request.busy} onClick={close}>{t("common.cancel")}</button>
       <button type="button" className="primary" data-testid="team-create-submit" disabled={props.transport.disabled || request.busy || !canSubmit} aria-describedby={submitReason ? problemId : undefined} onClick={submit}>

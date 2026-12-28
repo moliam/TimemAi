@@ -1270,6 +1270,10 @@ export type WireEvent =
       private_ca_pem: string;
     };
 
+export type TeamCreatePrompts = {
+  team_system?: string;
+  roles?: Partial<Record<TeamRole, { user_system?: string; role_system?: string }>>;
+};
 export type ClientCommand =
   | { type: "session_system_prompt_get"; session_id: string }
   | { type: "session_system_prompt_update"; session_id: string; text: string; previous: string }
@@ -1320,7 +1324,11 @@ export type ClientCommand =
   | { type: "session_rename"; session_id: string; display_name: string }
   /** Creates the team with its one admin and the requested members in one
    * step; the admin is fixed and not a field. The result names the admin. */
-  | { type: "session_group_create"; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>> }
+  /** System prompts to initialise the created members with (this creation
+   * only; never applied to later additions). Empty strings are omitted, a role
+   * whose count is 0 is omitted, and an all-empty `prompts` is omitted; the
+   * Host validates every field and refuses the whole creation otherwise. */
+  | { type: "session_group_create"; name: string; members?: Partial<Record<Exclude<TeamRole, "admin">, number>>; prompts?: TeamCreatePrompts }
   | { type: "session_group_update"; group_id: string; name: string }
   | { type: "session_group_delete"; group_id: string }
   | { type: "session_groups_reorder"; groups: SessionGroup[] }
