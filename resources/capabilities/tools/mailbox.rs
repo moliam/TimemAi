@@ -20,7 +20,7 @@ pub(crate) fn execute_action(
     runtime: &mut dyn ActionRuntime,
 ) -> ActionExecution {
     match action.input_lower("action").as_str() {
-        "" | "send" | "send_team" | "send_multi" | "reply" => execute_send(
+        "" | "send" | "reply" => execute_send(
             core,
             action,
             runtime,
@@ -75,22 +75,13 @@ pub(crate) fn check_output_target(
         .unwrap_or("send")
     {
         // `send` addresses one id, an array of ids, or the whole team (`all`)
-        // and is validated by the same strict classifier the execution path
-        // uses. The legacy `send_multi` keeps its pre-existing contract
-        // verbatim (a nonempty array of nonblank ids), as the frozen v7 did.
+        // and is validated by the same classifier the execution path uses.
         "send" => {
             matches!(
                 classify_send_to(args.get("to")),
                 SendAddress::Ids(_) | SendAddress::Team
             ) && !fields.contains_key("mail_id")
         }
-        "send_multi" => {
-            args["to"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty() && v.iter().all(valid))
-                && !fields.contains_key("mail_id")
-        }
-        "send_team" => !fields.contains_key("to") && !fields.contains_key("mail_id"),
         "reply" => {
             !fields.contains_key("to")
                 && valid(&args["mail_id"])
@@ -99,9 +90,7 @@ pub(crate) fn check_output_target(
         _ => false,
     };
     if !addressed {
-        return Err(
-            "expected send + to (an id, ids, or all), send_multi + to array, send_team or reply + existing mail_id",
-        );
+        return Err("expected send + to (an id, ids, or all) or reply + existing mail_id");
     }
     Ok(())
 }
@@ -143,12 +132,7 @@ pub(crate) fn execute_send(
     // Addressing modes. `send` takes one mailbox id, an array of ids, or
     // `all` for the whole team; every mode resolves to a deduplicated
     // recipient list so the Host performs one delivery with one mail id
-    // every participant shares. `send_team` and `send_multi` are the legacy
-    // action names for the team and array shapes and stay accepted.
-    // `all` is a team address only under the documented `send`. The legacy
-    // `send_multi` keeps its v7 path verbatim — the lenient list parser with
-    // its comma split, the `tos` alias — and simply never resolves to a team:
-    // a stray `all` there is an ordinary address the Host refuses per recipient.
+    // every participant shares.
     let (recipients, audience) = match kind {
         "send" => match classify_send_to(action.raw_input.get("to")) {
             SendAddress::Missing => return failed(SEND_TO_REQUIRED),
@@ -159,23 +143,6 @@ pub(crate) fn execute_send(
                 (tos, audience)
             }
         },
-        // The Host owns team membership, so the recipient list is expanded
-        // there from the sender's current team; the model never enumerates.
-        "send_team" => (Vec::new(), "team"),
-        "send_multi" => {
-            let mut tos = action.input_list("to");
-            tos.extend(action.input_list("tos"));
-            let tos = dedupe_nonempty(tos);
-            if tos.is_empty() {
-                // v7 wording verbatim: the legacy name has no team form, so
-                // the retry hint must not suggest `all`.
-                return failed(
-                    "Cannot send mail: `to` must list at least one mailbox id (detail: \
-             to_required). Pass an array of ids, for example [\"id_1a2b3c4d\", \"id_9f8e7d6c\"].",
-                );
-            }
-            (tos, "multi")
-        }
         // Reply keeps a conversation among exactly the participants of the
         // mail being answered: sender plus every other recipient, minus self.
         "reply" => {

@@ -31891,11 +31891,13 @@ fn member_mailbox(state: &AppState, session_id: &str) -> String {
     load_mailbox_state(state, session_id).unwrap().mailbox_name
 }
 
-/// `send_multi` addresses explicit ids and `reply` answers a thread: the
-/// reply reaches the original sender plus its other recipients minus the
-/// replier, all sharing one id, and the sender's ledger records the thread.
+/// A send addressed to an array of ids and the `reply` that answers it keep
+/// one thread: the reply reaches the original sender plus its other
+/// recipients minus the replier, all sharing one id, and the sender's ledger
+/// records the thread. This exercises the Host's multi-recipient send topic
+/// directly; the mailbox tool's action names play no part.
 #[test]
-fn send_multi_and_reply_keep_one_thread_across_participants() {
+fn send_to_an_array_and_reply_keep_one_thread_across_participants() {
     let (_guard, state, alice) = mailbox_e2e_setup("multi_alice");
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let name_alice = load_mailbox_state(&state, &alice).unwrap().mailbox_name;

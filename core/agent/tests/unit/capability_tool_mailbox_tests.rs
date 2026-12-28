@@ -396,65 +396,6 @@ fn run_recording(
     }
 }
 
-/// The Host owns team membership, so the tool must send an empty recipient
-/// list plus the team marker and never invent members.
-#[test]
-fn mailbox_send_team_defers_recipient_expansion_to_the_host() {
-    let mut core = mailbox_test_core("send_team");
-    let mut runtime = RecordingRuntime {
-        partial: false,
-        topics: Vec::new(),
-        initially_read: false,
-        error: None,
-    };
-    let text = run_recording(
-        &mut core,
-        json!({"action": "send_team", "msg": "ship it @all"}),
-        &mut runtime,
-    );
-    let payload = sent_payload(&runtime);
-    assert_eq!(payload["audience"], "team");
-    // `wakeup` is a legacy field the tool still forwards for older Hosts;
-    // it carries no policy any more, so the default is `all`.
-    assert_eq!(payload["wakeup"], "all");
-    assert_eq!(payload["to"], "");
-    assert!(payload.get("recipients").is_none(), "{payload}");
-    assert!(
-        text.contains("Mail sent to the team") && text.contains("action `reply`"),
-        "{text}"
-    );
-}
-
-#[test]
-fn mailbox_send_multi_dedupes_and_mirrors_the_first_recipient_into_to() {
-    let mut core = mailbox_test_core("send_multi");
-    let mut runtime = RecordingRuntime {
-        partial: false,
-        topics: Vec::new(),
-        initially_read: false,
-        error: None,
-    };
-    let text = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": ["id_a", " id_b ", "id_a", ""], "msg": "fyi", "wakeup": "all"}),
-        &mut runtime,
-    );
-    let payload = sent_payload(&runtime);
-    assert_eq!(payload["recipients"], json!(["id_a", "id_b"]));
-    assert_eq!(
-        payload["to"], "id_a",
-        "older hosts still deliver to one address"
-    );
-    assert_eq!(payload["wakeup"], "all");
-    assert!(
-        text.contains("2 recipients") && text.contains("Every recipient is woken on delivery"),
-        "{text}"
-    );
-
-    let missing = run(&mut core, json!({"action": "send_multi", "msg": "fyi"}));
-    assert!(missing.contains("to_required"), "{missing}");
-}
-
 /// Reply addresses exactly the participants of the answered mail minus self,
 /// so one thread stays shared instead of forking into private copies.
 #[test]
@@ -536,7 +477,7 @@ fn mailbox_send_reports_a_host_refusal_instead_of_a_delivery() {
     };
     let text = run_recording(
         &mut core,
-        json!({"action": "send_team", "msg": "anyone?"}),
+        json!({"to": "all", "msg": "anyone?"}),
         &mut runtime,
     );
     assert!(text.contains("error:"), "{text}");
@@ -602,9 +543,9 @@ fn mailbox_send_addresses_one_id_an_array_or_the_whole_team() {
     );
 }
 
-/// A JSON-stringified array is unpacked (the leniency `send_multi` always
-/// had), but nothing else is: a comma-joined scalar stays one address so the
-/// recipient scope is never widened beyond what the caller spelled out.
+/// A JSON-stringified array is unpacked (models do stringify), but nothing
+/// else is: a comma-joined scalar stays one address so the recipient scope is
+/// never widened beyond what the caller spelled out.
 #[test]
 fn mailbox_send_unpacks_a_stringified_array_but_never_splits_on_commas() {
     let mut core = mailbox_test_core("send_stringified");
@@ -692,129 +633,58 @@ fn mailbox_send_all_without_a_team_reports_the_host_refusal() {
     assert!(!text.contains("Mail sent"), "{text}");
 }
 
-/// The legacy action names keep their contract so older callers and the
-/// emit_content schema keep working after the description stopped naming them.
+/// The retired team/multi names are illegal actions, not aliases. The public
+/// entry (schema validation before any tool code runs) rejects them with the
+/// generic invalid_input guidance that names the five allowed actions, and
+/// nothing reaches the Host; emit_content's preflight rejects them the same
+/// way. The tool itself has no special-casing for the retired names.
 #[test]
-fn mailbox_send_keeps_the_legacy_action_names() {
-    let mut core = mailbox_test_core("send_legacy");
+fn mailbox_retired_action_names_are_rejected_at_the_public_entry() {
+    let mut core = mailbox_test_core("retired_names");
     let mut runtime = RecordingRuntime {
         partial: false,
         topics: Vec::new(),
         initially_read: false,
         error: None,
     };
-    let team = run_recording(
-        &mut core,
-        json!({"action": "send_team", "msg": "ship it"}),
-        &mut runtime,
+    for name in ["send_team", "send_multi"] {
+        let action = ParsedAction {
+            action: "mailbox".to_string(),
+            name: None,
+            call_id: "retired".to_string(),
+            raw_input: json!({"action": name, "to": ["id_a"], "msg": "anyone?"}),
+        };
+        let text = match core.execute_action(action, &mut runtime) {
+            ActionExecution::Completed(outcome) => outcome.text,
+            ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
+        };
+        assert!(
+            text.contains("invalid_input") && text.contains(&format!("does not accept \"{name}\"")),
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains("Allowed values: send, reply, list, search, read"),
+            "{name}: guidance must name the current actions: {text}"
+        );
+        assert!(!text.contains("Mail sent"), "{name}: {text}");
+        // emit_content addresses mail through the same preflight.
+        assert!(
+            check_output_target(&core, &json!({"action": name, "to": ["id_a"]})).is_err(),
+            "{name}: emit_content preflight must reject the retired name"
+        );
+    }
+    // The public entry still emits its action-finish audit topic; what must
+    // never appear is a mailbox send topic.
+    let sends = runtime
+        .topics
+        .iter()
+        .filter(|event| event.payload["op"] == "send")
+        .count();
+    assert_eq!(
+        sends, 0,
+        "a retired name must never reach the Host: {:?}",
+        runtime.topics
     );
-    assert_eq!(sent_payload(&runtime)["audience"], "team");
-    assert!(team.contains("Mail sent to the team"), "{team}");
-
-    let multi = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": ["id_a", "id_b"], "msg": "both"}),
-        &mut runtime,
-    );
-    assert_eq!(runtime.topics[1].payload["audience"], "multi");
-    assert!(multi.contains("Mail sent to 2 recipients"), "{multi}");
-
-    // The legacy name promised an array of ids only: `["all"]` stays an
-    // ordinary address there (the Host refuses it), never a team blast.
-    let stray = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": ["all"], "msg": "legacy"}),
-        &mut runtime,
-    );
-    let payload = &runtime.topics[2].payload;
-    assert_eq!(payload["audience"], "multi", "{payload}");
-    assert_eq!(payload["to"], "all", "{payload}");
-    assert!(!stray.contains("Mail sent to the team"), "{stray}");
-    let stray = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": ["all", "id_a"], "msg": "legacy"}),
-        &mut runtime,
-    );
-    let payload = &runtime.topics[3].payload;
-    assert_eq!(payload["audience"], "multi", "{payload}");
-    assert_eq!(payload["recipients"], json!(["all", "id_a"]), "{payload}");
-    assert!(!stray.contains("Mail sent to the team"), "{stray}");
-
-    // Frozen v7 compatibility: the legacy name keeps the lenient list parser
-    // with its comma split, so a comma scalar addresses both ids (audience
-    // multi) exactly as the frozen binary did — only the new `send` is strict.
-    let comma = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": "id_a,id_b", "msg": "legacy"}),
-        &mut runtime,
-    );
-    let payload = &runtime.topics[4].payload;
-    assert_eq!(payload["audience"], "multi", "{payload}");
-    assert_eq!(payload["recipients"], json!(["id_a", "id_b"]), "{payload}");
-    assert!(comma.contains("Mail sent to 2 recipients"), "{comma}");
-
-    // `["all", id]` under the legacy name: the id is delivered, `all` is an
-    // ordinary address the Host refuses per recipient — a partial result, not
-    // a whole-mail refusal and never a team blast (v7 behaviour).
-    runtime.partial = true;
-    let partial = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": ["all", "id_a"], "msg": "legacy"}),
-        &mut runtime,
-    );
-    let payload = &runtime.topics[5].payload;
-    assert_eq!(payload["audience"], "multi", "{payload}");
-    assert_eq!(payload["recipients"], json!(["all", "id_a"]), "{payload}");
-    assert!(
-        partial.contains("Mail partially sent") && partial.contains("all"),
-        "{partial}"
-    );
-    assert!(!partial.contains("Mail sent to the team"), "{partial}");
-    runtime.partial = false;
-
-    // Frozen v7 compatibility: a bare single id string under the legacy name
-    // is one id with audience multi (one mail id, one recipient).
-    let bare = run_recording(
-        &mut core,
-        json!({"action": "send_multi", "to": "id_a", "msg": "legacy"}),
-        &mut runtime,
-    );
-    let payload = &runtime.topics[6].payload;
-    assert_eq!(payload["audience"], "multi", "{payload}");
-    assert_eq!(payload["to"], "id_a", "{payload}");
-    assert!(payload.get("recipients").is_none(), "{payload}");
-    assert!(
-        bare.contains("1 recipients") || bare.contains("Mail sent"),
-        "{bare}"
-    );
-    assert!(!bare.contains("Mail sent to the team"), "{bare}");
-
-    // emit_content addresses mail through the same validator.
-    let valid = |args: serde_json::Value| check_output_target(&core, &args);
-    assert!(valid(json!({"to": "all"})).is_ok());
-    assert!(valid(json!({"to": ["id_a", "id_b"]})).is_ok());
-    assert!(valid(json!({"action": "send_team"})).is_ok());
-    assert!(valid(json!({"action": "send", "msg": "x"})).is_err());
-    assert!(valid(json!({"action": "send", "to": "x", "mail_id": "m1"})).is_err());
-    // emit_content shares the classifier: send accepts all/ids, send_multi ids only.
-    assert!(valid(json!({"action": "send", "to": ["all", "id_a"]})).is_err());
-    assert!(
-        valid(json!({"action": "send", "to": ["all"]})).is_err(),
-        "array all is never a team address"
-    );
-    assert!(valid(json!({"action": "send", "to": "[\"all\"]"})).is_err());
-    assert!(
-        valid(json!({"action": "send_multi", "to": ["all"]})).is_ok(),
-        "ids-only contract: all is an ordinary address"
-    );
-    // v7 preflight is restored verbatim for the legacy name: `to` must be a
-    // nonempty array of nonblank ids. A bare string is rejected at preflight
-    // exactly as v7 did (the direct mailbox tool never preflighted it, which
-    // is why the frozen binary delivered a bare single id with audience multi).
-    assert!(valid(json!({"action": "send_multi", "to": "id_a"})).is_err());
-    assert!(valid(json!({"action": "send_multi", "to": "all"})).is_err());
-    assert!(valid(json!({"action": "send_multi", "to": ["id_a", ""]})).is_err());
-    assert!(valid(json!({"action": "send", "to": ["", " "]})).is_err());
 }
 
 #[test]
@@ -886,7 +756,7 @@ fn mailbox_partial_result_is_not_hidden_by_a_fast_receipt() {
     };
     let text = run_recording(
         &mut core,
-        json!({"action": "send_multi", "to": ["id_reached", "id_unreachable"], "msg": "hello"}),
+        json!({"to": ["id_reached", "id_unreachable"], "msg": "hello"}),
         &mut runtime,
     );
     assert!(

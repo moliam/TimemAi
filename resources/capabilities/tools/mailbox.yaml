@@ -25,7 +25,7 @@ input_schema: |
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "action": {"type":"string","enum":["send","send_team","send_multi","reply","list","search","read"],"description":"Defaults to send. send_team and send_multi are legacy names for send with to:\"all\" and send with an array of ids."},
+      "action": {"type":"string","enum":["send","reply","list","search","read"],"description":"Defaults to send."},
       "to": {"type":["string","array"],"items":{"type":"string"},"minItems":1,"description":"Required for send, no default: one mailbox ID (id_abc123 or abc123), an array of IDs, or \"all\" for the whole team."},
       "msg": {"type":"string","description":"Required for sends and replies. Max 64 KiB; use files for larger payloads."},
       "wakeup": {"type":"string","enum":["mention","all"],"description":"Legacy; accepted for older callers and ignored. Every recipient is woken on delivery."},

@@ -217,7 +217,7 @@ fn shell_stdin_is_literal_bounded_and_preflighted() {
     let out = run(
         &mut core,
         &mut sink,
-        json!({"parts":[{"run_bash":{"cmd":"printf ' raw '"}}],"mailbox":{"action":"send_multi","to":["id_ab1234","id_ab1235"]}}),
+        json!({"parts":[{"run_bash":{"cmd":"printf ' raw '"}}],"mailbox":{"to":["id_ab1234","id_ab1235"]}}),
     );
     assert_eq!(out.status, ActionStatus::Completed, "{}", out.text);
     assert_eq!(sink.events[0]["msg"], " raw ");
@@ -238,7 +238,7 @@ fn mailbox_read_uses_owned_body_and_runtime_turn_cannot_display() {
     )
     .unwrap();
     fs::write(dir.join("mail/mail_sample.json"), r#"{"msg":"  sample\n"}"#).unwrap();
-    let plan = |id: &str| json!({"parts":[{"mailbox":{"action":"read","mail_id":id}}],"mailbox":{"action":"send_team"}});
+    let plan = |id: &str| json!({"parts":[{"mailbox":{"action":"read","mail_id":id}}],"mailbox":{"to":"all"}});
     assert_eq!(
         run(&mut core, &mut sink, plan("other")).status,
         ActionStatus::Failed
@@ -303,7 +303,6 @@ fn mailbox_destination_address_errors_preempt_source_collection() {
             "mailbox `id_a`, `id_b`",
         ),
         (json!({"to": "all"}), "mailbox current team"),
-        (json!({"action": "send_team"}), "mailbox current team"),
     ] {
         let out = run(
             &mut core,
