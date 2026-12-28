@@ -923,7 +923,7 @@ fn team_role_texts_keep_their_verbatim_spacing() {
     // of the wording, as is the straight `member's`.
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("order,  to make"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains(
-        "efficient manner, accompishing the task. Oversee the work and see it through to completion.  Don’t let minor issues stop you halfway and leave work unfinished.\nDon't dive into"
+        "efficient manner, accompishing the task. Oversee the work and see it through to QUALIFIED completion.  Don’t let minor issues stop you halfway and leave work unfinished.\nDon't dive into"
     ));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table"));
     assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.\nUse multi-Agent"));
