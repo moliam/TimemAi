@@ -272,6 +272,13 @@ fn apply_user_system_prompt_update(core: &mut AgentCore, ui: &mut dyn TurnUi) ->
             Err(error) => eprintln!("[session_config_warning] {error}"),
         }
     }
+    if let Some(text) = ui.take_role_system_prompt_update() {
+        match core.set_role_system_prompt(text) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(error) => eprintln!("[session_config_warning] {error}"),
+        }
+    }
     // Host-authored runtime guidance for external replies rides the same
     // request boundary; it never persists and never reaches a projection.
     if let Some(guidance) = ui.take_external_reply_guidance_update() {

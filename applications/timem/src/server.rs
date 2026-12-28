@@ -925,6 +925,12 @@ struct WebSession {
     runtime_profile: WebSessionRuntimeProfile,
     #[serde(skip)]
     user_system_prompt: String,
+    /// The role's additional system prompt given at team creation (never
+    /// edited afterwards, never projected). Pushed to the worker only while
+    /// the Agent is a confirmed member of a valid team; see
+    /// `role_system_prompt_for_worker`.
+    #[serde(skip)]
+    role_system_prompt: String,
     #[serde(skip)]
     external_access: agent_core::session_store::ExternalAccessSettings,
     // Process-local grant identity. Rotate on every effective switch so a
@@ -2255,6 +2261,135 @@ impl SessionGroupCreateMembers {
     }
 }
 
+/// The prompts a team is created with. Every field is optional; an empty
+/// string counts as absent. Unknown keys are refused so a typo never
+/// silently drops what the user wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGroupCreatePrompts {
+    #[serde(default, rename = "team_system")]
+    pub team_system: String,
+    #[serde(default)]
+    pub roles: SessionGroupCreateRolePrompts,
+}
+
+/// Per role, the two prompts each member of that role starts with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGroupCreateRolePrompts {
+    #[serde(default)]
+    pub admin: SessionGroupCreateMemberPrompts,
+    #[serde(default)]
+    pub aesthetic: SessionGroupCreateMemberPrompts,
+    #[serde(default)]
+    pub worker: SessionGroupCreateMemberPrompts,
+    #[serde(default)]
+    pub quality: SessionGroupCreateMemberPrompts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGroupCreateMemberPrompts {
+    /// Goes into each member's own Agent prompt slot (`user_system_prompt`),
+    /// the one the Agent prompt editor reads and writes afterwards.
+    #[serde(default)]
+    pub user_system: String,
+    /// Goes into each member's role additional system prompt: rendered by
+    /// Core after the role's built-in duties, set here and never edited.
+    #[serde(default)]
+    pub role_system: String,
+}
+
+impl SessionGroupCreateMemberPrompts {
+    fn is_empty(&self) -> bool {
+        self.user_system.is_empty() && self.role_system.is_empty()
+    }
+}
+
+impl SessionGroupCreateRolePrompts {
+    fn get(&self, role: TeamRole) -> &SessionGroupCreateMemberPrompts {
+        match role {
+            TeamRole::Admin => &self.admin,
+            TeamRole::Aesthetic => &self.aesthetic,
+            TeamRole::Worker => &self.worker,
+            TeamRole::Quality => &self.quality,
+        }
+    }
+}
+
+/// The whole `prompts` object may carry at most this many UTF-8 bytes of
+/// text across all its fields, so one request cannot grow the manifest or
+/// the Session files without bound.
+pub const SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES: usize = 32 * 1024;
+
+impl SessionGroupCreatePrompts {
+    /// Parses the wire object strictly (unknown keys refused) into one stable
+    /// reason, so a typo never silently drops what the user wrote and the
+    /// serde detail never reaches the client or the log.
+    pub fn parse(value: serde_json::Value) -> Result<SessionGroupCreatePrompts, String> {
+        serde_json::from_value::<SessionGroupCreatePrompts>(value)
+            .map_err(|_| "session_group_create_prompt_invalid".to_string())
+    }
+
+    /// Normalizes empty strings away and validates the whole object before
+    /// anything is created: structure (already enforced by serde), per-field
+    /// size and content (the Agent prompt rules), the total, and that no
+    /// prompt is given for a role the request creates no member of. The
+    /// admin count is fixed at one, so the admin's prompts are always wanted.
+    pub fn validate(
+        &self,
+        members: &SessionGroupCreateMembers,
+    ) -> Result<SessionGroupCreatePrompts, String> {
+        let mut out = self.clone();
+        for text in std::iter::once(&mut out.team_system).chain(
+            [
+                &mut out.roles.admin,
+                &mut out.roles.aesthetic,
+                &mut out.roles.worker,
+                &mut out.roles.quality,
+            ]
+            .into_iter()
+            .flat_map(|role| [&mut role.user_system, &mut role.role_system]),
+        ) {
+            if text.trim().is_empty() {
+                text.clear();
+                continue;
+            }
+            match agent_core::validate_user_system_prompt(text) {
+                Ok(()) => {}
+                Err("user_system_prompt_too_large") => {
+                    return Err("session_group_create_prompt_too_large".into())
+                }
+                Err(_) => return Err("session_group_create_prompt_content_invalid".into()),
+            }
+        }
+        let total = out.team_system.len()
+            + [
+                &out.roles.admin,
+                &out.roles.aesthetic,
+                &out.roles.worker,
+                &out.roles.quality,
+            ]
+            .into_iter()
+            .map(|role| role.user_system.len() + role.role_system.len())
+            .sum::<usize>();
+        if total > SESSION_GROUP_CREATE_PROMPTS_TOTAL_MAX_BYTES {
+            return Err("session_group_create_prompt_total_too_large".into());
+        }
+        for (role, wanted) in [
+            (TeamRole::Admin, 1u32),
+            (TeamRole::Aesthetic, members.aesthetic),
+            (TeamRole::Worker, members.worker),
+            (TeamRole::Quality, members.quality),
+        ] {
+            if wanted == 0 && !out.roles.get(role).is_empty() {
+                return Err("session_group_create_prompt_for_absent_role".into());
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// One entry of a role mapping: this current member becomes this role. The
 /// Host assigns the index and the `<role>-<index>` name.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -2321,6 +2456,13 @@ enum ClientCommand {
         /// 质安员). Present but `{}`: exactly one admin, no other member.
         #[serde(default = "default_session_group_create_members")]
         members: SessionGroupCreateMembers,
+        /// Optional prompts set once at creation: the team's shared prompt
+        /// and, per role, what every member of that role starts with in its
+        /// own Agent prompt slot and as its role's additional system prompt.
+        /// Absent (older clients) or `{}`: nothing is set. Unknown keys and
+        /// a prompt for a role with no member are refused.
+        #[serde(default)]
+        prompts: Option<serde_json::Value>,
     },
     SessionGroupUpdate {
         group_id: String,
@@ -5588,6 +5730,7 @@ fn handle_command_with_external_access(
                 group_id,
                 model_endpoint_id.as_deref(),
                 env,
+                SessionInitialPrompts::default(),
             )?;
             let session = state
                 .sessions
@@ -5746,9 +5889,13 @@ fn handle_command_with_external_access(
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
-        ClientCommand::SessionGroupCreate { name, members } => {
+        ClientCommand::SessionGroupCreate {
+            name,
+            members,
+            prompts,
+        } => {
             let request_id = command_id.ok_or("session_group_create_request_id_required")?;
-            let event = teams::create_team(state, name, members, request_id)?;
+            let event = teams::create_team(state, name, members, prompts, request_id)?;
             publish_semantic(state, event.clone());
             return Ok(Some(event));
         }
@@ -9207,6 +9354,7 @@ fn create_session(
         None,
         None,
         env_overrides,
+        SessionInitialPrompts::default(),
     )
 }
 
@@ -9219,6 +9367,7 @@ fn create_session_for_team_member(
     state: &AppState,
     group_id: &str,
     name: &str,
+    initial_prompts: SessionInitialPrompts,
 ) -> Result<String, String> {
     create_session_in_group(
         state,
@@ -9227,7 +9376,17 @@ fn create_session_for_team_member(
         Some(group_id.to_string()),
         None,
         BTreeMap::new(),
+        initial_prompts,
     )
+}
+
+/// The prompts a new Agent starts with in its own slots. Empty for an
+/// independent Agent; a team member gets what the creation request named
+/// for its role.
+#[derive(Debug, Clone, Default)]
+struct SessionInitialPrompts {
+    user_system: String,
+    role_system: String,
 }
 
 /// Whole undo of a persisted Agent that nothing else can refer to yet: its
@@ -9293,6 +9452,7 @@ fn create_session_in_group(
     group_id: Option<String>,
     model_endpoint_id: Option<&str>,
     env_overrides: BTreeMap<String, String>,
+    initial_prompts: SessionInitialPrompts,
 ) -> Result<String, String> {
     if let Some(group_id) = group_id.as_deref() {
         if !current_mem_state(state)?
@@ -9389,7 +9549,8 @@ fn create_session_in_group(
             WebSession {
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: session_id.clone(),
-                user_system_prompt: String::new(),
+                user_system_prompt: initial_prompts.user_system,
+                role_system_prompt: initial_prompts.role_system,
                 external_access: Default::default(),
                 file_generation: Default::default(),
                 external_input: external_access::ExternalInputProjection {
@@ -10311,6 +10472,10 @@ fn restore_stored_session(
         eprintln!("[timem_web_warning] invalid_stored_session_system_prompt: {error}");
         stored.user_system_prompt.clear();
     }
+    if let Err(error) = agent_core::validate_user_system_prompt(&stored.role_system_prompt) {
+        eprintln!("[timem_web_warning] invalid_stored_session_role_system_prompt: {error}");
+        stored.role_system_prompt.clear();
+    }
     let stored_current_dir = PathBuf::from(&stored.current_dir);
     let stored_workspace_available = stored_current_dir.is_dir();
     let current_dir = if stored_workspace_available {
@@ -10506,6 +10671,7 @@ fn restore_stored_session(
                 preview_throttle: response_preview::PreviewThrottleState::default(),
                 session_id: stored.session_id.clone(),
                 user_system_prompt: stored.user_system_prompt.clone(),
+                role_system_prompt: stored.role_system_prompt.clone(),
                 external_access: stored.external_access.clone(),
                 file_generation: Default::default(),
                 // Cold restore: nothing has a listener until the user
@@ -14490,9 +14656,14 @@ fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), Str
         // Membership defines both projections: the roster and the team-wide
         // prompt travel together so a member never keeps a team it left.
         let team_prompt = team_prompt_for(state, session_id);
+        // The role prompt is judged from the manifest like the team prompt,
+        // not from the roster just rendered: a member whose team lost its
+        // validity, or that the manifest no longer names, is cleared here.
+        let role_prompt = role_system_prompt_for(state, session_id);
         match primary_worker_handle(state, session_id).and_then(|worker| {
             let (team, self_role) = team.unzip();
             worker.update_session_team(team, self_role.flatten())?;
+            worker.update_role_system_prompt(role_prompt.clone())?;
             worker.update_team_system_prompt(team_prompt.unwrap_or_default())
         }) {
             Ok(()) => {}
@@ -16201,6 +16372,27 @@ fn with_session_groups<T>(state: &AppState, read: impl FnOnce(&[SessionGroup]) -
 
 /// The team prompt projected for `session_id`: its team's prompt, or `None`
 /// when the Session is in no team.
+/// `role_system_prompt_in_team` for a listed Session: its own text and team
+/// read under the Session lock, the manifest after it (Sessions → MEM).
+fn role_system_prompt_for(state: &AppState, session_id: &str) -> String {
+    let (text, group_id) = state
+        .sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| {
+            sessions
+                .get(session_id)
+                .map(|session| (session.role_system_prompt.clone(), session.group_id.clone()))
+        })
+        .unwrap_or_default();
+    role_system_prompt_in_team(
+        &text,
+        group_id.as_deref(),
+        session_id,
+        current_mem_state(state).ok().as_ref(),
+    )
+}
+
 fn team_prompt_for(state: &AppState, session_id: &str) -> Option<String> {
     let group_id = {
         let sessions = state.sessions.lock().ok()?;
@@ -16212,6 +16404,48 @@ fn team_prompt_for(state: &AppState, session_id: &str) -> Option<String> {
             .find(|group| group.id == group_id)
             .map(|group| group.system_prompt.clone())
     })?
+}
+
+/// The role additional system prompt a worker of `session` is given: the
+/// Agent's own text, but only while it is a confirmed member of a valid team
+/// with a role of its own. A member of a team awaiting its mapping, of an
+/// unsupported team, a member the manifest does not name, an archived
+/// member, or a team still being created gets nothing, so an orphan
+/// restored from a lost team never carries a role prompt. The caller holds
+/// the Session lock and may take MEM (the Sessions → MEM order); Core drops
+/// the text itself too when it is told the Agent has no role.
+fn role_system_prompt_in_team(
+    text: &str,
+    group_id: Option<&str>,
+    session_id: &str,
+    groups: Option<&WebMemState>,
+) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let Some(group_id) = group_id else {
+        return String::new();
+    };
+    let Some(group) =
+        groups.and_then(|mem| mem.session_groups.iter().find(|group| group.id == group_id))
+    else {
+        return String::new();
+    };
+    if group.draft
+        || group.unsupported_version.is_some()
+        || group.migration_required()
+        || group.members_unverified
+    {
+        return String::new();
+    }
+    let Some(member) = group.member(session_id) else {
+        return String::new();
+    };
+    if member.archived || member.role.is_none() {
+        return String::new();
+    }
+    text.to_string()
 }
 
 /// Publishes the team list after a lead or membership change. Callers hold
@@ -16272,6 +16506,7 @@ fn stored_session_from_web_session_with_store(
 ) -> StoredSession {
     StoredSession {
         user_system_prompt: session.user_system_prompt.clone(),
+        role_system_prompt: session.role_system_prompt.clone(),
         external_access: session.external_access.clone(),
         model_endpoint_id: session.runtime.model_endpoint_id.clone(),
         model_endpoint_ids: session.runtime.model_endpoint_ids.clone(),
@@ -17040,7 +17275,7 @@ fn attach_worker_to_session_context(
     parent_worker_id: Option<String>,
     primary: bool,
 ) -> Result<String, String> {
-    let (runtime, current_dir, mcp_server_ids, user_system_prompt, guidance) = {
+    let (runtime, current_dir, mcp_server_ids, user_system_prompt, role_system_prompt, guidance) = {
         let sessions = state
             .sessions
             .lock()
@@ -17070,16 +17305,29 @@ fn attach_worker_to_session_context(
             PathBuf::from(&context.current_dir),
             session.mcp_server_ids.clone(),
             session.user_system_prompt.clone(),
+            (session.role_system_prompt.clone(), session.group_id.clone()),
             external_access::guidance(&session.external_access, state.agent_api.enabled()),
         )
     };
 
     let mem = current_mem_state(state)?;
+    // Judged against the manifest, under no Session lock here: a draft
+    // team (the member is being created) lends no role prompt yet; the
+    // sync after the manifest is saved pushes it.
+    let role_system_prompt = role_system_prompt_in_team(
+        &role_system_prompt.0,
+        role_system_prompt.1.as_deref(),
+        session_id,
+        Some(&mem),
+    );
     let mut core =
         state
             .template
             .new_core_at(&mem, &current_dir, &runtime.settings, runtime.env.clone())?;
     core.set_user_system_prompt(user_system_prompt.clone())?;
+    if !role_system_prompt.is_empty() {
+        core.set_role_system_prompt(role_system_prompt.clone())?;
+    }
     core.set_external_reply_guidance(guidance);
     core.enable_endpoint_authoring();
     core.bind_diagram_renderer(DIAGRAM_PROGRAM);
@@ -17158,20 +17406,28 @@ fn attach_worker_to_session_context(
     // unconditionally on every bind, not only when the Agent's own prompt
     // changed, so a rebuilt worker never starts without its team's prompt.
     let user_system_prompt_now = session.user_system_prompt.clone();
-    let team_prompt_now = {
+    // Both team projections are judged against the manifest under the same
+    // Session lock (Sessions → MEM, the order `persist` takes too). The
+    // role prompt follows the team prompt's rule: pushed on every bind, so
+    // a member that regained a valid role gets it back and one that lost
+    // it is cleared, whatever the worker was built with.
+    let (team_prompt_now, role_system_prompt_now) = {
         let group_id = session.group_id.clone();
-        match group_id {
-            Some(group_id) => current_mem_state(state)
-                .ok()
-                .and_then(|mem| {
-                    mem.session_groups
-                        .into_iter()
-                        .find(|group| group.id == group_id)
-                        .map(|group| group.system_prompt)
-                })
-                .unwrap_or_default(),
-            None => String::new(),
-        }
+        let mem = current_mem_state(state).ok();
+        let group = group_id.as_deref().and_then(|group_id| {
+            mem.as_ref()
+                .and_then(|mem| mem.session_groups.iter().find(|group| group.id == group_id))
+        });
+        let team_prompt_now = group
+            .map(|group| group.system_prompt.clone())
+            .unwrap_or_default();
+        let role_system_prompt_now = role_system_prompt_in_team(
+            &session.role_system_prompt,
+            group_id.as_deref(),
+            session_id,
+            mem.as_ref(),
+        );
+        (team_prompt_now, role_system_prompt_now)
     };
     let manager = state
         .manager
@@ -17183,6 +17439,7 @@ fn attach_worker_to_session_context(
     if user_system_prompt_now != user_system_prompt {
         handle.update_user_system_prompt(user_system_prompt_now)?;
     }
+    handle.update_role_system_prompt(role_system_prompt_now)?;
     handle.update_team_system_prompt(team_prompt_now)?;
     drop(manager);
     let session = sessions
@@ -19358,6 +19615,9 @@ fn commit_model_endpoint_candidate(
     candidate
         .user_system_prompt
         .clone_from(&session.user_system_prompt);
+    candidate
+        .role_system_prompt
+        .clone_from(&session.role_system_prompt);
     if let Err(error) = persist_web_session_candidate(state, &candidate) {
         return Err(endpoint_apply_error_with_rollback(
             handles,

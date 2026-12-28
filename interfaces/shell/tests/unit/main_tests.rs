@@ -2374,6 +2374,7 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
     };
     let stored = StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
@@ -2467,6 +2468,7 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
     };
     let stored = StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
@@ -2549,6 +2551,7 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
     store
         .upsert_session(&StoredSession {
             user_system_prompt: String::new(),
+            role_system_prompt: String::new(),
             external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
@@ -2630,6 +2633,7 @@ fn shell_resume_prefers_non_empty_launch_env_then_cli_over_stored_session_env() 
     ]);
     let session = StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
@@ -2710,6 +2714,7 @@ fn shell_resume_ignores_empty_launch_env_values_instead_of_clearing_cache() {
     let workspace = std::env::current_dir().unwrap();
     let session = StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
@@ -2892,6 +2897,7 @@ fn shell_can_resume_web_style_session_history() {
     store
         .upsert_session(&StoredSession {
             user_system_prompt: String::new(),
+            role_system_prompt: String::new(),
             external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),

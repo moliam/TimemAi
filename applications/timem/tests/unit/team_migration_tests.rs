@@ -553,6 +553,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
                 worker: 1,
                 ..Default::default()
             },
+            prompts: None,
         },
     )
     .unwrap()

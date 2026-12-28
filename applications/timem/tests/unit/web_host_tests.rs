@@ -1675,6 +1675,7 @@ fn corrupt_session_index_record_is_backed_up_while_valid_sessions_remain_usable(
     std::fs::create_dir_all(store.sessions_dir()).unwrap();
     let valid = StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
@@ -6498,6 +6499,7 @@ fn missing_workspace_session_restores_with_silent_fallback_without_losing_metada
     store
         .upsert_session(&StoredSession {
             user_system_prompt: String::new(),
+            role_system_prompt: String::new(),
             external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
@@ -8280,6 +8282,7 @@ pub(super) fn routing_team_create(
         ClientCommand::SessionGroupCreate {
             name: name.to_string(),
             members,
+            prompts: None,
         },
     )
     .unwrap()
@@ -8804,6 +8807,7 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
             ClientCommand::SessionGroupCreate {
                 name: "work".to_string(),
                 members: none_members(),
+                prompts: None,
             },
         )
         .unwrap_err(),
@@ -8817,6 +8821,7 @@ fn session_group_validation_rejects_case_insensitive_duplicate_names() {
             ClientCommand::SessionGroupCreate {
                 name: "  ".to_string(),
                 members: none_members(),
+                prompts: None,
             },
         )
         .unwrap_err(),
@@ -8900,6 +8905,7 @@ fn creating_a_team_refuses_an_admin_count_and_the_cap() {
                     admin: 1,
                     ..Default::default()
                 },
+                prompts: None,
             },
         )
         .unwrap_err(),
@@ -8913,6 +8919,7 @@ fn creating_a_team_refuses_an_admin_count_and_the_cap() {
             ClientCommand::SessionGroupCreate {
                 name: "X".to_string(),
                 members: members_with(24),
+                prompts: None,
             },
         )
         .unwrap_err(),
@@ -8943,6 +8950,7 @@ fn unsorted_name_is_reserved_for_the_builtin_group() {
                 ClientCommand::SessionGroupCreate {
                     name: name.to_string(),
                     members: none_members(),
+                    prompts: None,
                 },
             )
             .unwrap_err(),
@@ -9145,6 +9153,654 @@ fn empty_session_group_can_be_deleted() {
         panic!("groups");
     };
     assert!(after.iter().all(|group| group.id != empty.id));
+}
+
+// ---------------------------------------------------------------------------
+// Creation prompts
+
+/// Builds the wire `prompts` object from the parts that are set.
+fn creation_prompts(team_system: &str, roles: &[(&str, &str, &str)]) -> serde_json::Value {
+    let mut value = serde_json::json!({});
+    if !team_system.is_empty() {
+        value["team_system"] = serde_json::json!(team_system);
+    }
+    if !roles.is_empty() {
+        let mut by_role = serde_json::json!({});
+        for (role, user_system, role_system) in roles {
+            let mut entry = serde_json::json!({});
+            if !user_system.is_empty() {
+                entry["user_system"] = serde_json::json!(user_system);
+            }
+            if !role_system.is_empty() {
+                entry["role_system"] = serde_json::json!(role_system);
+            }
+            by_role[*role] = entry;
+        }
+        value["roles"] = by_role;
+    }
+    value
+}
+
+fn create_team_with_prompts(
+    state: &AppState,
+    name: &str,
+    members: crate::server::SessionGroupCreateMembers,
+    prompts: serde_json::Value,
+) -> Result<Result<(String, String), String>, String> {
+    create_team_with_prompts_raw(state, name, members, prompts).map(|event| match event {
+        Some(WireEvent::SessionGroupCreated {
+            group_id,
+            admin_session_id,
+            ..
+        }) => Ok((group_id, admin_session_id)),
+        _ => panic!("session_group_created"),
+    })
+}
+
+fn create_team_with_prompts_raw(
+    state: &AppState,
+    name: &str,
+    members: crate::server::SessionGroupCreateMembers,
+    prompts: serde_json::Value,
+) -> Result<Option<WireEvent>, String> {
+    handle_command_with_id(
+        state,
+        TEST_PORT,
+        Some(&unique_web_id("team_create_prompts")),
+        ClientCommand::SessionGroupCreate {
+            name: name.to_string(),
+            members,
+            prompts: Some(prompts),
+        },
+    )
+}
+
+/// The text of one resident section of a captured prompt, up to the next
+/// resident heading or the first temporary delta, whichever comes first.
+fn resident_section<'a>(prompt: &'a str, heading: &str) -> &'a str {
+    let at = prompt.find(heading).unwrap_or(prompt.len());
+    let rest = &prompt[at + heading.len()..];
+    let end = [
+        "\nRESIDENT DELTA: ",
+        "\n<prompt_delta",
+        "\n[BEGIN DELTA delta_id:",
+    ]
+    .into_iter()
+    .filter_map(|marker| rest.find(marker))
+    .min()
+    .map(|offset| at + heading.len() + offset + 1)
+    .unwrap_or(prompt.len());
+    &prompt[at..end]
+}
+
+#[test]
+fn creation_prompts_are_refused_before_anything_is_created() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_create_prompts_refused"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let independent =
+        register_direct_resume_capture_worker(&state, Arc::new(Mutex::new(Vec::new())));
+    let sessions_before = state.sessions.lock().unwrap().len();
+    let groups_before = current_mem_state(&state).unwrap().session_groups.len();
+    let mut events = state.events.subscribe();
+    let call = |name: &str, members, prompts: serde_json::Value| {
+        create_team_with_prompts(&state, name, members, prompts)
+    };
+    // Structure: an unknown key anywhere inside `prompts` is one stable
+    // reason, and the reason names no prompt text.
+    let unknown = serde_json::json!({"team_system": "T", "roles": {"worker": {"user_system": "U", "role_sytem": "TYPO_TEXT"}}});
+    let reason = call("Unknown", members_with(1), unknown).unwrap_err();
+    assert_eq!(reason, "session_group_create_prompt_invalid");
+    assert!(
+        !reason.contains("TYPO_TEXT") && !reason.contains("role_sytem"),
+        "{reason}"
+    );
+    assert_eq!(
+        call(
+            "Unknown top",
+            members_with(1),
+            serde_json::json!({"team_prompt": "X"})
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_invalid"
+    );
+    assert_eq!(
+        call(
+            "Wrong type",
+            members_with(1),
+            serde_json::json!({"team_system": 7})
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_invalid"
+    );
+    // Per field: the Agent prompt rules, with the Agent prompt's limits.
+    let too_long = "x".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES + 1);
+    assert_eq!(
+        call(
+            "Too long",
+            members_with(1),
+            creation_prompts("", &[("worker", &too_long, "")])
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_too_large"
+    );
+    assert_eq!(
+        call(
+            "Too long team",
+            members_with(1),
+            creation_prompts(&too_long, &[])
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_too_large"
+    );
+    assert_eq!(
+        call(
+            "Boundary",
+            members_with(1),
+            creation_prompts("", &[("worker", "end\0", "")])
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_content_invalid"
+    );
+    // The total: each field within its own limit, the whole over 32 KiB.
+    let quarter = "a".repeat(8 * 1024);
+    let total_too_large = creation_prompts(
+        &quarter,
+        &[
+            ("worker", &quarter, &quarter),
+            ("quality", &quarter, &quarter),
+        ],
+    );
+    assert_eq!(
+        call("Total", members_with(1), total_too_large).unwrap_err(),
+        "session_group_create_prompt_total_too_large"
+    );
+    // A prompt for a role nobody is created for: refused; the admin is
+    // always one, so the admin's prompts are always wanted.
+    assert_eq!(
+        call(
+            "Absent",
+            members_with(1),
+            creation_prompts("", &[("quality", "", "Q")])
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_for_absent_role"
+    );
+    assert_eq!(
+        call(
+            "Absent user",
+            none_members(),
+            creation_prompts("", &[("worker", "W", "")])
+        )
+        .unwrap_err(),
+        "session_group_create_prompt_for_absent_role"
+    );
+    // Nothing was created, published or persisted by any refusal.
+    assert_eq!(state.sessions.lock().unwrap().len(), sessions_before);
+    assert_eq!(
+        current_mem_state(&state).unwrap().session_groups.len(),
+        groups_before
+    );
+    assert!(state.sessions.lock().unwrap().contains_key(&independent));
+    while let Ok(event) = events.try_recv() {
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(
+            !text.contains("session_group_created") && !text.contains("session_created"),
+            "{text}"
+        );
+    }
+    // `{}` and absent are both a creation without prompts, and the team
+    // name and member rules are unchanged.
+    assert!(call("Empty", members_with(1), serde_json::json!({})).is_ok());
+    assert_eq!(
+        call("Empty", members_with(1), serde_json::json!({})).unwrap_err(),
+        "session_group_name_duplicate"
+    );
+    assert!(call(
+        "Admin",
+        members_with(1),
+        creation_prompts("", &[("admin", "", "A")])
+    )
+    .is_ok());
+    let manifest = std::fs::read(
+        current_mem_state(&state)
+            .unwrap()
+            .layout
+            .memory_dir()
+            .join("session_groups.json"),
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&manifest);
+    assert!(!text.contains("TYPO_TEXT") && !text.contains(&too_long) && !text.contains(&quarter));
+}
+
+#[test]
+fn creation_prompts_land_in_the_team_and_in_every_member_of_its_role() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_create_prompts_land"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = create_team_with_prompts(
+        &state,
+        "Timem dev",
+        crate::server::SessionGroupCreateMembers {
+            worker: 2,
+            quality: 1,
+            ..Default::default()
+        },
+        creation_prompts(
+            "TEAM_RULE",
+            &[
+                ("admin", "ADMIN_OWN", "ADMIN_ROLE"),
+                ("worker", "WORKER_OWN", "WORKER_ROLE"),
+                ("quality", "", "QUALITY_ROLE"),
+            ],
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    let summary = group_summary(&state, &team);
+    let worker1 = member_of(&summary, "Worker-1").session_id.clone();
+    let worker2 = member_of(&summary, "Worker-2").session_id.clone();
+    let quality = member_of(&summary, "质安员-1").session_id.clone();
+    let row = |id: &str| {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[id];
+        (
+            session.user_system_prompt.clone(),
+            session.role_system_prompt.clone(),
+        )
+    };
+    // Each member of a role holds its own copy of both texts; a role given
+    // only one text has the other empty; the admin is a role like the rest.
+    assert_eq!(row(&admin), ("ADMIN_OWN".into(), "ADMIN_ROLE".into()));
+    assert_eq!(row(&worker1), ("WORKER_OWN".into(), "WORKER_ROLE".into()));
+    assert_eq!(row(&worker2), ("WORKER_OWN".into(), "WORKER_ROLE".into()));
+    assert_eq!(row(&quality), (String::new(), "QUALITY_ROLE".into()));
+    // The team's prompt is the team's alone: never on a member row, never
+    // in the list, the snapshot or a replay; the manifest holds it.
+    let group = current_mem_state(&state)
+        .unwrap()
+        .session_groups
+        .into_iter()
+        .find(|group| group.id == team)
+        .unwrap();
+    assert_eq!(group.system_prompt, "TEAM_RULE");
+    let sessions = state.sessions.lock().unwrap();
+    for id in [&admin, &worker1, &worker2, &quality] {
+        let wire = serde_json::to_string(&sessions[id]).unwrap();
+        assert!(
+            !wire.contains("TEAM_RULE") && !wire.contains("ROLE"),
+            "{wire}"
+        );
+        assert!(!wire.contains("user_system_prompt") && !wire.contains("role_system_prompt"));
+    }
+    drop(sessions);
+    let list = serde_json::to_string(&snapshot_for(&state, TEST_PORT).session_groups).unwrap();
+    assert!(list.contains("\"has_system_prompt\":true") && !list.contains("TEAM_RULE"));
+    assert!(!list.contains("ADMIN_ROLE") && !list.contains("WORKER_OWN"));
+    let manifest_path = current_mem_state(&state)
+        .unwrap()
+        .layout
+        .memory_dir()
+        .join("session_groups.json");
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let record = manifest
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == team)
+        .unwrap();
+    assert_eq!(record["system_prompt"], "TEAM_RULE");
+    assert!(!record.to_string().contains("ADMIN_ROLE"), "{record}");
+    // The Session files carry both texts, so a restart keeps them.
+    let store = current_session_store(&state).unwrap();
+    for (id, user, role) in [
+        (&admin, "ADMIN_OWN", "ADMIN_ROLE"),
+        (&worker1, "WORKER_OWN", "WORKER_ROLE"),
+        (&quality, "", "QUALITY_ROLE"),
+    ] {
+        let stored = store.load_session(id).unwrap().unwrap();
+        assert_eq!(stored.user_system_prompt, user);
+        assert_eq!(stored.role_system_prompt, role);
+    }
+}
+
+#[test]
+fn a_role_prompt_reaches_the_worker_only_while_the_member_has_its_role() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_create_prompts_role"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let admin_prompts = Arc::new(Mutex::new(Vec::new()));
+    let worker_prompts = Arc::new(Mutex::new(Vec::new()));
+    let outsider_prompts = Arc::new(Mutex::new(Vec::new()));
+    let (team, admin) = create_team_with_prompts(
+        &state,
+        "Timem dev",
+        members_with(1),
+        creation_prompts(
+            "TEAM_RULE",
+            &[
+                ("admin", "ADMIN_OWN", "ADMIN_ROLE"),
+                ("worker", "WORKER_OWN", "WORKER_ROLE"),
+            ],
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    let worker = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    // Another team created the same way: its members hold its texts, not
+    // this team's.
+    let (other_team, _other_admin) = create_team_with_prompts(
+        &state,
+        "Reviewers",
+        members_with(1),
+        creation_prompts(
+            "",
+            &[("admin", "", "OTHER_ROLE"), ("worker", "", "OTHER_WORKER")],
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    let other_worker = member_of(&group_summary(&state, &other_team), "Worker-1")
+        .session_id
+        .clone();
+    let outsider = register_direct_resume_capture_worker(&state, Arc::clone(&outsider_prompts));
+    attach_capture_model(&state, &admin, Arc::clone(&admin_prompts));
+    attach_capture_model(&state, &worker, Arc::clone(&worker_prompts));
+    // The capture worker is bound by the test helper, which pushes the team
+    // projections (`sync_team_rosters`: roster, team prompt and the role
+    // prompt) but not the Agent's own prompt; the Agent prompt editor does.
+    for (sid, text, previous) in [
+        (&admin, "ADMIN_EDITED", "ADMIN_OWN"),
+        (&worker, "WORKER_EDITED", "WORKER_OWN"),
+    ] {
+        handle_command_with_id(
+            &state,
+            TEST_PORT,
+            Some("own-prompt"),
+            ClientCommand::SessionSystemPromptUpdate {
+                session_id: sid.clone(),
+                text: text.into(),
+                previous: previous.into(),
+            },
+        )
+        .unwrap();
+    }
+    // The Host's judgement of what each member's worker is given.
+    assert_eq!(role_system_prompt_for(&state, &admin), "ADMIN_ROLE");
+    assert_eq!(role_system_prompt_for(&state, &worker), "WORKER_ROLE");
+    assert_eq!(
+        role_system_prompt_for(&state, &other_worker),
+        "OTHER_WORKER"
+    );
+    assert_eq!(role_system_prompt_for(&state, &outsider), "");
+    submit_and_drive_direct_resume(&state, &admin, &admin_prompts);
+    submit_and_drive_direct_resume(&state, &worker, &worker_prompts);
+    submit_and_drive_direct_resume(&state, &outsider, &outsider_prompts);
+    let role_heading = "RESIDENT DELTA: role's additional system prompt\n";
+    let runtime_heading = "RESIDENT DELTA: runtime's additional system prompt\n";
+    for (prompts, own, role, other_role) in [
+        (&admin_prompts, "ADMIN_EDITED", "ADMIN_ROLE", "WORKER_ROLE"),
+        (
+            &worker_prompts,
+            "WORKER_EDITED",
+            "WORKER_ROLE",
+            "ADMIN_ROLE",
+        ),
+    ] {
+        let prompts = prompts.lock().unwrap();
+        let (_, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
+        // The order is fixed: the Agent's own prompt, the team's, the
+        // roster with the role introduction and the runtime guidance
+        // (the role's built-in duties), then the role's additional prompt.
+        let own_at = dynamic
+            .find("RESIDENT DELTA: user's additional system prompt\n")
+            .unwrap();
+        let team_at = dynamic
+            .find("RESIDENT DELTA: team's additional system prompt\n")
+            .unwrap();
+        let runtime_at = dynamic.find(runtime_heading).unwrap();
+        let role_at = dynamic.find(role_heading).unwrap();
+        assert!(
+            own_at < team_at && team_at < runtime_at && runtime_at < role_at,
+            "{dynamic}"
+        );
+        assert!(resident_section(
+            &dynamic,
+            "RESIDENT DELTA: user's additional system prompt\n"
+        )
+        .contains(own));
+        assert!(resident_section(
+            &dynamic,
+            "RESIDENT DELTA: team's additional system prompt\n"
+        )
+        .contains("TEAM_RULE"));
+        assert!(
+            resident_section(&dynamic, role_heading).contains(role),
+            "{}",
+            resident_section(&dynamic, role_heading)
+        );
+        assert!(
+            !dynamic.contains(other_role),
+            "a teammate's role prompt never leaks"
+        );
+        // The role's built-in duties stay where they were, and the
+        // additional prompt is a separate section, not merged into them.
+        let runtime = resident_section(&dynamic, runtime_heading);
+        assert!(
+            runtime.contains("You are the leader of the team") == (role == "ADMIN_ROLE")
+                || runtime.contains("You’re a Worker") == (role == "WORKER_ROLE"),
+            "the role's built-in duties stay verbatim in their own section"
+        );
+        assert!(
+            !runtime.contains(role),
+            "the role prompt is not merged into the built-in duties"
+        );
+        // Exactly the heading and the text: no prefix, no duty merged in.
+        assert_eq!(
+            resident_section(&dynamic, role_heading),
+            format!("{role_heading}{role}\n\n")
+        );
+    }
+    {
+        let prompts = outsider_prompts.lock().unwrap();
+        assert!(!prompts[0].contains("additional system prompt"));
+    }
+    // The member's own prompt and the team prompt stay editable on their
+    // own: neither edit touches the role prompt.
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("own-edit"),
+        ClientCommand::SessionSystemPromptUpdate {
+            session_id: worker.clone(),
+            text: "WORKER_EDITED_AGAIN".into(),
+            previous: "WORKER_EDITED".into(),
+        },
+    )
+    .unwrap();
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("team-edit"),
+        ClientCommand::SessionGroupSystemPromptUpdate {
+            session_id: admin.clone(),
+            group_id: team.clone(),
+            text: "TEAM_EDITED".into(),
+            previous: "TEAM_RULE".into(),
+        },
+    )
+    .unwrap();
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert_eq!(sessions[&worker].role_system_prompt, "WORKER_ROLE");
+        assert_eq!(sessions[&admin].role_system_prompt, "ADMIN_ROLE");
+        assert_eq!(sessions[&worker].user_system_prompt, "WORKER_EDITED_AGAIN");
+    }
+    // Archiving the worker takes its role away: the text stays on its file
+    // (history), but the worker is given nothing from then on.
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("archive"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.clone(),
+            add: none_members(),
+            remove: vec![worker.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(role_system_prompt_for(&state, &worker), "");
+    assert_eq!(role_system_prompt_for(&state, &admin), "ADMIN_ROLE");
+    assert_eq!(
+        role_system_prompt_for(&state, &other_worker),
+        "OTHER_WORKER"
+    );
+    assert_eq!(role_system_prompt_for(&state, &outsider), "");
+    {
+        let sessions = state.sessions.lock().unwrap();
+        assert_eq!(
+            sessions[&worker].role_system_prompt, "WORKER_ROLE",
+            "the file keeps the text"
+        );
+    }
+}
+
+#[test]
+fn creation_prompts_survive_a_restart_and_an_invalid_stored_copy_is_dropped() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_create_prompts_restart"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (team, admin) = create_team_with_prompts(
+        &state,
+        "Timem dev",
+        members_with(1),
+        creation_prompts(
+            "TEAM_RULE",
+            &[
+                ("admin", "ADMIN_OWN", "ADMIN_ROLE"),
+                ("worker", "", "WORKER_ROLE"),
+            ],
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    let worker = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    // A file written by something else with an oversized role prompt.
+    {
+        let store = current_session_store(&state).unwrap();
+        let mut stored = store.load_session(&worker).unwrap().unwrap();
+        stored.role_system_prompt = "x".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES + 1);
+        store.upsert_session(&stored).unwrap();
+    }
+    // A restart: the same space and data directory, a fresh Host state, the
+    // manifest as it was saved.
+    let groups = current_mem_state(&state).unwrap().session_groups.clone();
+    let mut template = (*state.template).clone();
+    template.data_dir = root.clone();
+    template.initial_space = ".test_mem".to_string();
+    let mut restarted = routing_test_state();
+    restarted.sessions.lock().unwrap().clear();
+    restarted.template = Arc::new(template);
+    set_test_mem(&restarted, root.clone(), ".test_mem");
+    restarted.mem.lock().unwrap().session_groups = groups;
+    assert_eq!(restore_stored_sessions(&restarted).unwrap(), 2);
+    let sessions = restarted.sessions.lock().unwrap();
+    assert_eq!(sessions[&admin].role_system_prompt, "ADMIN_ROLE");
+    assert_eq!(sessions[&admin].user_system_prompt, "ADMIN_OWN");
+    assert_eq!(
+        sessions[&worker].role_system_prompt, "",
+        "the invalid copy is dropped"
+    );
+    drop(sessions);
+    // The restarted Host gives the restored admin its role prompt again and
+    // the worker none; the admin's own prompt comes back with it.
+    assert_eq!(role_system_prompt_for(&restarted, &admin), "ADMIN_ROLE");
+    assert_eq!(role_system_prompt_for(&restarted, &worker), "");
+    // A member the manifest no longer names (an orphan after a lost team)
+    // is given nothing, though its file still holds the text.
+    {
+        let mut mem = restarted.mem.lock().unwrap();
+        let group = mem
+            .session_groups
+            .iter_mut()
+            .find(|group| group.id == team)
+            .unwrap();
+        group.members.retain(|member| member.session_id != admin);
+    }
+    assert_eq!(role_system_prompt_for(&restarted, &admin), "");
+    assert_eq!(
+        restarted.sessions.lock().unwrap()[&admin].role_system_prompt,
+        "ADMIN_ROLE",
+        "the orphan keeps its file; only the injection is withheld"
+    );
+}
+
+#[test]
+fn a_team_prompt_that_overflows_the_manifest_rolls_the_creation_back() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_create_prompts_budget"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    // Fill the manifest's base budget with other teams' prompts until only
+    // less than one more prompt fits.
+    let full = "p".repeat(agent_core::MAX_USER_SYSTEM_PROMPT_BYTES);
+    let memory_dir = current_mem_state(&state)
+        .unwrap()
+        .layout
+        .memory_dir()
+        .to_path_buf();
+    {
+        let mut groups = current_mem_state(&state).unwrap().session_groups;
+        for n in 0..63 {
+            let mut filler = crate::session_groups::new_session_group(
+                format!("session_group_filler{n}"),
+                format!("Filler {n}"),
+            );
+            filler.version = Some(crate::session_groups::SESSION_GROUP_VERSION);
+            filler.system_prompt = full.clone();
+            groups.push(filler);
+        }
+        // Written through the same writer the Host uses, so the budget
+        // is the one the creation will be judged by.
+        crate::session_groups::save_session_groups(&memory_dir, &groups).unwrap();
+        state.mem.lock().unwrap().session_groups = groups;
+    }
+    let sessions_before = state.sessions.lock().unwrap().len();
+    let groups_before = current_mem_state(&state).unwrap().session_groups.len();
+    assert_eq!(
+        create_team_with_prompts_raw(
+            &state,
+            "Timem dev",
+            members_with(1),
+            creation_prompts(&full, &[])
+        )
+        .unwrap_err(),
+        "session_group_store_too_large",
+        "the team prompt shares the manifest's budget"
+    );
+    // Nothing of the team or its members exists afterwards, in memory or on
+    // disk, and the fillers are exactly as they were.
+    assert_eq!(state.sessions.lock().unwrap().len(), sessions_before);
+    let groups = current_mem_state(&state).unwrap().session_groups;
+    assert_eq!(groups.len(), groups_before);
+    assert!(groups
+        .iter()
+        .all(|group| group.name != "Timem dev" && !group.draft));
+    assert!(
+        groups
+            .iter()
+            .filter(|group| group.system_prompt == full)
+            .count()
+            == 63
+    );
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(memory_dir.join("session_groups.json")).unwrap())
+            .unwrap();
+    assert_eq!(on_disk.as_array().unwrap().len(), 63);
 }
 
 /// Renaming a team keeps its members and re-renders every roster.
@@ -10302,6 +10958,7 @@ fn corrupt_snapshot_degrades_to_history_only_restore_without_blocking_session() 
     store
         .upsert_session(&StoredSession {
             user_system_prompt: String::new(),
+            role_system_prompt: String::new(),
             external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
@@ -12251,6 +12908,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         },
         accepts_external_input: false,
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         session_id: session_id.to_string(),
         created_at_ms: 1,
@@ -36179,6 +36837,7 @@ mod agent_name_uniqueness_tests {
             .history_path_for_session(session_id);
         StoredSession {
             user_system_prompt: String::new(),
+            role_system_prompt: String::new(),
             external_access: Default::default(),
             model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),

@@ -471,6 +471,12 @@ pub(crate) struct ResidentDeltas {
     // Body only: the resident boundary is the one visible heading.
     pub user_system_prompt: Option<String>,
     pub team_system_prompt: Option<String>,
+    /// Host-projected prompt of the reader's role (given once when the
+    /// team was built). Its own section after the runtime guidance: it
+    /// adds to the role's built-in wording and never replaces or widens
+    /// it. Present only while the Session is a mapped member of a team.
+    /// Never persisted by Core.
+    pub role_system_prompt: Option<String>,
     pub runtime_guidance: Option<String>,
     pub work_instructions: Option<String>,
     pub session_skills: Option<String>,
@@ -495,11 +501,12 @@ pub(crate) const RESIDENT_PREFIX: &str = "resident_";
 
 /// Resident slot ids in the order `PromptComposition::resident_slots` lists
 /// them. Shared by prompt rendering, cache boundaries and composition accounting.
-pub(crate) const RESIDENT_SLOTS: [&str; 11] = [
+pub(crate) const RESIDENT_SLOTS: [&str; 12] = [
     "resident_user_prompt",
     "resident_team_prompt",
     "resident_team",
     "resident_runtime_guidance",
+    "resident_role_prompt",
     "resident_work",
     "resident_skills",
     "resident_work_file",
@@ -657,7 +664,7 @@ fn remove_first(haystack: &str, needle: &str) -> String {
 
 // Keep the team together, then guidance, project rules, skills and working notes.
 // Checkpoint restatements belong after their summary, not in the opening prefix.
-const OPENING_SLOTS: usize = 7;
+const OPENING_SLOTS: usize = 8;
 impl ResidentDeltas {
     fn slots(&self, can_read: bool) -> impl Iterator<Item = (&'static str, Option<&str>)> {
         let bodies: [Option<&str>; RESIDENT_SLOTS.len()] = [
@@ -665,6 +672,7 @@ impl ResidentDeltas {
             self.team_system_prompt.as_deref(),
             self.team.as_deref(),
             self.runtime_guidance.as_deref(),
+            self.role_system_prompt.as_deref(),
             self.work_instructions.as_deref(),
             self.session_skills.as_deref().filter(|_| can_read),
             self.work_file.as_deref(),

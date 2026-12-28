@@ -633,6 +633,7 @@ fn create_member_agent(
     group_id: &str,
     role: TeamRole,
     index: u32,
+    initial_prompts: SessionInitialPrompts,
 ) -> Result<TeamMember, String> {
     let name = member_name(role, index);
     {
@@ -642,7 +643,7 @@ fn create_member_agent(
             .map_err(|_| "session_store_poisoned".to_string())?;
         ensure_agent_name_available_in(&sessions, &name, None, Some(group_id))?;
     }
-    let session_id = create_session_for_team_member(state, group_id, &name)?;
+    let session_id = create_session_for_team_member(state, group_id, &name, initial_prompts)?;
     Ok(TeamMember {
         session_id,
         display_name: Some(name),
@@ -786,11 +787,19 @@ pub(super) fn create_team(
     state: &AppState,
     name: String,
     members: SessionGroupCreateMembers,
+    prompts: Option<serde_json::Value>,
     request_id: &str,
 ) -> Result<WireEvent, String> {
     if members.admin != 0 {
         return Err("session_group_admin_count_fixed".into());
     }
+    // The prompts are judged before anything exists: structure, per-field
+    // size and content, the total, and no prompt for a role without a
+    // member. A refusal here has touched no state.
+    let prompts = match prompts {
+        Some(value) => Some(SessionGroupCreatePrompts::parse(value)?.validate(&members)?),
+        None => None,
+    };
     let _edit = state
         .team_edit_gate
         .lock()
@@ -811,6 +820,11 @@ pub(super) fn create_team(
         return Err("session_group_role_limit".into());
     }
     let mut draft = new_session_group(unique_web_id("session_group"), name);
+    // The team's shared prompt is the one the team has carried so far, in
+    // the manifest and under its budget like every later edit of it.
+    if let Some(prompts) = prompts.as_ref() {
+        draft.system_prompt = prompts.team_system.clone();
+    }
     // Creating a member Agent requires its team to exist in the in-memory
     // manifest (`create_session_in_group` checks it). The draft is
     // registered there first as a draft (never listed or published), on
@@ -838,7 +852,14 @@ pub(super) fn create_team(
     for (role, count) in plan {
         for _ in 0..count {
             let index = draft.allocate_index(role);
-            match create_member_agent(state, &draft.id, role, index) {
+            let initial = prompts
+                .as_ref()
+                .map(|prompts| SessionInitialPrompts {
+                    user_system: prompts.roles.get(role).user_system.clone(),
+                    role_system: prompts.roles.get(role).role_system.clone(),
+                })
+                .unwrap_or_default();
+            match create_member_agent(state, &draft.id, role, index, initial) {
                 Ok(member) => created.push(member),
                 Err(error) => {
                     discard_created_members(state, &created);
@@ -977,7 +998,15 @@ pub(super) fn confirm_roles(
     let mut created: Vec<TeamMember> = Vec::new();
     if members.is_empty() && create_admin {
         let index = mapped.allocate_index(TeamRole::Admin);
-        match create_member_agent(state, group_id, TeamRole::Admin, index) {
+        // A later admin (roles confirmation) or member (edit) gets no
+        // creation prompts: those are set once, when the team is created.
+        match create_member_agent(
+            state,
+            group_id,
+            TeamRole::Admin,
+            index,
+            SessionInitialPrompts::default(),
+        ) {
             Ok(member) => {
                 mapped.members.push(member.clone());
                 created.push(member);
@@ -1165,7 +1194,13 @@ pub(super) fn member_update(
     ] {
         for _ in 0..add.get(role) {
             let index = draft.allocate_index(role);
-            match create_member_agent(state, group_id, role, index) {
+            match create_member_agent(
+                state,
+                group_id,
+                role,
+                index,
+                SessionInitialPrompts::default(),
+            ) {
                 Ok(member) => created.push(member),
                 Err(error) => {
                     discard_created_members(state, &created);

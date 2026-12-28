@@ -780,6 +780,130 @@ fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_
     }
 }
 
+/// The role prompt given when a team is built is the member's third prompt
+/// source: its own block, placed right after the runtime guidance that
+/// carries the role's built-in wording, which it adds to and never replaces.
+/// It is gone with the role, whatever was projected before.
+#[test]
+fn role_system_prompt_renders_after_the_runtime_guidance_only_with_a_role() {
+    let mut core = test_core("role_system_prompt_slot");
+    core.set_interaction_profile(&native_test_profile());
+    core.begin_turn("team work", None);
+    bind_aboutme_library(&mut core, true);
+    let body = |prompt: &str, header: &str| -> String {
+        let (_, dynamic) = split_prompt(prompt);
+        let start = dynamic
+            .find(header)
+            .unwrap_or_else(|| panic!("no {header}: {prompt}"));
+        let body = &dynamic[start + header.len()..];
+        let end = body.find("\nRESIDENT DELTA: ").unwrap_or(body.len());
+        body[..end].to_string()
+    };
+    let role_block =
+        move |prompt: &str| body(prompt, "RESIDENT DELTA: role's additional system prompt\n");
+    let guidance_block = move |prompt: &str| {
+        body(
+            prompt,
+            "RESIDENT DELTA: runtime's additional system prompt\n",
+        )
+    };
+    let roster = "You are currently in team \"Timem Dev\". Members:\n- 管理员-1 (id_admin1)\n- Worker-1 (id_w1) (you)\n";
+    let given = "每次改动先跑窄测试，再交付给质安员。";
+
+    // An independent Agent has no role block, whatever text was projected:
+    // no `RESIDENT DELTA: role's additional system prompt` heading at all.
+    core.set_role_system_prompt(given.into()).unwrap();
+    let solo = core.render_prompt();
+    assert!(!solo.contains(ROLE_SYSTEM_PROMPT_HEADING), "{solo}");
+    assert!(!solo.contains(given), "{solo}");
+
+    // Joining with a role shows the given text under its own heading, right
+    // after the guidance that still opens with the role's built-in prompt,
+    // and before the project instructions.
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Worker)));
+    let member = core.render_prompt();
+    assert!(
+        guidance_block(&member).starts_with(TEAM_ROLE_PROMPT_WORKER),
+        "{member}"
+    );
+    assert_eq!(role_block(&member), format!("{given}\n"));
+    let guidance_at = member
+        .find("RESIDENT DELTA: runtime's additional system prompt")
+        .unwrap();
+    let role_at = member.find(ROLE_SYSTEM_PROMPT_HEADING).unwrap();
+    assert!(guidance_at < role_at, "{member}");
+    // The block is a resident of the opening prefix, before the runtime
+    // section that carries the turn's temporary deltas.
+    let (_, dynamic) = split_prompt(&member);
+    let runtime_at = dynamic.find("## RUNTIME").unwrap();
+    let runtime_at = member.len() - dynamic.len() + runtime_at;
+    assert!(role_at < runtime_at, "{member}");
+    // Exactly one role block: the text is not repeated anywhere else.
+    assert_eq!(member.matches(given).count(), 1, "{member}");
+
+    // Two real compactions: the block is resident and survives both.
+    for prompt in compress_twice(&mut core, "worker") {
+        assert_eq!(role_block(&prompt), format!("{given}\n"), "{prompt}");
+        assert!(guidance_block(&prompt).starts_with(TEAM_ROLE_PROMPT_WORKER));
+    }
+
+    // Swapping the role keeps the given text (it is the member's, not the
+    // role's) and the built-in prompt follows the new role.
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Quality)));
+    let quality = core.render_prompt();
+    assert!(
+        guidance_block(&quality).starts_with(TEAM_ROLE_PROMPT_QUALITY),
+        "{quality}"
+    );
+    assert_eq!(role_block(&quality), format!("{given}\n"));
+
+    // Leaving the team, or a roster without a confirmed role of its own,
+    // renders no role block even if the text was projected after the fact;
+    // and the text is dropped with the role so a later rejoin does not
+    // resurrect a stale one.
+    assert!(core.update_session_team(Some(roster.into()), None));
+    core.set_role_system_prompt("迟到的投影".into()).unwrap();
+    let unroled = core.render_prompt();
+    assert!(!unroled.contains("迟到的投影"), "{unroled}");
+    assert!(!unroled.contains(ROLE_SYSTEM_PROMPT_HEADING), "{unroled}");
+    assert!(core.update_session_team(None, None));
+    let left = core.render_prompt();
+    assert!(!left.contains(ROLE_SYSTEM_PROMPT_HEADING), "{left}");
+    assert_eq!(core.role_system_prompt(), "");
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Admin)));
+    let rejoined = core.render_prompt();
+    assert!(!rejoined.contains("迟到的投影"), "{rejoined}");
+    assert!(!rejoined.contains(ROLE_SYSTEM_PROMPT_HEADING), "{rejoined}");
+}
+
+/// The role prompt shares the validation of the other prompt sources: the
+/// same 8 KiB ceiling and blank normalisation, and no change without a change.
+#[test]
+fn role_system_prompt_validates_like_the_other_prompts() {
+    let mut core = test_core("role_system_prompt_validation");
+    assert!(core.update_session_team(Some("roster".into()), Some(TeamRole::Worker)));
+    assert_eq!(core.role_system_prompt(), "");
+    assert!(!core.set_role_system_prompt(String::new()).unwrap());
+    assert!(!core.set_role_system_prompt("  \n\t ".into()).unwrap());
+    assert_eq!(core.role_system_prompt(), "");
+    let too_large = "x".repeat(MAX_USER_SYSTEM_PROMPT_BYTES + 1);
+    assert_eq!(
+        core.set_role_system_prompt(too_large).unwrap_err(),
+        "user_system_prompt_too_large"
+    );
+    assert_eq!(core.role_system_prompt(), "");
+    let at_limit = "y".repeat(MAX_USER_SYSTEM_PROMPT_BYTES);
+    assert!(core.set_role_system_prompt(at_limit.clone()).unwrap());
+    assert_eq!(core.role_system_prompt(), at_limit.as_str());
+    assert!(
+        !core.set_role_system_prompt(at_limit).unwrap(),
+        "same text, no change"
+    );
+    // A role left without a role clears it, and `changed` reports that.
+    assert!(core.update_session_team(Some("roster".into()), None));
+    assert_eq!(core.role_system_prompt(), "");
+}
+
 /// The role texts are the product wording, byte for byte: the double spaces
 /// and line breaks of the admin prompt and the curly quotes of the others
 /// are part of it and no trim, collapse or reflow touches them.
@@ -7377,6 +7501,8 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
                 ),
                 Some(TeamRole::Worker),
             );
+            core.set_role_system_prompt("每次改动先跑窄测试。".into())
+                .unwrap();
             core.set_external_reply_guidance(ExternalReplyGuidance {
                 external: true,
                 feishu: false,
@@ -7422,6 +7548,7 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
                     "RESIDENT DELTA: team's additional system prompt",
                     "RESIDENT DELTA: team members",
                     "RESIDENT DELTA: runtime's additional system prompt",
+                    "RESIDENT DELTA: role's additional system prompt",
                     "RESIDENT DELTA: project instructions",
                     "RESIDENT DELTA: skills",
                     "RESIDENT DELTA: workfile"
@@ -7452,13 +7579,28 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
             }
             assert!(blocks[1].text.contains("## 自定义标题\n用中文回答。"));
             assert!(blocks[3].text.contains("id_demo"));
-            assert!(blocks[5].text.contains("Keep changes local."));
-            assert!(blocks[7].text.contains("Check the rendered prompt."));
+            assert!(blocks[4]
+                .text
+                .starts_with("RESIDENT DELTA: runtime's additional system prompt\n"));
+            assert!(blocks[4].text.contains(TEAM_ROLE_PROMPT_WORKER));
+            assert!(blocks[5].text.starts_with(ROLE_SYSTEM_PROMPT_HEADING));
+            assert!(blocks[5].text.contains("每次改动先跑窄测试。"));
+            assert!(blocks[6].text.contains("Keep changes local."));
+            assert!(blocks[8].text.contains("Check the rendered prompt."));
             assert!(blocks[8..].iter().any(|b| b.text.contains("检查上下文。")));
             core.set_team_system_prompt(String::new()).unwrap();
             assert!(plan_prompt_cache(&core.render_prompt())[2]
                 .text
                 .starts_with("RESIDENT DELTA: team members\n"));
+            // The role block survives the team prompt going empty and keeps
+            // its place right after the runtime guidance.
+            let after = plan_prompt_cache(&core.render_prompt());
+            assert!(after[2].text.starts_with("RESIDENT DELTA: team members\n"));
+            assert!(after[3]
+                .text
+                .starts_with("RESIDENT DELTA: runtime's additional system prompt\n"));
+            assert!(after[4].text.starts_with(ROLE_SYSTEM_PROMPT_HEADING));
+            assert!(after[4].text.contains("每次改动先跑窄测试。"));
         }
     }
 }

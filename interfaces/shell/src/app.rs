@@ -248,6 +248,11 @@ pub fn run(args: Vec<String>) {
     if let Err(error) = core.set_user_system_prompt(stored_session.user_system_prompt.clone()) {
         eprintln!("[session_config_warning] {error}");
     }
+    // Shell has no team membership: the role prompt is restored for parity with
+    // the stored Session but stays inert because no role is bound.
+    if let Err(error) = core.set_role_system_prompt(stored_session.role_system_prompt.clone()) {
+        eprintln!("[session_config_warning] {error}");
+    }
     core.configure_runtime_from_host(&config, bash_approval_mode, include_reasoning_in_context);
     let _ = core.change_prompt_cwd(session_work_dir.to_string_lossy());
     let (mut work_instruction_context, work_instruction_notice) = match work_instruction_mode {
@@ -688,6 +693,7 @@ fn new_shell_session(
     let session_id = "shell_default".to_string();
     StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),

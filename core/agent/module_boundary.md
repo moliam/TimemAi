@@ -20,16 +20,23 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   then the native completion trailer, which must stay the LAST sentence of
   the static prompt (the cache planner and request-boundary re-renderers
   recognise a trailer only as a suffix; never insert a custom section into
-  the static prompt after it). The three additional system prompts are
+  the static prompt after it). The additional system prompts are
   NOT part of the static prompt: they open the Resident area as its first
   sections. Render only nonempty slots, each with one `RESIDENT DELTA: <name>`
   heading directly followed by its body. Role markers belong to dynamic deltas.
   `PROMPT_RESIDENT_SLOT_IDS` and `RESIDENT_SLOTS` start in this order:
   `resident_user_prompt` (`set_user_system_prompt`), `resident_team_prompt`
   (`set_team_system_prompt`, Host-projected and never persisted by Core),
-  `resident_team` (roster), `resident_runtime_guidance` (Core guidance from
-  `set_external_reply_guidance`), `resident_work`, `resident_skills`,
-  `resident_work_file`. Position grants no permission to override the base prompt.
+  `resident_team` (roster), `resident_runtime_guidance` (the member's built-in
+  role wording, then Core guidance from `set_external_reply_guidance`),
+  `resident_role_prompt` (`set_role_system_prompt`: the role text given once
+  when the team was built, Host-projected and never persisted by Core; it adds
+  to the role's built-in wording and renders only while the Session holds a
+  role of its own — without one nothing is rendered and `update_session_team`
+  drops the text), `resident_work`, `resident_skills`, `resident_work_file`.
+  All three prompt sources share the 8 KiB validation and blank normalisation
+  of `validate_user_system_prompt`; none merges into or overrides another.
+  Position grants no permission to override the base prompt.
 
 - Both compaction strategies share `CheckpointResidents`. Runtime restatements
   follow the checkpoint, outside shrinkable/exported history. A native record

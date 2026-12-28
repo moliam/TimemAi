@@ -60,6 +60,7 @@ const RESIDENT_NAMES: [&str; crate::PROMPT_RESIDENT_SLOT_IDS.len()] = [
     "team's additional system prompt",
     "team members",
     "runtime's additional system prompt",
+    "role's additional system prompt",
     "project instructions",
     "skills",
     "workfile",

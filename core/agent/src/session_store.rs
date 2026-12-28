@@ -30,6 +30,13 @@ pub struct StoredSession {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_system_prompt: String,
+    /// The role's additional system prompt this Agent was given when its team
+    /// was created (set once at creation, never edited afterwards). A separate
+    /// source from the role's built-in duties: Core renders it after them in
+    /// its own slot, and it is pushed only while the Agent is a confirmed
+    /// member of a valid team.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_system_prompt: String,
     #[serde(default, skip_serializing_if = "ExternalAccessSettings::is_default")]
     pub external_access: ExternalAccessSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2281,6 +2288,7 @@ pub fn new_stored_session(
     let now = now_ms();
     StoredSession {
         user_system_prompt: String::new(),
+        role_system_prompt: String::new(),
         external_access: Default::default(),
         model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),

@@ -72,6 +72,7 @@ fn confirmed_team(state: &AppState, tag: &str) -> (String, String, String) {
                 quality: 0,
                 ..Default::default()
             },
+            prompts: None,
         },
     )
     .unwrap()

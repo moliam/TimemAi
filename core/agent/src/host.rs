@@ -2208,6 +2208,12 @@ pub trait TurnUi {
         None
     }
 
+    /// Latest Host projection of the member's role prompt; consumed at the
+    /// next request boundary like the team prompt. Never starts a turn.
+    fn take_role_system_prompt_update(&mut self) -> Option<String> {
+        None
+    }
+
     fn take_resident_work_refresh(&mut self) -> Option<String> {
         None
     }
