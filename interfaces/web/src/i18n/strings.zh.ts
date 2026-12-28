@@ -192,6 +192,7 @@ export const zh = {
     errorMigrationRequired: "请先确认该团队的成员角色。",
     errorRestoring: "正在恢复工作区，请稍后再试。",
     errorUnconfirmed: "无法确认操作结果。请以当前团队列表为准后再试。",
+    createNote: "团队已预设系统提示词，明确各角色的职责和协作方式。您也可以根据工作内容补充自定义提示词。",
     promptToggle: "提示词",
     promptToggleFor: "{owner}的提示词",
     teamSystemScope: "全队",

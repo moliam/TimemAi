@@ -612,6 +612,32 @@ async function main() {
       // The team toggle sits beside the name; a role's beside its count.
       const beside = await evaluate(`(() => { const r = (sel) => document.querySelector(sel).getBoundingClientRect(); const name = r(${JSON.stringify(create + " .team-create-name input")}); const team = r(${JSON.stringify(toggle("team"))}); return { teamRightOfName: team.left >= name.right - 1, teamSameRow: Math.abs(team.top + team.height / 2 - (name.top + name.height / 2)) < 20, nameRight: name.right, toggleLeft: team.left }; })()`);
       check(beside.teamRightOfName && beside.teamSameRow, "the team toggle sits beside the team name", beside);
+      // One light note is always visible under the title, above the team name,
+      // without opening anything: what the preset prompts are for and that
+      // custom ones can be added. Nothing else is shown by default.
+      const noteSel = `${create} [data-testid='team-create-note']`;
+      // The wording itself is not bound here (a source-string assertion would
+      // only freeze the copy); it is checked once by eye in both languages.
+      check((await count(noteSel)) === 1 && (await text(noteSel)).trim().length > 0, "one note is present by default", await count(noteSel));
+      // The bottom hint of the form stays as it was, apart from the new note.
+      check((await evaluate(`[...document.querySelectorAll(${JSON.stringify(create + " .team-create-hint")})].filter((el) => !el.hasAttribute("data-testid")).length`)) === 1, "the form's own bottom hint is kept", await count(`${create} .team-create-hint`));
+      for (const [w, h, tag] of [[1440, 1000, "desktop"], [320, 480, "320"]]) {
+        await viewport(w, h); await sleep(150);
+        const n = await evaluate(`(() => {
+          const dialog = document.querySelector(${JSON.stringify(create)});
+          const note = dialog.querySelector("[data-testid='team-create-note']");
+          const body = dialog.querySelector(".team-create-body");
+          const title = dialog.querySelector("h2");
+          const name = dialog.querySelector(".team-create-name input");
+          const r = (el) => el.getBoundingClientRect();
+          const nr = r(note), br = r(body), tr = r(title), mr = r(name);
+          const style = getComputedStyle(note);
+          return { belowTitle: nr.top >= tr.bottom, aboveName: nr.bottom <= mr.top, inBody: nr.top >= br.top - 0.5 && nr.bottom <= br.bottom + 0.5, inBodyX: nr.left >= br.left - 0.5 && nr.right <= br.right + 0.5, noOverflowX: note.scrollWidth <= note.clientWidth + 1 && body.scrollWidth <= body.clientWidth + 1, visible: style.visibility === "visible" && style.display !== "none" && nr.height > 0, bodyHeight: Math.round(br.height), nameInDialog: mr.bottom <= r(dialog).bottom };
+        })()`);
+        check(n.visible && n.belowTitle && n.aboveName && n.inBody && n.inBodyX && n.noOverflowX, `${tag}: the note shows under the title and above the name without overflowing`, n);
+        check(n.nameInDialog, `${tag}: the name input stays inside the dialog with the note above it`, n);
+      }
+      await viewport(1440, 1000); await sleep(100);
       // Real layout at 1440 and at 320 (both languages): the name input and
       // its toggle never overlap; in every role row the stepper and its toggle
       // share one line, the toggle never alone at the left edge.

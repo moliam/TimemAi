@@ -369,6 +369,8 @@ export function TeamCreateDialog(props: {
       <button type="button" className="icon-button" title={t("common.close")} aria-label={t("common.close")} disabled={request.busy} onClick={close}><X size={16} /></button>
     </header>
     <div className="team-create-body">
+      {/* Always visible, above the name: what the prompts here are for. */}
+      <p className="team-create-hint" data-testid="team-create-note">{t("teamEdit.createNote")}</p>
       <div className="team-create-name-row">
       <label className="team-create-name" htmlFor={`${titleId}-name`}>
         <span>{t("teamEdit.teamName")}</span>

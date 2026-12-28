@@ -195,6 +195,7 @@ export const en: Strings = {
     errorMigrationRequired: "Confirm this team's roles first.",
     errorRestoring: "The workspace is being restored. Try again shortly.",
     errorUnconfirmed: "The result could not be confirmed. Check the current team list and retry.",
+    createNote: "The team comes with preset system prompts that define each role's duties and how the members work together. You can add your own prompts to fit the work.",
     promptToggle: "Prompts",
     promptToggleFor: "Prompts for {owner}",
     teamSystemScope: "the whole team",

@@ -193,7 +193,11 @@ It may contain:
   the field's panel is open; the Host's own refusals map the same way and open
   the panels whose text will be submitted. A total line appears only while a
   panel is open, text exists, or the total is over. Nothing is trimmed or
-  filtered.
+  filtered. One light note (`team-create-hint`) is always visible at the top
+  of the dialog's body, above the team name and without opening anything: the
+  team comes with preset system prompts naming each role's duties and how the
+  members work together, and custom prompts can be added for the work. It is
+  the body's first paragraph, not a section, and scrolls with the body.
 - `session_team_roles_confirm.tsx` is the mandatory confirmation of a pre-roles
   team: a role select per member, the Host's `lead_session_id` preselected as admin,
   exactly one admin, preview names from the Host literals in `i18n/team_role_names.ts`
