@@ -132,6 +132,10 @@ pub(super) struct TestHooks {
     /// Holds the next in-place restore after its reap, before its first
     /// attempt: where a test interleaves a removal or a re-save.
     pub(super) before_restore: Option<tokio::sync::mpsc::Receiver<()>>,
+    /// How many tasks waited at their registration gate: a test's bounded
+    /// signal that the task is alive behind the gate, having peeked at a
+    /// stream that has not ended.
+    pub(super) gate_waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl Runtime {
@@ -149,6 +153,26 @@ impl Runtime {
             .lock()
             .ok()
             .and_then(|mut hooks| hooks.before_restore.take())
+    }
+
+    /// Count one task that waited at its registration gate (tests only).
+    #[cfg(test)]
+    pub(super) fn note_gate_wait(&self) {
+        self.test_hooks.lock().ok().inspect(|hooks| {
+            hooks
+                .gate_waiters
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    /// How many tasks have waited at their registration gate so far.
+    #[cfg(test)]
+    pub(super) fn gate_waiters(&self) -> usize {
+        self.test_hooks.lock().ok().map_or(0, |hooks| {
+            hooks
+                .gate_waiters
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 
     pub(super) fn clear(&self) {
@@ -386,7 +410,13 @@ impl Runtime {
         let Some(session) = sessions.get(&key.session) else {
             return false;
         };
-        if !saved_binding_matches(session, &key.profile, app_id)
+        // A frozen member (archived, or marked by an archive that is still
+        // committing) is offered no replacement either: its saved reconnect
+        // intent is not a licence to start a listener it may not use. The
+        // same check guards the spawn and the ready re-check of a restore,
+        // so a freeze that lands between them refuses the second one too.
+        if frozen_failure(session).is_some()
+            || !saved_binding_matches(session, &key.profile, app_id)
             || !session.external_access.reconnect_requested(&key.profile)
         {
             return false;
@@ -1484,6 +1514,13 @@ async fn activate(
         let Some(session) = sessions.get(id) else {
             return Err("external_access_conflict");
         };
+        // A frozen Agent (archived, or a team awaiting confirmation) gets no
+        // new listener: its rows already refuse every input, and a child
+        // started here would only be killed at its adoption. Read under the
+        // lock the spawn already holds.
+        if frozen_failure(session).is_some() {
+            return Err("external_access_conflict");
+        }
         if !saved_binding_matches(session, profile, app_id) {
             return Err("external_access_conflict");
         }
@@ -1546,11 +1583,17 @@ fn adopt(
         .external_access
         .locked()
         .ok_or("external_access_unavailable")?;
+    // The frozen check closes the window between a manifest edit that marks
+    // the row (phase 2 of its commit) and the archive's own gate: a child
+    // whose ready marker lands in between is refused here, not adopted.
     let refused = if *live_epoch != epoch
         || table.deleting.contains(id)
         || !sessions
             .get(id)
             .is_some_and(|session| saved_binding_matches(session, profile, app_id))
+        || sessions
+            .get(id)
+            .is_some_and(|session| frozen_failure(session).is_some())
     {
         Some("external_access_conflict")
     } else {
@@ -1570,11 +1613,29 @@ fn adopt(
     // never adopted: no row, no projection, no reconnect intent. Its link
     // is dropped outside the locks (which kills the process group) and the
     // start is reported as an exit, so the caller records the failure and
-    // answers `feishu_running: false`, in step with the projection.
+    // answers `feishu_running: false`, in step with the projection. Two
+    // verdicts, read under the table lock: the child's exit, and the
+    // task's own end-of-stream peek (the stream may end while the process
+    // is still alive).
     if !link.is_running() {
         drop((table, sessions, live_epoch));
         drop(link);
         return Err("feishu_gateway_exited");
+    }
+    // The registration gate is claimed before the row is inserted, under
+    // the table lock: the task reads its first business event only once
+    // its binding exists, and an event the child delivered right after its
+    // ready marker waited instead of being refused as "not a binding" and
+    // dropped. The claim arbitrates with the task's own end-of-stream peek
+    // on one atomic: if the stream ended meanwhile the claim sees the ENDED
+    // marker and refuses here, with the link still in hand. Nothing is
+    // published and no row remains; the task is woken only after the row is
+    // in the table (`release`), so no path — reply or reaction, which do
+    // not wait for this lock — serves before the binding exists.
+    if let Err(reason) = link.claim() {
+        drop((table, sessions, live_epoch));
+        drop(link);
+        return Err(reason);
     }
     table.bindings.insert(
         key.clone(),
@@ -1584,6 +1645,16 @@ fn adopt(
             link: Some(link),
         },
     );
+    // Wake the task now that its row exists (still under the table lock,
+    // before the projection: the first event may be served right away and
+    // finds the binding, not a refusal). The row just inserted carries the
+    // link by construction.
+    table
+        .bindings
+        .get_mut(key)
+        .and_then(|binding| binding.link.as_mut())
+        .expect("the binding just inserted carries its link")
+        .release();
     table.failures.remove(key);
     project_input(state, session, &table, epoch);
     drop(table);
@@ -2420,7 +2491,11 @@ pub(super) mod test_api {
 
     /// Insert a binding with a live connection for `(id, profile)` under
     /// the given App ID and epoch; returns its child pid. The task serves
-    /// for real: when its child ends, it retires the row itself.
+    /// for real: when its child ends, it retires the row itself. This is
+    /// the adoption done by hand (no manifest checks), through
+    /// `insert_binding`, so it claims and releases the registration gate
+    /// the way `adopt` does — a test that wants a link held but never
+    /// registered uses `live_link` and keeps it.
     #[cfg(unix)]
     pub(in crate::server) fn insert_live_binding(
         state: &AppState,
@@ -2431,8 +2506,10 @@ pub(super) mod test_api {
         link: feishu_link::Link,
     ) -> u32 {
         let pid = link.pid_for_test();
-        state.external_access.locked().unwrap().bindings.insert(
-            Key::new(id, profile),
+        let key = Key::new(id, profile);
+        insert_binding(
+            state,
+            key,
             Binding {
                 app_id: app_id.to_owned(),
                 epoch,
@@ -2601,14 +2678,32 @@ pub(super) mod test_api {
         let _ = epoch;
     }
 
-    /// Land a started link in the table directly, as a test fixture.
+    /// Land a started link in the table directly, as a test fixture:
+    /// insert a binding by hand. A binding that carries a live link is the
+    /// adoption done by hand, so — under the same table lock — it claims the
+    /// registration gate, inserts, then releases the task, the way `adopt`
+    /// does; a stub link has no gate and nothing changes for it. A test that
+    /// wants a live link held but never registered keeps it and never
+    /// inserts it.
     pub(in crate::server) fn insert_binding(state: &AppState, key: Key, binding: Binding) {
-        state
-            .external_access
-            .locked()
-            .unwrap()
-            .bindings
-            .insert(key, binding);
+        let mut table = state.external_access.locked().unwrap();
+        // Claim before the insert, so a refused claim leaves no row behind;
+        // release after it, so the task never serves before its row exists.
+        if let Some(link) = binding.link.as_ref() {
+            if link.claim().is_err() {
+                panic!("the fixture link's stream ended before insertion");
+            }
+        }
+        let had_link = binding.link.is_some();
+        table.bindings.insert(key.clone(), binding);
+        if had_link {
+            table
+                .bindings
+                .get_mut(&key)
+                .and_then(|binding| binding.link.as_mut())
+                .expect("the binding just inserted carries its link")
+                .release();
+        }
     }
 
     /// The consumer pid of the live link under `key`.
@@ -2686,6 +2781,13 @@ pub(super) mod test_api {
             .test_hooks
             .lock()
             .is_ok_and(|hooks| hooks.before_restore.is_none())
+    }
+
+    /// How many connection tasks have waited at their registration gate so
+    /// far (a started link whose task peeked at an open stream and waits
+    /// for its adoption).
+    pub(in crate::server) fn gate_waiters(state: &AppState) -> usize {
+        state.external_access.gate_waiters()
     }
 
     /// Hold the next start right before its child is spawned; returns the

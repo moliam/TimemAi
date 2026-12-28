@@ -114,6 +114,89 @@ async fn the_sender_name_comes_from_the_verified_identity_not_from_the_event() {
     assert!(!text.contains("Mallory"), "{text}");
 }
 
+/// The ready marker is not a registration. A consumer that delivered a
+/// business event (here: a normal message and, right behind it, the
+/// `/outputs` diagnostic) between its ready marker and its adoption waits
+/// at the registration gate: the event is seen (the task's one peek found
+/// bytes) but nothing is consumed — no admission, no reaction, no reply,
+/// not even the local command — until the row that admits it exists. The
+/// same event is then served exactly once, not dropped as "not a binding"
+/// and not served twice.
+#[tokio::test]
+async fn an_event_delivered_before_the_adoption_waits_and_is_then_served_once() {
+    let cli = FakeCli::install();
+    let mut state = tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log = RuntimeLog::with_path_and_limit(log_path, 64 * 1024);
+    let id = tests::register_real_worker(&state, "LINK_PRE_ADOPT_EVENT");
+    let epoch = *state.mem_epoch.read().unwrap();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.get_mut(&id).unwrap().external_access =
+            ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
+                profile: "team-a".into(),
+                app_id: Some("cli_a".into()),
+            }])
+            .unwrap();
+    }
+    // The events are on the stream before the consumer even starts: it
+    // prints its ready marker and has them waiting at once.
+    cli.push_event(&question("om_e1", "which files are there"));
+    cli.push_event(&question("om_o1", "/outputs"));
+    // The baseline is read before the start: the task is spawned by it and
+    // may reach its gate before `live_link` returns.
+    let waiters = test_api::gate_waiters(&state);
+    let link = test_api::live_link(&state, &id, "team-a", "cli_a", epoch).await;
+    // The bounded signal: the task peeked at the open stream and waits.
+    until(|| test_api::gate_waiters(&state) > waiters).await;
+    // Nothing is consumed while the link is not adopted. The wait is a
+    // stability check, not the proof: the proof is that the same events are
+    // served after the adoption (so they were neither consumed nor lost).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        api::admitted(&state, &id).is_empty(),
+        "no request before the adoption"
+    );
+    assert!(
+        cli.reactions().is_empty(),
+        "no reaction before the adoption"
+    );
+    assert!(cli.replies().is_empty(), "no reply before the adoption");
+    // The real production adoption, the way `activate` runs it after its
+    // start: is_running, claim, insert, release, project.
+    test_api::adopt(&state, &id, "team-a", "cli_a", "cli_a", epoch, link)
+        .expect("the adoption lands");
+    let (_key, text, _files) = first_admission(&state, &id).await;
+    assert!(text.ends_with("which files are there"), "{text}");
+    until(|| {
+        cli.replies()
+            .iter()
+            .any(|(_, t)| t.contains("不提供 /outputs"))
+            && !cli.reactions().is_empty()
+    })
+    .await;
+    // Exactly one admission of that message, and one reaction for it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let admitted: Vec<String> = api::admitted(&state, &id)
+        .into_iter()
+        .map(|(_, text, _)| text)
+        .collect();
+    assert_eq!(
+        admitted.len(),
+        1,
+        "the event waiting before the adoption was served once: {admitted:?}"
+    );
+    assert_eq!(cli.reactions().len(), 1, "{:?}", cli.reactions());
+    assert_eq!(
+        cli.replies()
+            .iter()
+            .filter(|(_, t)| t.contains("不提供 /outputs"))
+            .count(),
+        1,
+        "the diagnostic command was answered once"
+    );
+}
+
 #[tokio::test]
 async fn a_text_event_is_admitted_and_its_replies_reach_the_message_once_per_seq() {
     let (cli, state, id, _epoch) = connected("LINK_TEXT").await;

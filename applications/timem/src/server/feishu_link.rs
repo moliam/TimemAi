@@ -174,13 +174,70 @@ pub(super) struct Link {
     /// Identifies this connection among the ones that held the same key, so
     /// a late exit never retires a newer connection's row.
     id: u64,
+    /// The registration gate, as one atomic the task and the adoption both
+    /// arbitrate on: `WAITING` until the adoption opens it or the task
+    /// observes the child's stream ended, whichever comes first.
+    ///
+    /// - the adoption, under the table lock, moves WAITING → OPENED and
+    ///   only then projects; finding ENDED, it refuses as
+    ///   `feishu_gateway_exited` and projects nothing;
+    /// - the task, seeing EOF, moves WAITING → ENDED and ends without
+    ///   reading; finding OPENED, it keeps serving and `run_loop` retires
+    ///   the row through the normal exit path.
+    ///
+    /// So a dead-before-adoption stream is never adopted, and an adopted
+    /// stream that ends right after is retired like any other exit — never
+    /// a dead row behind a success projection. A link dropped unopened (a
+    /// refused adoption) aborts its task and kills the child as every
+    /// dropped link does; no event is consumed while the binding cannot
+    /// admit it, and none is lost to a dedup mark made before the gate.
+    gate: Arc<AtomicU64>,
+    /// Wakes the task once the gate is open.
+    registered: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// The gate's states (see `Link::gate`).
+const GATE_WAITING: u64 = 0;
+const GATE_ENDED: u64 = 1;
+const GATE_OPENED: u64 = 2;
+
 impl Link {
-    /// Authoritative: the task is still serving, and the child it reads
-    /// has not exited.
+    /// Claim the registration gate from the adoption, which holds the
+    /// table lock: `Ok` when the gate was waiting and is now claimed — the
+    /// binding may be inserted and projected — and also when it was already
+    /// open (a fixture link that never had a gate; nothing to do). `Err`
+    /// when the task already saw the stream end: the adoption must refuse
+    /// and publish nothing. Claiming only flips the atomic: the task is
+    /// woken by `release` once the row is in the table, so it never serves
+    /// before the binding that admits its events exists, and a claim that
+    /// is not followed through (the link dropped) wakes nothing.
+    pub(super) fn claim(&self) -> Result<(), &'static str> {
+        match self.gate.compare_exchange(
+            GATE_WAITING,
+            GATE_OPENED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            // Already open (a stub that never waited): the same success.
+            Err(GATE_OPENED) => Ok(()),
+            Err(_) => Err("feishu_gateway_exited"),
+        }
+    }
+
+    /// Wake the task whose gate was claimed: called after the binding is in
+    /// the table. Idempotent (the sender is taken).
+    pub(super) fn release(&mut self) {
+        if let Some(open) = self.registered.take() {
+            let _ = open.send(());
+        }
+    }
+
+    /// Authoritative: the task is still serving, the child it reads has not
+    /// exited, and its stream is not one the task saw ended before the gate.
     pub(super) fn is_running(&self) -> bool {
         !self.handle.is_finished()
+            && self.gate.load(Ordering::Acquire) != GATE_ENDED
             && self
                 .child
                 .lock()
@@ -215,6 +272,8 @@ impl Link {
             child: Arc::new(Mutex::new(child)),
             handle,
             id: NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed),
+            gate: Arc::new(AtomicU64::new(GATE_OPENED)),
+            registered: None,
         }
     }
 
@@ -389,7 +448,14 @@ pub(super) async fn start(
     let reactions = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_REACTIONS));
     let (reaction_queue, reaction_rx) =
         mpsc::channel::<(String, tokio::sync::OwnedSemaphorePermit)>(MAX_PENDING_REACTIONS);
+    // The registration gate: the task waits for it before its first read,
+    // so an event the child delivers right after its ready marker is served
+    // only once the binding can admit it (never refused and silently
+    // dropped as "not a binding"). Dropped unopened, it ends the task.
+    let (registered, registered_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(AtomicU64::new(GATE_WAITING));
     let job = Job {
+        gate: Arc::clone(&gate),
         state: state.clone(),
         key: Key::new(session, &verified.profile),
         app_id: app_id.to_owned(),
@@ -407,12 +473,18 @@ pub(super) async fn start(
         replies,
         reactions,
         reaction_queue,
-        stdout: Some(stdout),
+        stdout: Some(BufReader::with_capacity(MAX_LINE, stdout)),
         stderr: Some(stderr),
         _stdin: stdin,
     };
-    let handle = tokio::spawn(job.run(queue, reaction_rx));
-    Ok(Link { child, handle, id })
+    let handle = tokio::spawn(job.run(registered_rx, queue, reaction_rx));
+    Ok(Link {
+        child,
+        handle,
+        id,
+        gate,
+        registered: Some(registered),
+    })
 }
 
 /// One short-lived reply: the Feishu message it answers, the stable
@@ -618,6 +690,8 @@ struct Waiter {
 /// What one task owns. Nothing here is a borrow into the binding table.
 struct Job {
     state: AppState,
+    /// Shared with the task's `Link` (see `Link::gate`).
+    gate: Arc<AtomicU64>,
     key: Key,
     app_id: String,
     scope: String,
@@ -640,7 +714,11 @@ struct Job {
     /// Reactions ready to run: the permit travels with the id, so the
     /// channel never holds more than the slot count.
     reaction_queue: mpsc::Sender<(String, tokio::sync::OwnedSemaphorePermit)>,
-    stdout: Option<tokio::process::ChildStdout>,
+    /// The child's stdout, buffered from the start: the registration gate
+    /// peeks at it (`fill_buf`, never consuming), and `run_loop` then reads
+    /// from the same reader, so a line delivered before the gate is served
+    /// whole after it.
+    stdout: Option<BufReader<tokio::process::ChildStdout>>,
     stderr: Option<BufReader<tokio::process::ChildStderr>>,
     /// Held open for the task's life: closing it is how lark-cli is told to
     /// end (the Host kills the process group instead, so this only matters
@@ -648,7 +726,39 @@ struct Job {
     _stdin: tokio::process::ChildStdin,
 }
 
+/// What the task sees when it peeks at the child's stream without reading.
+#[derive(Clone, Copy)]
+enum StreamPeek {
+    /// The stream is open: bytes are waiting (left in the buffer for after
+    /// the gate) or none have arrived yet (`fill_buf` does not tell which).
+    Open,
+    /// EOF or a read failure: the stream has ended.
+    Ended,
+}
+
 impl Job {
+    /// Peek at the child's stdout without consuming it: `fill_buf` returns
+    /// the buffered slice without advancing the reader, so a line already
+    /// delivered stays there for `run_loop`. Empty means EOF; an error means
+    /// the stream cannot be read. Under the gate only; after it, `run_loop`
+    /// owns the reader.
+    async fn stdout_peek(&mut self) -> StreamPeek {
+        let Some(stdout) = self.stdout.as_mut() else {
+            return StreamPeek::Ended;
+        };
+        let peeked = stdout.fill_buf().await;
+        // Empty means EOF; an error means the stream cannot be read.
+        let ended = match &peeked {
+            Ok(buf) => buf.is_empty(),
+            Err(_) => true,
+        };
+        if ended {
+            StreamPeek::Ended
+        } else {
+            StreamPeek::Open
+        }
+    }
+
     fn stopped(&self) -> bool {
         !self
             .child
@@ -689,9 +799,64 @@ impl Job {
     /// The task: the reply worker beside the event loop, then the exit path.
     async fn run(
         mut self,
+        registered: tokio::sync::oneshot::Receiver<()>,
         queue: mpsc::Receiver<ReplyJob>,
         reaction_queue: mpsc::Receiver<(String, tokio::sync::OwnedSemaphorePermit)>,
     ) {
+        // The registration gate comes first: no business event is consumed,
+        // and no reply worker starts, until the binding is in the table. A
+        // refused adoption drops the link, which aborts this task and kills
+        // the child (the reason is reported by the adoption, not here). It
+        // peeks at the child's stream once, without reading: an end seen
+        // there (EOF, or a read failure) is recorded so the adoption refuses
+        // a consumer whose stream ended before it — the process may still be
+        // alive — and the task ends without reading. Data that is already
+        // waiting stays in the reader's buffer, untouched, for after the gate.
+        // One peek, not a poll: `fill_buf` returns the same waiting bytes
+        // until they are consumed, so a loop around it would spin. A stream
+        // with nothing waiting yet is watched only through the gate; one
+        // that ends after this peek is caught by `run_loop` as before.
+        // Both arms end in the same verdict — the wake-up's result — and
+        // each awaits the receiver at most once. The peek arm arbitrates
+        // with the adoption on one atomic when the stream ended: a gate
+        // still waiting is ended here, and this start never became a
+        // connection (the adoption, if it is still in flight, refuses on the
+        // ENDED marker) — return. A gate already claimed (OPENED) means the
+        // stream ended after a successful claim: the row may not be in the
+        // table yet, so this task still waits for its wake-up, and
+        // `run_loop` then retires the row it finds. A closed gate (the link
+        // dropped, `registered` failed) is the refusal itself.
+        let mut registered = registered;
+        let opened = tokio::select! {
+            opened = &mut registered => opened,
+            peeked = self.stdout_peek() => {
+                if matches!(peeked, StreamPeek::Ended)
+                    && self
+                        .gate
+                        .compare_exchange(
+                            GATE_WAITING,
+                            GATE_ENDED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    return;
+                }
+                // The stream is open (or ended after a claim): the task now
+                // waits for its wake-up alone. Tests read this as the
+                // bounded proof that bytes were seen and nothing consumed.
+                #[cfg(test)]
+                self.state.external_access.note_gate_wait();
+                registered.await
+            }
+        };
+        // Whether the gate woke this task first or the stream ended after a
+        // claim, the row is in the table from here on: nothing is served
+        // before the wake-up that follows the insert.
+        if opened.is_err() {
+            return;
+        }
         // The reply worker runs inline beside the event loop, as a future
         // of this same task: there is no spawned handle to detach. Whichever
         // side ends first drops the other (a dropped future never resumes),
@@ -920,7 +1085,8 @@ impl Job {
             // live. The new one is what the task serves from now on.
             *old = child;
         }
-        self.stdout = Some(stdout);
+        // Buffered like the first child's, for the same reader contract.
+        self.stdout = Some(BufReader::with_capacity(MAX_LINE, stdout));
         self.stderr = Some(stderr);
         self._stdin = stdin;
         Ok(())
@@ -932,9 +1098,9 @@ impl Job {
         waiting: &mut Vec<Waiter>,
     ) -> Duration {
         let since = Instant::now();
-        let stdout = self.stdout.take().expect("stdout is taken once");
+        // Buffered since `start`, so what the gate's peek left stays here.
+        let mut stdout = self.stdout.take().expect("stdout is taken once");
         let mut stderr = BufReader::new(self.stderr.take().expect("stderr is taken once"));
-        let mut stdout = BufReader::with_capacity(MAX_LINE, stdout);
         // Drain stderr so the child never blocks on it, with a fixed buffer:
         // its content is the CLI's diagnostics, not protocol, and is never
         // kept. A line past MAX_LINE (or a read error) ends the drain; the

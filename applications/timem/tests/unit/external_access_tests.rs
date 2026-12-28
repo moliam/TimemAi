@@ -685,7 +685,8 @@ async fn recovery_ticket_is_bound_to_the_claimed_plan_and_rows_stay_retryable() 
     ));
     // A row whose child is running is no longer offered, so it cannot be
     // started twice from a fresh claim.
-    state.external_access.locked().unwrap().bindings.insert(
+    test_api::insert_binding(
+        &state,
         Key::new("session-0", "team-a"),
         Binding {
             app_id: "cli_a".into(),
@@ -1230,12 +1231,8 @@ async fn an_exited_connection_keeps_its_row_and_admits_nothing() {
     // consumer, so the binding is running and admits by its key.
     let link = test_api::live_link(&state, "session-0", "team-a", "cli_a", epoch).await;
     let (key, binding) = stored_binding("session-0", "team-a", "cli_a", epoch, Some(link));
-    state
-        .external_access
-        .locked()
-        .unwrap()
-        .bindings
-        .insert(key, binding);
+    // The adoption by hand (opens the registration gate under the lock).
+    test_api::insert_binding(&state, key, binding);
     let key = Key::new("session-0", "team-a");
     assert!(state.external_access.allows_key(&key, epoch));
     assert!(state
@@ -2733,6 +2730,158 @@ async fn a_stream_that_ends_after_ready_retires_the_listener_and_keeps_the_other
     assert!(!state
         .external_access
         .running_binding("session-0", "team-b", epoch));
+}
+
+/// The archive's own window: a manifest edit marks the row frozen (phase 2 of
+/// its commit) and only then does the archive close the gate (`deleting`).
+/// A child whose start or ready marker lands in between is refused at both
+/// the start and the adoption — the row already refuses every input, so a
+/// listener adopted here could only be killed right after, or worse, serve.
+/// Nothing is published and no row remains.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_frozen_row_refuses_the_start_the_spawn_and_the_adoption_before_its_gate_closes() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |_| saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]),
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    // team-a is live first, so the Agent has something to lose.
+    connect(&state, "session-0", "team-a", "cli_a").await;
+    let before = projection_of(&state, "session-0");
+    let baseline = state.semantic_delivery.baseline();
+    // Every count below is relative: team-a's own consumer is already one.
+    let consumers = consume_children(&cli);
+    assert_eq!(consumers, 1, "team-a's consumer is the only one so far");
+    // The manifest has marked the row frozen; the archive's gate is not
+    // closed yet (this is the window between the two).
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session-0").unwrap();
+        session.archived = true;
+        session.input_blocked_reason = Some("archived");
+    }
+    assert!(
+        !state.external_access.is_deleting("session-0"),
+        "the fixture is before the archive's gate"
+    );
+    // A start of team-b through the real start path is refused before any
+    // child is spawned.
+    let started = activate(&state, "session-0", epoch, "team-b", "cli_b", None).await;
+    // The start's own first check names the frozen reason; either way no
+    // child is spawned for a frozen row.
+    assert!(
+        matches!(started, Err("archived") | Err("external_access_conflict")),
+        "a frozen row starts no listener: {started:?}"
+    );
+    assert!(
+        test_api::binding_pid(&state, &Key::new("session-0", "team-b")).is_none(),
+        "no child was left behind"
+    );
+    assert_eq!(
+        consume_children(&cli),
+        consumers,
+        "the first check spawned nothing"
+    );
+    // The row thaws, a start passes its first check and is held right
+    // before its spawn; the freeze lands meanwhile, and the guard under the
+    // locks is what refuses it — no child is created at all.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session-0").unwrap();
+        session.input_blocked_reason = None;
+        session.archived = false;
+    }
+    let release = test_api::pause_before_spawn(&state);
+    let start = tokio::spawn({
+        let state = state.clone();
+        async move { activate(&state, "session-0", epoch, "team-b", "cli_b", None).await }
+    });
+    let held = Instant::now() + std::time::Duration::from_secs(10);
+    while !test_api::start_is_paused(&state) && Instant::now() < held {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        test_api::start_is_paused(&state),
+        "the start reached its pause"
+    );
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session-0").unwrap();
+        session.input_blocked_reason = Some("archived");
+        session.archived = true;
+    }
+    release.send(()).await.unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), start)
+        .await
+        .expect("the refused start finishes")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Err("external_access_conflict"),
+        "the spawn guard refuses a row frozen after the first check"
+    );
+    assert_eq!(
+        consume_children(&cli),
+        consumers,
+        "the guard spawned nothing"
+    );
+    assert!(
+        test_api::binding_pid(&state, &Key::new("session-0", "team-b")).is_none(),
+        "the guard left no child behind"
+    );
+    assert!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-b", epoch)
+            .is_none(),
+        "a refusal before the spawn records no failure"
+    );
+    // A child that was already started before the row froze (its ready
+    // marker landed in the window) is refused at the adoption as well.
+    let link = test_api::live_link(&state, "session-0", "team-b", "cli_b", epoch).await;
+    let pid = link.pid_for_test();
+    let adopted = test_api::adopt(&state, "session-0", "team-b", "cli_b", "cli_b", epoch, link);
+    assert_eq!(
+        adopted,
+        Err("external_access_conflict"),
+        "a frozen row adopts no listener"
+    );
+    // The kill follows the drop; wait for the exit, bounded, instead of
+    // reading /proc once.
+    {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!alive(pid), "the refused child is killed with its link");
+    }
+    assert!(
+        !state
+            .external_access
+            .running_binding("session-0", "team-b", epoch),
+        "no running binding remains"
+    );
+    assert!(
+        state
+            .external_access
+            .binding_failure("session-0", "team-b", epoch)
+            .is_none(),
+        "the adoption records nothing itself"
+    );
+    assert_eq!(
+        projection_of(&state, "session-0"),
+        before,
+        "the projection is untouched"
+    );
+    assert_eq!(
+        state.semantic_delivery.baseline(),
+        baseline,
+        "no event was published"
+    );
 }
 
 #[cfg(unix)]
