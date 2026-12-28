@@ -47,15 +47,24 @@ export function isSystemTriggeredUserEntry(entry: WebTurnUserEntry): boolean {
   return systemEntryKind(entry) !== null;
 }
 
-/** Mail that arrives while a human-requested Turn is running belongs to the
- * work stream (next to the supplements it answers with), not to the user
- * bubble. A Turn started by the mail itself has no stream position before the
- * work, so there it stays the opening entry of the bubble. */
+/** The direction of a mail entry: mail the Agent itself sent, or mail it
+ * received (a delivery, a receipt or a status line). */
+export function isOutgoingMailEntry(entry: WebTurnUserEntry): boolean {
+  return entry.kind === "mailbox_out" || entry.kind === "mailbox_out_status";
+}
+
+/** Mail rendered in the work stream, not in the user bubble. Mail the Agent
+ * sent is its own act, never user input, so it always sits in the work
+ * stream next to the work that sent it. Mail it received while a
+ * human-requested Turn was running sits there too (next to the supplements
+ * it answers with); a Turn the mail itself started keeps it as the opening
+ * entry of the bubble, in the user's place. */
 export function isStreamMailEntry(
   entry: WebTurnUserEntry,
   turn: Pick<WebTurn, "user_entries">,
 ): boolean {
   if (systemEntryKind(entry) !== "mailbox") return false;
+  if (isOutgoingMailEntry(entry)) return true;
   return turn.user_entries.some(
     (other) =>
       other !== entry &&

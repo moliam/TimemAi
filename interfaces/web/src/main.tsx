@@ -32,7 +32,7 @@ import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
 import { CollapsibleSystemEntryText } from "./collapsible_system_entry";
 import { formatUserEntryTime } from "./user_entry_time";
-import { isStreamMailEntry, isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
+import { isOutgoingMailEntry, isStreamMailEntry, isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
 import {
   AssistantRuntimeProvider,
   ThreadMessageLike,
@@ -5479,8 +5479,29 @@ function TimemApp() {
           )}
         </div>
         <div className="session-group-list" id={listId} hidden={collapsed}>
-          <TeamBranches rows={shown.length + (!collapsed && canFold ? 1 : 0)} />
-          {renderSessionRows(shown)}
+          {/* The stroke maps one equal grid track per active row (plus the
+              fold), so only those rows live in the grid; the archived
+              disclosure follows it at the same visual level. */}
+          <div className="session-group-tracks">
+            <TeamBranches rows={shown.length + (!collapsed && canFold ? 1 : 0)} />
+            {renderSessionRows(shown)}
+            {!collapsed && canFold && (
+              <button
+                type="button"
+                className="session-team-more"
+                aria-expanded={expanded}
+                title={expanded ? t("sessions.teamLessTitle", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : undefined}
+                onClick={() => setExpandedTeamIds((current) => {
+                  const next = new Set(current);
+                  if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
+                  return next;
+                })}
+              >
+                {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+                {expanded ? t("sessions.teamLess", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : t("sessions.teamMore", { count: hidden })}
+              </button>
+            )}
+          </div>
           {!collapsed && archivedMembers.length > 0 && <details className="session-team-archived" data-testid="session-team-archived"
             open={archivedOpen} onToggle={(event) => {
               // React 事件池已释放后 currentTarget 为 null：必须在 updater 外同步读取。
@@ -5494,22 +5515,6 @@ function TimemApp() {
             <summary>{t("teamEdit.archivedMembers", { count: archivedMembers.length })}</summary>
             {renderSessionRows(archivedMembers)}
           </details>}
-          {!collapsed && canFold && (
-            <button
-              type="button"
-              className="session-team-more"
-              aria-expanded={expanded}
-              title={expanded ? t("sessions.teamLessTitle", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : undefined}
-              onClick={() => setExpandedTeamIds((current) => {
-                const next = new Set(current);
-                if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
-                return next;
-              })}
-            >
-              {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
-              {expanded ? t("sessions.teamLess", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : t("sessions.teamMore", { count: hidden })}
-            </button>
-          )}
         </div>
       </section>
     );
@@ -17688,9 +17693,11 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
     return <ModelServiceIssueNotice activity={activity} />;
   if (activity.kind === "user_supplement")
     return (
-      <div className="turn-work-item user-supplement">
+      <div className={`turn-work-item user-supplement${activity.userEntry && isOutgoingMailEntry(activity.userEntry) ? " mail-out" : ""}`}>
         <span className="activity-mark" aria-hidden="true">
-          <User size={13} strokeWidth={1.8} />
+          {activity.userEntry && isOutgoingMailEntry(activity.userEntry)
+            ? <Send size={13} strokeWidth={1.8} />
+            : <User size={13} strokeWidth={1.8} />}
         </span>
         <div className="user-supplement-line">
           {activity.userEntry ? (
@@ -23592,7 +23599,7 @@ function MailPartyLine({ label, prefix, children }: { label: string; prefix?: Re
 function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   // Historical turns can stay memoized across a language change.
   useT();
-  const outgoing = entry.kind === "mailbox_out" || entry.kind === "mailbox_out_status";
+  const outgoing = isOutgoingMailEntry(entry);
   const card = entry.mail_card?.version === 1 && entry.mail_card.direction === (outgoing ? "out" : "in")
     ? entry.mail_card : undefined;
   const mail = outgoing ? { sender: "", body: entry.kind === "mailbox_out" && card ? entry.text : "" }
@@ -23601,7 +23608,7 @@ function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   const glyph = <Glyph className="mailbox-entry-glyph" size={12} strokeWidth={2} aria-hidden="true" />;
   if (!mail) {
     return (
-      <div className="mailbox-entry-head">
+      <div className={`mailbox-entry-head mail-notice ${outgoing ? "out" : "in"}`} data-testid="mail-card" data-direction={outgoing ? "out" : "in"}>
         {glyph}<span>{entry.text.replace(/^\[mailbox\]\s*/, "")}</span>
       </div>
     );
@@ -23609,8 +23616,11 @@ function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   // Only Host evidence can identify recipients. Never join historical mail
   // against a mutable roster or interpret mentions as delivery outcomes.
   const sender = card?.sender ?? { id: mail.sender };
+  // The card carries its direction: its colors, type and alignment are the
+  // card's own, the same in the work stream and in the bubble, never the
+  // container's.
   return (
-    <div className="mail-card">
+    <div className={`mail-card ${outgoing ? "out" : "in"}`} data-testid="mail-card" data-direction={outgoing ? "out" : "in"}>
       <dl>
         {!outgoing && (
           <MailPartyLine prefix={glyph} label={t("mailbox.cardSender")}>

@@ -1,13 +1,14 @@
-// Sidebar notices as centered dialogs, against the built dist and an
-// in-process scripted Host (the Host's own rename/team validation is covered
-// by the Rust Host tests).
+// The team creation dialog closes only on the Host's typed result of ITS
+// command, against the built dist and an in-process scripted Host (the
+// Host's own creation is covered by the real-Host team scripts).
 //
-// First Agent: after the Host confirms a NEW team this client created, a
-//    centered notice offers its first Agent: "create" opens the existing
-//    dialog with the team preselected; "later"/X/Escape create nothing; it
-//    does not return after a reload or a reconnect; it never covers another
-//    modal (the mandatory lead choice); a refused team creation or a team
-//    list that arrives for another reason never opens it.
+// Typed-result isolation: an `accepted` ACK alone, the team's projection
+//    (a member Session and a group list) without the result, or another
+//    request's `session_group_created` never close the dialog, enter an
+//    Agent or move the focus; only this request's result does (the admin
+//    it names is entered and the header names the team); a reload does not
+//    replay the command; a refusal keeps the dialog and the draft and names
+//    the reason; a result that never comes is reported, not guessed.
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
@@ -74,12 +75,17 @@ async function startHost() {
   let hellos = 0;
   const names = new Map([["s-a", "Alice"], ["s-b", "Bob"], ["s-c", "Carol"]]);
   const ordinals = new Map([["s-a", 0], ["s-b", 1], ["s-c", 2]]);
+  // The Session projections as the Host published them (a member keeps its
+  // team across a reload).
+  const published = new Map();
   const groups = new Map();
-  // Scripted knobs for the scenarios: which rename to refuse and why, and
-  // whether a team creation is refused.
-  const scripted = { refuseRename: new Map(), refuseTeam: false, dropTeams: false };
-  const project = (group) => ({ id: group.id, name: group.name, has_system_prompt: false, needs_lead: group.needs_lead === true });
+  // How the scripted Host answers the next creation. `ok` is the real v2
+  // sequence: ACK, the admin's Session, the group list, then the typed
+  // result. The others stop short or answer for someone else.
+  const scripted = { refuseRename: new Map(), create: "ok" };
+  const project = (group) => ({ id: group.id, name: group.name, version: 2, lead_session_id: group.admin, members: [{ session_id: group.admin, display_name: group.admin_name, role: "admin", index: 1 }] });
   const broadcasts = [];
+  const results = [];
   const broadcast = (event) => {
     const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
     broadcasts.push({ seq: eventSeq, type: event.type, peers: peers.size, names: event.groups?.map((g) => g.name) });
@@ -110,12 +116,35 @@ async function startHost() {
         reply({ type: "command_ack", command_id: command.command_id, status: "accepted" });
         broadcast({ type: "session_renamed", session_id: command.session_id, display_name: command.display_name });
       } else if (command.type === "session_group_create") {
-        if (scripted.refuseTeam) { scripted.refuseTeam = false; ack("rejected", "session_group_name_taken"); return; }
-        if (scripted.dropTeams) { scripted.dropTeams = false; ack("accepted"); return; }
+        const mode = scripted.create;
+        scripted.create = "ok";
+        if (mode === "refuse") { ack("rejected", "session_group_name_duplicate"); return; }
+        ack("accepted");
+        if (mode === "ack-only") return;
         const id = `team-${groups.size + 1}`;
-        groups.set(id, { id, name: command.name });
-        reply({ type: "command_ack", command_id: command.command_id, status: "accepted" });
+        const adminId = `s-admin-${groups.size + 1}`;
+        const admin = session(adminId, "管理员-1", { group_id: id, ordinal: [...names.keys()].length, team_role: "admin", team_index: 1 });
+        names.set(adminId, "管理员-1");
+        ordinals.set(adminId, [...names.keys()].length);
+        published.set(adminId, admin);
+        // The admin's Session and the group are background facts of the Host
+        // (not this client's request), published before the result.
+        broadcast({ type: "session_created", session: admin, user_initiated: false });
+        groups.set(id, { id, name: command.name, admin: adminId, admin_name: "管理员-1" });
         broadcast({ type: "session_groups_updated", groups: [...groups.values()].map(project) });
+        if (mode === "projection-only") return;
+        // The typed result is this peer's reply, not a broadcast.
+        results.push({ request_id: command.command_id, group_id: id, admin_session_id: adminId, mode });
+        const own = () => reply({ type: "session_group_created", group_id: id, admin_session_id: adminId });
+        if (mode === "other-request") {
+          // Another request's result arrives first; this request's own
+          // result follows 700 ms later.
+          results.push({ request_id: "someone-elses-request", group_id: id, admin_session_id: adminId, mode: "foreign" });
+          peer.send({ type: "session_group_created", request_id: "someone-elses-request", group_id: id, admin_session_id: adminId });
+          setTimeout(own, 700);
+          return;
+        }
+        own();
       } else if (command.type === "session_create") {
         const id = `s-${names.size + 1}`;
         names.set(id, command.display_name);
@@ -135,7 +164,7 @@ async function startHost() {
         runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"], mcp_servers: [],
         model_endpoints: [{ id: "endpoint-1", name: "Acceptance endpoint", model: "test-model", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "http://127.0.0.1/model", max_llm_input_tokens: 100000, max_llm_output_tokens: 4096, stream: true, api_key_configured: true, http_headers: {} }],
       },
-      sessions: [...names].map(([sid, name]) => session(sid, name, { ordinal: ordinals.get(sid) ?? 0 })),
+      sessions: [...names].map(([sid, name]) => published.get(sid) ?? session(sid, name, { ordinal: ordinals.get(sid) ?? 0 })),
       role_library: { roles: [], groups: [] },
       session_groups: [...groups.values()].map(project),
     };
@@ -146,159 +175,167 @@ async function startHost() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
-    url: `http://127.0.0.1:${server.address().port}/`, commands, names, groups, scripted, broadcasts,
+    url: `http://127.0.0.1:${server.address().port}/`, commands, names, groups, scripted, broadcasts, results,
     wsState: () => ({ peers: peers.size, hellos }),
     /** A team list the Host sends for another reason (no creation by this client). */
     groupsUpdated() { broadcast({ type: "session_groups_updated", groups: [...groups.values()].map(project) }); },
-    /** The Host adds a member to a team (created elsewhere) and projects it. */
-    addMember(sid, name, groupId) {
-      names.set(sid, name);
-      ordinals.set(sid, [...names.keys()].length);
-      broadcast({ type: "session_created", session: session(sid, name, { group_id: groupId, ordinal: ordinals.get(sid) }) });
-    },
-    /** The Host's mandatory lead choice appears (a team now needs a lead). */
-    needsLead(groupId) {
-      groups.get(groupId).needs_lead = true;
-      broadcast({ type: "session_groups_updated", groups: [...groups.values()].map(project) });
-    },
     close() { for (const peer of peers) peer.close(); return new Promise((resolve) => server.close(resolve)); },
   };
 }
 
-const notice = `document.querySelector('dialog.session-notice[open]')`;
-const moreButton = (sid) => `document.querySelector('.session-row[data-session-id="${sid}"] .session-more-button')`;
-const setValue = (el, value) => `(() => { const input = ${el}; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`;
 
 async function main() {
   const host = await startHost();
   const pageErrors = [];
   const browser = await startBrowser(host.url, pageErrors, ["--lang=zh-CN", "--accept-lang=zh-CN"]);
-  const key = async (k, code, vk, text) => {
-    await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk, ...(text ? { text, unmodifiedText: text } : {}) });
-    await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk });
+  const createDialog = "dialog[data-testid='team-create-dialog'][open]";
+  const nameInput = `${createDialog} .team-create-name input`;
+  const entered = "[data-testid='team-entered-notice']";
+  const creates = () => host.commands.filter((c) => c.type === "session_group_create");
+  const setValue = (el, value) => `(() => { const input = ${el}; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`;
+  // The dialog is opened the way a user does (split menu), the name typed,
+  // and the form submitted; the knobs decide what the Host answers.
+  const openDialog = async () => {
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.split-button-arrow:not([disabled])')`), "split arrow ready");
+    await browser.evaluate(`document.querySelector('.split-button-arrow').click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.split-button-menu')`), "split menu");
+    await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === '新建团队')?.click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector(${JSON.stringify(createDialog)})`), "create dialog opens");
+    // The dialog focuses its name field once it is open (a paint later).
+    await waitFor(async () => (await browser.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(nameInput)})`)) === true, "the name takes the focus on open", 4000);
   };
-  // A real pointer click: the row's "more" control only appears on hover.
+  const submit = async (name) => {
+    await browser.evaluate(setValue(`document.querySelector(${JSON.stringify(nameInput)})`, name));
+    await browser.evaluate(`document.querySelector(${JSON.stringify(createDialog + " [data-testid='team-create-submit']")}).click()`);
+  };
+  // Commands the client sends on its own after a result (selecting the admin
+  // reads its usage/mailbox and focuses it) are reads, not writes.
+  const writes = (list) => list.filter((c) => !["session_focus", "session_resource_usage_query", "mailbox_get", "turn_history_get", "session_get"].includes(c.type));
+  const dialogState = () => browser.evaluate(`(() => { const d = document.querySelector(${JSON.stringify(createDialog)}); return { open: !!d, name: document.querySelector(${JSON.stringify(nameInput)})?.value ?? null, submitDisabled: d?.querySelector("[data-testid='team-create-submit']")?.disabled ?? null, error: d?.querySelector('.team-create-error')?.textContent ?? null }; })()`);
+  // The entered Agent, by Session id (names are the Host's): the page opens
+  // on the first listed Agent, and that is the baseline nothing may change.
+  const activeRow = () => browser.evaluate(`document.querySelector('.session-row.active')?.dataset.sessionId ?? null`);
+  const composerFocused = () => browser.evaluate(`document.activeElement?.closest('.composer, textarea') !== null || document.activeElement?.tagName === 'TEXTAREA'`);
   try {
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-row[data-session-id="s-a"]')`), "rows", 15000).catch(async (error) => {
-      throw new Error(`${error.message}; pageErrors=${JSON.stringify(pageErrors)} commands=${JSON.stringify(host.commands)} ws=${host.wsState()}`);
+      throw new Error(`${error.message}; pageErrors=${JSON.stringify(pageErrors)} commands=${JSON.stringify(host.commands)} ws=${JSON.stringify(host.wsState())}`);
     });
-    assert(!(await browser.evaluate(`!!${notice}`)), "no notice on a plain load");
+    await waitFor(async () => (await activeRow()) !== null, "a listed Agent is entered on a plain load");
+    const baseline = await activeRow();
+    assert(!(await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`)), "no entered notice on a plain load");
+    // The team list alone (another reason) never enters anything or opens
+    // a dialog: it is a projection, not this client's result.
+    host.groupsUpdated();
+    await sleep(300);
+    assert(!(await browser.evaluate(`!!document.querySelector(${JSON.stringify(createDialog)})`)) && (await activeRow()) === baseline && !(await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`)), "a team list alone enters nothing");
 
-    // ② First Agent: the Host confirms the team this client created --------
-    // The team form is opened from the sidebar's split button; the pointer
-    // path to it is covered by the team acceptance scripts. Here the form is
-    // driven through its own inputs so the notice's trigger (the Host's
-    // confirmation of THIS client's creation) is what is under test.
-    // The sidebar's split button is a native button: Enter on it opens the
-    // menu through the browser's own key handling (as in team-e2e).
-    const createTeam = async (name) => {
-      // The menu opens and the form's own focus then closes it; sample the
-      // timeline once so a regression here is diagnosable.
-      const arrowState = () => browser.evaluate(`JSON.stringify({ disabled: document.querySelector('.split-button-arrow')?.disabled, listBusy: document.querySelector('.session-list')?.getAttribute('aria-busy'), reconnect: !!document.querySelector('.reconnect, .connection-lost, [data-reconnecting]'), header: document.querySelector('.chat-header')?.innerText.slice(0, 80) })`);
-      await waitFor(async () => !(JSON.parse(await arrowState()).disabled), async () => `split button disabled: ${await arrowState()}`, 8000);
-      await browser.evaluate(`(() => { const a = document.querySelector('.split-button-arrow'); window.__menuOpen = false; const probe = setInterval(() => { if (document.querySelector('.split-button-menu')) { window.__menuOpen = true; clearInterval(probe); } }, 20); a.click(); })()`);
-      // The form takes focus and the menu closes again: what must hold is
-      // that the menu opened and the form appeared.
-      await waitFor(() => browser.evaluate(`!!document.querySelector('.session-group-editor input') || window.__menuOpen === true`), async () => `the split menu never opened: ${await arrowState()}`, 6000);
-      await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === '新建团队')?.click()`);
-      await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === '新建团队')?.click()`);
-      await waitFor(() => browser.evaluate(`!!document.querySelector('.session-group-editor input')`), "team form");
-      await browser.evaluate(setValue(`document.querySelector('.session-group-editor input')`, name));
-      await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
-    };
-    await createTeam("Notice team");
-    await waitFor(() => browser.evaluate(`!!${notice}`), "first-Agent notice after the Host confirms the team");
-    assert((await browser.evaluate(`${notice}.querySelector('h2').textContent`)) === "团队「Notice team」已创建", "the notice names the team");
-    assert(await browser.evaluate(`${notice}.querySelectorAll('.decision-actions button').length === 2`), "create and later");
-    assert(await browser.evaluate(`${notice}.open`), "a real modal dialog");
-    await key("Tab", "Tab", 9);
-    assert(await browser.evaluate(`${notice}.contains(document.activeElement)`), "Tab stays inside the notice");
-    // Escape = later: nothing is created, and it does not come back.
-    await key("Escape", "Escape", 27);
-    await waitFor(() => browser.evaluate(`!${notice}`), "Escape dismisses the notice");
-    assert(!host.commands.some((c) => c.type === "session_create"), "Escape created nothing");
+    // ① An accepted ACK alone is not a result: the dialog stays, busy, with
+    //    the draft; nothing is entered, nothing else is written. Then the
+    //    Host's silence is reported (not guessed) and the draft survives.
+    await openDialog();
+    host.scripted.create = "ack-only";
+    const before1 = host.commands.length;
+    await submit("静默");
+    await waitFor(() => creates().length === 1, "one session_group_create is sent");
+    await sleep(700);
+    let state = await dialogState();
+    assert(state.open && state.name === "静默" && state.submitDisabled === true, `ACK alone keeps the dialog busy with the draft: ${JSON.stringify(state)}`);
+    assert((await activeRow()) === baseline && !(await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`)), "ACK alone enters no Agent and shows no entered notice");
+    assert(writes(host.commands.slice(before1)).length === 1, `nothing else is written while waiting: ${JSON.stringify(writes(host.commands.slice(before1)))}`);
+    await waitFor(async () => (await dialogState()).error !== null, "an unanswered creation is reported", 15000);
+    state = await dialogState();
+    assert(state.open && state.name === "静默" && state.submitDisabled === false && /无法确认操作结果/.test(state.error), `the unconfirmed result keeps the dialog and the draft: ${JSON.stringify(state)}`);
+    assert((await activeRow()) === baseline && !(await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`)), "the timeout enters nothing");
+    // Retry with the real answer: the result (not the earlier ACK) closes
+    // the dialog, enters the admin it names and the header names the team.
+    const before2 = host.commands.length;
+    await submit("回执");
+    await waitFor(() => creates().length === 2, "the retry is sent");
+    await waitFor(async () => !(await dialogState()).open, "the typed result closes the dialog");
+    // The retry's own result is the one that closed the dialog: the first
+    // (unanswered) creation never got one.
+    assert(host.results.length === 1 && host.results[0].request_id === creates()[1].command_id, `the Host sent exactly the retry's typed result: ${JSON.stringify(host.results)}`);
+    assert(writes(host.commands.slice(before2)).length === 1, `only the creation is written on success: ${JSON.stringify(writes(host.commands.slice(before2)))}`);
+    const firstAdmin = [...host.groups.values()].find((g) => g.name === "回执")?.admin;
+    await waitFor(async () => (await activeRow()) === firstAdmin, "the admin the result names is entered");
+    assert((await browser.evaluate(`document.querySelector(${JSON.stringify(entered)})?.textContent ?? ''`)).includes("回执"), `the header names the team: ${await browser.evaluate(`document.querySelector(${JSON.stringify(entered)})?.textContent`)}`);
+    await waitFor(async () => (await composerFocused()), "the composer takes the focus after the result", 8000);
+
+    // ② The projection without the result (admin Session + group list) is
+    //    not a confirmation either: the dialog stays open with its draft,
+    //    the new admin is listed in the team but not entered, the focus
+    //    stays in the dialog, and a reload replays nothing.
+    await openDialog();
+    host.scripted.create = "projection-only";
+    const before3 = host.commands.length;
+    await submit("仅投影");
+    await waitFor(() => creates().length === 3, "the third creation is sent");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.session-team-block[data-team-id="team-2"] .session-row')`), "the projected team and admin are listed");
+    await sleep(500);
+    state = await dialogState();
+    // The projection names a new admin: entering it would switch the active
+    // Agent and hand the composer the focus. Neither happens.
+    assert(state.open && state.name === "仅投影" && (await activeRow()) === firstAdmin && !(await composerFocused()), `the projection alone keeps the dialog and the draft, enters nothing and leaves the focus alone: ${JSON.stringify({ ...state, active: await activeRow(), composer: await composerFocused() })}`);
+    assert(writes(host.commands.slice(before3)).length === 1, `the projection alone writes nothing more: ${JSON.stringify(writes(host.commands.slice(before3)))}`);
+    await waitFor(async () => (await dialogState()).error !== null, "the projection alone is not a confirmation", 15000);
+    assert((await activeRow()) === firstAdmin && !(await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`)), "the second admin is not entered: the active Agent is still the first one");
+    // Reload: the dialog and its pending command are gone, the Host's team
+    // stays listed (projection), nothing is replayed or entered.
+    const createsBeforeReload = creates().length;
     await browser.call("Page.reload", { ignoreCache: true });
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-row[data-session-id="s-a"]')`), "reloaded");
-    await sleep(300);
-    assert(!(await browser.evaluate(`!!${notice}`)), "the notice does not return after a reload");
-    // A team list that arrives for another reason never opens it.
+    await sleep(500);
+    assert(creates().length === createsBeforeReload, "a reload replays no creation");
+    assert(!(await browser.evaluate(`!!document.querySelector(${JSON.stringify(createDialog)})`)), "no dialog after a reload");
+    assert(await browser.evaluate(`!!document.querySelector('.session-team-block[data-team-id="team-2"] .session-row')`), "the Host's team is still listed after the reload");
+    const secondAdmin = [...host.groups.values()].find((g) => g.name === "仅投影")?.admin;
+    assert((await activeRow()) !== secondAdmin, "the reload does not enter the unanswered team's admin");
+
+    // ③ Another request's typed result is left for its own consumer: the
+    //    dialog waiting on this request does not take it.
+    await openDialog();
+    host.scripted.create = "other-request";
+    const beforeOther = host.commands.length;
+    await submit("他人回执");
+    await waitFor(() => creates().length === createsBeforeReload + 1, "the fourth creation is sent");
+    await waitFor(() => host.results.some((r) => r.mode === "foreign"), "the foreign result was sent", 8000);
+    // Between the foreign result and its own: still open, busy, draft kept,
+    // nothing entered.
+    state = await dialogState();
+    assert(state.open && state.name === "他人回执" && state.submitDisabled === true && (await activeRow()) === firstAdmin, `another request's result does not close this dialog: ${JSON.stringify(state)}`);
+    assert(writes(host.commands.slice(beforeOther)).length === 1, `the foreign result writes nothing: ${JSON.stringify(writes(host.commands.slice(beforeOther)))}`);
+    await waitFor(async () => !(await dialogState()).open, "its own result closes the dialog", 8000);
+    const fourthAdmin = [...host.groups.values()].find((g) => g.name === "他人回执")?.admin;
+    await waitFor(async () => (await activeRow()) === fourthAdmin, "its own result enters its admin");
+    await waitFor(async () => (await browser.evaluate(`document.querySelector(${JSON.stringify(entered)})?.textContent ?? ''`)).includes("他人回执"), "the header names the fourth team");
+
+    // ④ A refusal keeps the dialog and the draft, names the reason in the
+    //    dialog (a modal notice is the rename's way, not this dialog's), and
+    //    releases the buttons for a corrected retry.
+    await openDialog();
+    host.scripted.create = "refuse";
+    await submit("重名");
+    await waitFor(() => creates().length === createsBeforeReload + 2, "the fifth creation is sent");
+    await waitFor(async () => (await dialogState()).error !== null, "the refusal is reported in the dialog");
+    state = await dialogState();
+    assert(state.open && state.name === "重名" && state.submitDisabled === false && /已有同名团队/.test(state.error), `the refusal keeps the draft and names the reason: ${JSON.stringify(state)}`);
+    assert((await activeRow()) === fourthAdmin, "a refusal enters nothing: the active Agent is unchanged");
+    // Cancel: nothing was created, the dialog is gone, the focus returns to
+    // the entry (the split arrow).
+    await browser.evaluate(`document.querySelector(${JSON.stringify(createDialog + " .team-create-actions .secondary")}).click()`);
+    await waitFor(async () => !(await dialogState()).open, "Cancel closes the dialog");
+    await waitFor(async () => (await browser.evaluate(`document.activeElement?.classList.contains('split-button-arrow') ?? false`)), "the focus returns to the entry", 4000);
+    // A team list for another reason after the refusal matches nothing.
+    const enteredBefore = await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`);
     host.groupsUpdated();
     await sleep(300);
-    assert(!(await browser.evaluate(`!!${notice}`)), "a team list alone opens nothing");
-    // A refused team creation never opens it (and clears the pending key).
-    host.scripted.refuseTeam = true;
-    await createTeam("Refused");
-    await waitFor(() => host.commands.some((c) => c.type === "session_group_create" && c.name === "Refused"), "team create sent");
-    await sleep(400);
-    assert(!(await browser.evaluate(`!!${notice}`)), "a refused team opens no notice");
-    host.groupsUpdated();
-    await sleep(300);
-    assert(!(await browser.evaluate(`!!${notice}`)), "the refused creation is not matched by a later team list");
-    // An accepted creation with no team in the list (older Host / race) is
-    // not mistaken for a confirmation either.
-    host.scripted.dropTeams = true;
-    await createTeam("Dropped");
-    await waitFor(() => host.commands.some((c) => c.type === "session_group_create" && c.name === "Dropped"), "Dropped sent");
-    await sleep(400);
-    assert(!(await browser.evaluate(`!!${notice}`)), "no team in the list, no notice");
-    // Create: the existing dialog opens with the team preselected.
-    await browser.evaluate(`window.__noticeLog = []; window.__noticeProbe = setInterval(() => { window.__noticeLog.push([Date.now() % 100000, document.querySelectorAll('dialog.session-notice').length, document.querySelector('dialog.session-notice h2')?.textContent ?? null]); }, 25);`);
-    await createTeam("Second");
-    await waitFor(() => browser.evaluate(`!!${notice}`), "notice for Second", 6000).catch(async (error) => {
-      const log = await browser.evaluate(`JSON.stringify((window.__noticeLog || []).filter((e) => e[1] > 0).slice(0, 10))`);
-      console.log("NOTICE LOG (open samples):", log, "broadcasts:", JSON.stringify(host.broadcasts.slice(-4)), "hellos:", host.wsState());
-      const debug = await browser.evaluate(`JSON.stringify({ creates: ${JSON.stringify(host.commands.filter((c) => c.type === "session_group_create").map((c) => c.name))}, groups: ${JSON.stringify([...host.groups.values()].map((g) => g.name))}, arrowDisabled: document.querySelector('.split-button-arrow')?.disabled, editor: !!document.querySelector('.session-group-editor'), teamBlocks: [...document.querySelectorAll('.session-group-name')].map((e) => e.textContent) })`);
-      throw new Error(`${error.message}; ${debug}`);
-    });
-    const secondId = [...host.groups].find(([, g]) => g.name === "Second")?.[0];
-    await browser.evaluate(`${notice}.querySelector('.decision-actions .primary').click()`);
-    await waitFor(() => browser.evaluate(`!!document.querySelector('.new-session-backdrop .session-group-choice select')`), "create dialog from the notice");
-    assert((await browser.evaluate(`document.querySelector('.new-session-backdrop .session-group-choice select')?.value`)) === secondId, "the team is preselected");
-    assert(!(await browser.evaluate(`!!${notice}`)), "the notice is gone once the dialog opens");
-    await browser.evaluate(setValue(`document.querySelector('.new-session-backdrop input[type="text"], .new-session-backdrop input:not([type])')`, "Dan"));
-    await browser.evaluate(`Array.from(document.querySelectorAll('.new-session-backdrop button')).find((b) => /create|创建/i.test(b.textContent))?.click()`);
-    await waitFor(() => host.commands.some((c) => c.type === "session_create" && c.group_id === secondId), "created in the team");
-    await waitFor(() => browser.evaluate(`!document.querySelector('.new-session-backdrop')`), "dialog closed");
-    // Never on top of the mandatory lead choice: a team that needs a lead
-    // is asked first; the notice waits and shows once that is resolved.
-    await createTeam("Third");
-    await waitFor(() => host.commands.some((c) => c.type === "session_group_create" && c.name === "Third"), "Third sent");
-    const thirdId = [...host.groups].find(([, g]) => g.name === "Third")?.[0];
-    host.addMember("s-e", "Eve", thirdId);
-    await waitFor(() => browser.evaluate(`!!document.querySelector('.session-row[data-session-id="s-e"]')`), "Eve projected in the team");
-    host.needsLead(thirdId);
-    await waitFor(() => browser.evaluate(`!!document.querySelector('dialog.team-lead-required[open]')`), "the lead choice is asked", 8000).catch(async (error) => {
-      const debug = await browser.evaluate(`JSON.stringify({ third: [...document.querySelectorAll('.session-team-block')].map((b) => [b.dataset.teamId, b.querySelector('.session-group-name')?.textContent]), eve: !!document.querySelector('.session-row[data-session-id="s-e"]'), notice: !!document.querySelector('dialog.session-notice[open]') })`);
-      throw new Error(`${error.message}; ${debug}`);
-    });
-    await sleep(300);
-    assert(!(await browser.evaluate(`!!${notice}`)), "the first-Agent notice waits behind the lead choice");
-    // Resolve the lead the way the Host does; the notice then takes its turn.
-    host.groups.get(thirdId).needs_lead = false;
-    host.groups.get(thirdId).lead_session_id = "s-e";
-    host.groupsUpdated();
-    await waitFor(() => browser.evaluate(`!document.querySelector('dialog.team-lead-required[open]')`), "lead choice closed");
-    await waitFor(() => browser.evaluate(`!!${notice}`), "the notice shows after the lead choice");
-    assert((await browser.evaluate(`${notice}.querySelector('h2').textContent`)).includes("Third"), "it is the waiting team's notice");
-    // X = later.
-    await browser.evaluate(`${notice}.querySelector('.icon-button').click()`);
-    await waitFor(() => browser.evaluate(`!${notice}`), "X dismisses");
-    assert(host.commands.filter((c) => c.type === "session_create").length === 1, "later created nothing");
-    // Narrow screen: the notice fits and stays centered.
-    await browser.call("Emulation.setDeviceMetricsOverride", { width: 390, height: 780, deviceScaleFactor: 1, mobile: true });
-    await createTeam("Narrow");
-    await waitFor(() => browser.evaluate(`!!${notice}`), "notice for Narrow");
-    const box = await browser.evaluate(`(() => { const r = ${notice}.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: innerWidth, vh: innerHeight }; })()`);
-    assert(box.left >= 0 && box.right <= box.vw && box.top >= 0 && box.bottom <= box.vh, `notice fits: ${JSON.stringify(box)}`);
-    assert(Math.abs((box.left + box.right) / 2 - box.vw / 2) < 2 && Math.abs((box.top + box.bottom) / 2 - box.vh / 2) < 2, `centered: ${JSON.stringify(box)}`);
-    await browser.evaluate(`${notice}.querySelector('.decision-actions .secondary').click()`);
-    await waitFor(() => browser.evaluate(`!${notice}`), "Later dismisses on the narrow screen");
-    await browser.call("Emulation.clearDeviceMetricsOverride");
+    assert(!(await browser.evaluate(`!!document.querySelector(${JSON.stringify(createDialog)})`)) && (await browser.evaluate(`!!document.querySelector(${JSON.stringify(entered)})`)) === enteredBefore, "a later team list matches no pending creation");
+    assert(creates().length === createsBeforeReload + 2, `exactly the scripted creations were sent: ${creates().length}`);
     const realErrors = pageErrors.filter((e) => !/^Failed to load resource/.test(e));
     assert(realErrors.length === 0, `page errors: ${JSON.stringify(realErrors)}`);
     // One page load + one reload: every other hello would be an unexpected reconnect.
     assert(host.wsState().hellos === 2, `unexpected reconnects: ${JSON.stringify(host.wsState())}`);
-    console.log("PASS first-Agent notice: after the Host confirms this client's team → centered dialog (create + later, Tab trapped); Escape/later/X create nothing and it does not return after a reload; a team list alone, a refused creation and a creation without a team in the list never open it; create opens the existing dialog with the team preselected; it waits behind the mandatory lead choice; narrow screen centered");
+    console.log("PASS team creation typed-result isolation: ACK alone / projection alone / another request's result keep the dialog (busy, draft) and enter nothing; unconfirmed and refused results stay in the dialog with the reason; only this request's result closes it, enters the admin it names and focuses the composer; a reload replays nothing.");
   } finally {
     await browser.close();
     await host.close();

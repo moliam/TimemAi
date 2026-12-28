@@ -500,6 +500,9 @@ async function main() {
       await domClick(`${create} [data-testid='team-create-submit']`);
       await waitFor(async () => !(await exists(create)), "create dialog did not close after the rename");
       check(wire.slice(wireBefore).filter((f) => f.dir === "out" && f.type === "session_group_create").length === 1, "the renamed team is created exactly once", wire.slice(wireBefore).filter((f) => /group/.test(f.type)));
+      // The dialog closes on the typed result; the roster projection can land
+      // a frame later on this socket. Wait for the Host's list, not a timer.
+      await waitFor(async () => !!group(snapshot(client), "WebUI Two"), "the renamed team must appear in the Host's list");
       check(!!group(snapshot(client), "WebUI Two"), "the renamed team exists", snapshot(client)?.session_groups?.map((x) => x.name));
     }
     // The creation result names the admin first; the other members' Sessions
@@ -573,7 +576,7 @@ async function main() {
     await sleep(300);
     check((await count(`${arch} [data-session-id='${w2}']`)) === 1, "archived row visible once expanded");
     check((await count(`${arch} [data-session-id='${w2}'] .session-archived-mark`)) === 1 && (await count(`${arch} .session-team-role`)) === 0, "an archived member keeps its archived mark and has no role badge");
-    check((await count(`${block} .session-group-list > div > .session-row[data-session-id='${w2}'], ${block} .session-group-list > div > div > .session-row[data-session-id='${w2}']`)) === 0, "archived not in the active list");
+    check((await count(`${block} .session-group-tracks > .session-row[data-session-id='${w2}']`)) === 0, "archived not in the active list");
     // Read-only history of the archived member.
     await click(`${arch} [data-session-id='${w2}'] button.session`);
     await waitFor(() => evaluate(`document.querySelector('.session-row[data-session-id="${w2}"] button.session[data-archived="true"][aria-current="page"]') !== null`), "archived member not entered");

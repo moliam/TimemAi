@@ -1,9 +1,13 @@
 // Session team + team mail acceptance: drives real Chrome against the built
-// dist with a scripted WebSocket host. Verifies the single recent view (team
-// blocks with a bare count, no view switch), the split button's new-team flow
-// and its first-Agent guide, the per-row team menu, cross-team drag,
-// Host-authoritative placement, and the mailbox panel's thread line for a
-// group mail, across themes.
+// dist with a scripted WebSocket host that speaks the team v2 protocol (the
+// Host builds a team with its admin in one step and projects the roster).
+// Verifies the single recent view (team blocks with a bare count, no view
+// switch), the split button's new-team flow through the real creation dialog
+// (the Host's result names the admin, which the client enters; no first-Agent
+// offer, no team picker when creating an Agent), that a member can be neither
+// moved nor renamed and that no drag ever sends a membership command, the
+// Host-authoritative rename of a standalone Agent, and the mailbox panel's
+// thread line for a group mail, across themes.
 import { createStartupDiagnostics } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -58,10 +62,15 @@ const session = (id, name, groupId, ordinal, mailbox) => ({
   message_queue: { revision: 1, items: [], auto_send_enabled: true, continuation: { state: "idle" }, dispatching_command_id: null },
   ...(mailbox ? { mailbox } : {}),
 });
+// Teams as the Host projects them (version 2): every member with its role and
+// per-role index; the client renders this and nothing else.
 const groups = [
-  { id: "team-core", name: "Timem 开发" },
-  { id: "team-web", name: "前端" },
+  { id: "team-core", name: "Timem 开发", version: 2, lead_session_id: "session-a",
+    members: [{ session_id: "session-a", display_name: "Alice", role: "admin", index: 1 }, { session_id: "session-b", display_name: "Bob", role: "worker", index: 1 }] },
+  { id: "team-web", name: "前端", version: 2, lead_session_id: "session-d",
+    members: [{ session_id: "session-d", display_name: "Dan", role: "admin", index: 1 }] },
 ];
+const sessionsOf = (groupId) => sessions.filter((x) => x.group_id === groupId);
 // Group mail as the Host projects it: one id, the sender, and the other
 // recipients so the panel can show the thread.
 const groupMail = {
@@ -87,9 +96,10 @@ const groupMail = {
   unread: 0,
 };
 let sessions = [
-  session("session-a", "Alice", "team-core", 0, groupMail),
-  { ...session("session-b", "Bob", "team-core", 1, null), state: "interrupted", workers: [worker("interrupted")] },
+  { ...session("session-a", "Alice", "team-core", 0, groupMail), team_role: "admin", team_index: 1 },
+  { ...session("session-b", "Bob", "team-core", 1, null), state: "interrupted", workers: [worker("interrupted")], team_role: "worker", team_index: 1 },
   session("session-c", "Carol", null, 0, null),
+  { ...session("session-d", "Dan", "team-web", 0, null), team_role: "admin", team_index: 1 },
 ];
 const makeSnapshot = () => ({
   server: {
@@ -200,26 +210,38 @@ async function startHost() {
         const target = sessions.find((s) => s.session_id === command.session_id);
         if (target?.mailbox) peer.send({ type: "semantic_event", event_seq: ++eventSequence, event: { type: "mailbox_updated", session_id: command.session_id, mailbox: target.mailbox } });
       }
-      if (command.type === "session_group_create") {
-        const created = { id: `team-${groups.length + 1}`, name: command.name };
-        groups.push(created);
-        broadcast({ type: "session_groups_updated", groups });
-      }
       if (command.type === "session_create") {
-        const created = session(`session-${sessions.length + 1}`, command.display_name || "New", command.group_id ?? null, sessions.length, null);
+        // v2: a team is never chosen here; a command carrying one is refused.
+        if (command.group_id) {
+          peer.send({ type: "command_ack", command_id: command.command_id, status: "rejected", error: "session_group_join_disabled" });
+          return;
+        }
+        const created = session(`session-${sessions.length + 1}`, command.display_name || "New", null, sessions.length, null);
         sessions.push(created);
         broadcast({ type: "session_created", session: created, user_initiated: true });
       }
+      // v2: the one-step creation. The Host names the admin and the members,
+      // persists every Session, and only then answers with the typed result.
+      // The projection here carries the admin alone (not the requested four
+      // members) on purpose: the client must enter the admin the typed result
+      // names, never one it infers from counts, and the admin's Session is
+      // published as a background fact (`user_initiated` false) so that the
+      // "enter the admin" step can only be the result's doing.
+      if (command.type === "session_group_create") {
+        const groupId = `team-${groups.length + 1}`;
+        const admin = { ...session(`session-${sessions.length + 1}`, "管理员-1", groupId, 0, null), team_role: "admin", team_index: 1 };
+        sessions.push(admin);
+        broadcast({ type: "session_created", session: admin, user_initiated: false });
+        groups.push({ id: groupId, name: command.name, version: 2, lead_session_id: admin.session_id,
+          members: [{ session_id: admin.session_id, display_name: "管理员-1", role: "admin", index: 1 }] });
+        broadcast({ type: "session_groups_updated", groups });
+        peer.send({ type: "session_group_created", request_id: command.command_id, group_id: groupId, admin_session_id: admin.session_id });
+      }
+      // v2: the Host refuses any move of a member (membership changes only
+      // through the roster dialog's atomic member update). Kept so that a
+      // client that still sent one would be visible in `commands`.
       if (command.type === "session_group_move") {
-        const moved = sessions.find((s) => s.session_id === command.session_id);
-        if (moved) {
-          moved.group_id = command.group_id ?? null;
-          const ordinal = sessions
-            .filter((s) => s.session_id !== moved.session_id && (s.group_id ?? null) === (command.group_id ?? null))
-            .length;
-          moved.ordinal = ordinal;
-          broadcast({ type: "session_group_changed", session_id: moved.session_id, group_id: command.group_id ?? null });
-        }
+        peer.send({ type: "command_ack", command_id: command.command_id, status: "rejected", error: "session_is_team_member" });
       }
     });
     peers.add(peer);
@@ -361,7 +383,6 @@ async function main() {
   const browser = await startBrowser(host.url);
   const exists = (selector) => browser.evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
   const text = (selector) => browser.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ""`);
-  const moves = () => host.commands.filter((c) => c.type === "session_group_move");
   try {
     await waitFor(() => exists(".session-list"), "session navigation missing");
     await sleep(800);
@@ -400,146 +421,173 @@ async function main() {
     const splitItems = await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).map((el) => el.textContent)`);
     assert(splitItems.join("|") === "新建 Agent|新建团队", `split menu items: ${JSON.stringify(splitItems)}`);
     await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === '新建团队')?.click()`);
-    await waitFor(() => exists(".session-group-editor"), "new-team form must open");
+    // v2: the real creation dialog (a native <dialog>), the name focused.
+    const createDialog = "dialog[data-testid='team-create-dialog'][open]";
+    await waitFor(() => exists(createDialog), "new-team dialog must open");
     assert((await browser.evaluate(`document.querySelector('.split-button-menu')`)) === null, "split menu must close after a choice");
-    // Create a team through the real form; the Host confirms, then the UI
-    // offers to create the first Agent in it.
-    await browser.evaluate(`(() => { const input = document.querySelector('.session-group-editor input'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, '设计'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
-    await waitFor(async () => (await exists(".session-team-block[data-team-id='team-3']")), "created team block must appear from the Host list");
-    assert((await text(".session-team-block[data-team-id='team-3'] .session-group-count")) === "0", "empty team count");
-    assert(!(await exists("[data-team-id='team-3'] :is(.session-team-branches, .session-team-more)")), "a new empty team has neither branches nor a fold action");
-    await waitFor(() => exists(".session-team-offer"), "first-Agent guide must appear after the Host confirms the team");
-    assert((await text(".session-team-offer-text")).includes("设计"), "guide names the team");
-    await browser.click(".session-team-offer-accept");
-    await waitFor(() => exists(".new-session-backdrop"), "new Agent dialog must open from the guide");
-    assert((await browser.evaluate(`document.querySelector('.new-session-backdrop .session-group-choice select')?.value`)) === "team-3", "the guide's dialog must target the new team");
-    // Close the dialog (the next steps exercise the sidebar underneath).
+    assert((await browser.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")})`)) === true, "the team name takes the focus on open");
+    // The Host builds the team with its one admin; the client sends one
+    // command and places nothing before the Host's result and projection.
+    const creates = () => host.commands.filter((c) => c.type === "session_group_create");
+    const commandCountBefore = host.commands.length;
+    // Commands the client sends on its own after the result (selecting the
+    // admin reads its usage/mailbox and focuses it) are reads, not writes.
+    const writes = (list) => list.filter((c) => !["session_focus", "session_resource_usage_query", "mailbox_get", "turn_history_get", "session_get"].includes(c.type));
+    await browser.evaluate(`(() => { const input = document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")}); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, '设计'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await browser.evaluate(`document.querySelector(${JSON.stringify(createDialog + " [data-testid='team-create-submit']")}).click()`);
+    await waitFor(() => creates().length === 1, "one session_group_create must be sent");
+    // Between the click and the typed result nothing but the creation is
+    // written: no roster edit, no move, no second creation.
+    assert(writes(host.commands.slice(commandCountBefore)).every((c) => c.type === "session_group_create"), `nothing else is written for a creation before the result: ${JSON.stringify(writes(host.commands.slice(commandCountBefore)).map((c) => c.type))}`);
+    const create = creates()[0];
+    assert(create.name === "设计" && create.members && create.members.worker === 2 && create.members.quality === 1 && create.members.aesthetic === 0, `creation carries the counts as chosen: ${JSON.stringify(create)}`);
+    assert(!("group_id" in create) && !("admin" in create), "the admin is fixed and not a field");
+    assert(writes(host.commands.slice(commandCountBefore)).length === 1, `still exactly one write after the result: ${JSON.stringify(writes(host.commands.slice(commandCountBefore)).map((c) => c.type))}`);
+    await waitFor(() => exists(".session-team-block[data-team-id='team-3']"), "created team block must appear from the Host list");
+    const newCount = await text(".session-team-block[data-team-id='team-3'] .session-group-count");
+    assert(newCount === "1", `a new team counts its admin: ${JSON.stringify(newCount)} rows=${JSON.stringify(await browser.evaluate(`[...document.querySelectorAll("[data-team-id='team-3'] [data-session-id]")].map((r) => r.dataset.sessionId)`))}`);
+    // The result names the admin: the client enters it with the team open.
+    const adminId = (await browser.evaluate(`document.querySelector(".session-team-block[data-team-id='team-3'] [data-session-id]")?.dataset.sessionId`));
+    assert(adminId && (await browser.evaluate(`document.querySelector('${rowFor(adminId)} button.session')?.getAttribute('aria-current')`)) === "page", "the admin the Host named is entered");
+    await waitFor(() => exists("[data-testid='team-entered-notice']"), "the entered notice names the team and the admin");
+    assert((await text("[data-testid='team-entered-notice']")).includes("设计") && (await text("[data-testid='team-entered-notice']")).includes("管理员-1"), `entered notice: ${await text("[data-testid='team-entered-notice']")}`);
+    await waitFor(async () => !(await exists(createDialog)), "creation dialog must close on the result");
+    // v2: no first-Agent offer, no empty-team branches or fold action, and no
+    // rename/move entry for the Host-named admin.
+    assert(!(await exists(".session-team-offer")), "no first-Agent offer exists");
+    // The connector is drawn to every visible member (one here); a fold
+    // control only exists beyond the preview size.
+    assert((await browser.evaluate(`document.querySelectorAll("[data-team-id='team-3'] svg.session-team-branches path").length`)) >= 1, "a one-member team draws its connector to the admin");
+    assert(!(await exists("[data-team-id='team-3'] .session-team-more")), "a one-member team has no fold action");
+    assert(!(await exists(".session-group-new")), "no new-Agent button on a team header");
+    const adminName = await text(`${rowFor(adminId)} .session-name`);
+    assert(adminName === "管理员-1", `the Host names the admin: ${adminName}`);
+
+    // The new Agent dialog offers no team choice (an Agent is created outside
+    // every team) and closes without sending anything.
+    await browser.click(".new-session-group");
+    await waitFor(() => exists(".new-session-backdrop"), "new Agent dialog must open");
+    assert(!(await exists(".new-session-backdrop .session-group-choice")), "no team picker in the new Agent dialog");
+    const commandsBeforeClose = host.commands.length;
     await browser.click(".new-session-backdrop .icon-button");
     await waitFor(async () => !(await exists(".new-session-backdrop")), "new Agent dialog must close");
+    assert(host.commands.length === commandsBeforeClose, "closing the new Agent dialog sends nothing");
 
     // Without hover the team control wrapper is transparent to hit testing:
     // the last stretch of a session row stays clickable as the Session itself
     // (the hidden team button must not shadow the row tail).
     await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 400, y: 400 });
     await sleep(200);
-    const teamHit = await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-c")}'); const c = row.querySelector('.session-more-button').getBoundingClientRect(); const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2); return { visible: getComputedStyle(row.querySelector('.session-more-button')).opacity, inControl: !!hit?.closest('.session-action-control'), inSession: !!hit?.closest('.session') }; })()`);
+    const teamHit = await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-c")}'); const c = row.querySelector('.session-more-button').getBoundingClientRect(); const hit = document.elementFromPoint(c.left + c.width / 2, c.top + c.height / 2); return { visible: Number(getComputedStyle(row.querySelector('.session-control-wrapper, .session-more-button')).opacity), inControl: Boolean(hit?.closest('.session-more-button, .session-control-wrapper')), inSession: Boolean(hit?.closest('button.session')) }; })()`);
     assert(Number(teamHit.visible) === 0 && !teamHit.inControl && teamHit.inSession, `team control wrapper must not shadow the row without hover: ${JSON.stringify(teamHit)}`);
 
-    // The team menu is keyboard/pointer reachable from the row and offers
-    // every team plus "leave"; the current team is marked and disabled.
-    await browser.evaluate(`document.querySelector('${rowFor("session-c")}')?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
-    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...(await (async () => { const p = await browser.evaluate(`(() => { const r = document.querySelector('${rowFor("session-c")}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`); return p; })()) });
-    await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-c")} .session-more-button')).opacity === '1'`), "team button must appear on hover");
+    // v2: a team member's row menu has no rename and no move (the Host names
+    // and places members); the standalone Agent keeps rename. Row action
+    // buttons stay compact squares.
+    const openMore = async (id) => {
+      await browser.evaluate(`document.querySelector('${rowFor(id)}')?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
+      const p = await browser.evaluate(`(() => { const r = document.querySelector('${rowFor(id)}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+      await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor(id)} .session-more-button')).opacity === '1'`), "team button must appear on hover");
+      await browser.evaluate(`document.querySelector('${rowFor(id)} .session-more-button')?.click()`);
+      await waitFor(() => exists(`${rowFor(id)} .session-team-menu`), "row menu must open");
+      return browser.evaluate(`(() => { const row = document.querySelector('${rowFor(id)}'); const buttons = [...row.querySelectorAll('.session-action-button')]; return { sizes: buttons.map((button) => [button.offsetWidth, button.offsetHeight]), labels: [...row.querySelectorAll('.session-actions-menu button')].map((button) => button.textContent.trim()) }; })()`);
+    };
+    const memberMenu = await openMore("session-b");
+    assert(memberMenu.labels.every((label) => !/重命名|移动/.test(label)) && memberMenu.sizes.length >= 1 && memberMenu.sizes.every(([w, h]) => w === h && w >= 18 && w <= 24), `member row: no rename or move, compact actions: ${JSON.stringify(memberMenu)}`);
+    await browser.evaluate(`document.querySelector('${rowFor("session-b")} .session-more-button')?.click()`);
+    await waitFor(async () => !(await exists(`${rowFor("session-b")} .session-team-menu`)), "member menu closes on toggle");
+    const adminMenu = await openMore(adminId);
+    assert(adminMenu.labels.every((label) => !/重命名|移动/.test(label)), `admin row: no rename or move: ${JSON.stringify(adminMenu)}`);
+    await browser.evaluate(`document.querySelector('${rowFor(adminId)} .session-more-button')?.click()`);
+    await waitFor(async () => !(await exists(`${rowFor(adminId)} .session-team-menu`)), "admin menu closes on toggle");
+    const standaloneMenu = await openMore("session-c");
+    assert(standaloneMenu.labels.includes("重命名") && standaloneMenu.labels.every((label) => !/移动/.test(label)), `standalone row: rename, no move: ${JSON.stringify(standaloneMenu)}`);
     await browser.evaluate(`document.querySelector('${rowFor("session-c")} .session-more-button')?.click()`);
-    await waitFor(() => exists(`${rowFor("session-c")} .session-team-menu`), "team menu must open");
-    const rowActions = await browser.evaluate(`(() => {
-      const row = document.querySelector('${rowFor("session-c")}');
-      const buttons = [...row.querySelectorAll('.session-action-button')];
-      return { sizes: buttons.map((button) => [button.offsetWidth, button.offsetHeight]), labels: [...row.querySelectorAll('.session-actions-menu button')].map((button) => button.textContent.trim()) };
-    })()`);
-    assert(JSON.stringify(rowActions.labels) === JSON.stringify(["移动到团队", "重命名"])
-      && rowActions.sizes.length === 2 && rowActions.sizes.every(([w, h]) => w === h && w >= 18 && w <= 22), `compact row actions: ${JSON.stringify(rowActions)}`);
-    await browser.click(`${rowFor("session-c")} .session-rename-action`);
-    await waitFor(() => exists(`${rowFor("session-c")} .session-rename-input`), "rename opens the inline editor");
-    await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-rename-input`)), "Escape closes the inline editor");
+    await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-team-menu`)), "standalone menu closes on toggle");
+
+    // v2: no drag changes membership. A member dragged onto another team's
+    // member, a standalone Agent dragged onto a team and a member dragged onto
+    // a standalone Agent all send nothing (no join, leave or transfer).
+    const membershipCommands = () => host.commands.filter((c) => ["session_group_move", "session_group_member_update", "session_group_join", "session_group_leave"].includes(c.type));
+    await browser.drag(`${rowFor("session-b")} .session-name`, `${rowFor("session-d")} .session-name`);
+    await sleep(300);
+    await browser.drag(`${rowFor("session-c")} .session-name`, `${rowFor("session-b")} .session-name`);
+    await sleep(300);
+    await browser.drag(`${rowFor("session-b")} .session-name`, `${rowFor("session-c")} .session-name`);
+    await sleep(300);
+    assert(membershipCommands().length === 0, `no drag sends a membership command: ${JSON.stringify(host.commands.map((c) => c.type))}`);
+    assert((await browser.evaluate(`document.querySelector('${rowFor("session-b")}')?.closest('.session-team-block')?.dataset.teamId`)) === "team-core", "the member stays in its team");
+    assert((await browser.evaluate(`document.querySelector('${rowFor("session-c")}')?.closest('.session-team-block')`)) === null, "the standalone Agent stays teamless");
+
     // Carol is not selected. Hold the Host response so the duplicate draft
     // would be visible if the client mistook submission/ACK for a projection.
+    // A refusal is a modal notice (v2): the row keeps the Host's name, the
+    // notice names the reason, "back to edit" reopens the editor with the
+    // draft, and nothing is sent until the user acts.
     const renameRow = rowFor("session-c");
     const renameCommands = () => host.commands.filter((c) => c.type === "session_rename");
+    const noticeOpen = () => exists("dialog.session-notice[open]");
+    const noticeDetail = () => text("dialog.session-notice[open] .session-notice-detail");
+    const noticeConfirm = () => browser.click("dialog.session-notice[open] .decision-actions .primary");
     const editName = async (name, blur = false) => {
-      await browser.click(`${renameRow} .session-more-button`);
-      await browser.click(`${renameRow} .session-rename-action`);
-      await waitFor(() => exists(`${renameRow} .session-rename-input`), "reopen rename editor");
+      if (!(await exists(`${renameRow} .session-rename-input`))) {
+        await openMore("session-c");
+        await browser.click(`${renameRow} .session-rename-action`);
+        await waitFor(() => exists(`${renameRow} .session-rename-input`), "open rename editor");
+      }
       await browser.evaluate(`document.querySelector('${renameRow} .session-rename-input').select()`);
       await browser.call("Input.insertText", { text: name });
       if (blur) await browser.evaluate(`document.querySelector('${renameRow} .session-rename-input').blur()`);
       else await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
     };
-    await editName("Alice");
+    await editName("Zeta 草稿");
     await waitFor(() => renameCommands().length === 1, "rename sent once");
+    // Pending: the editor stays open and read-only; the draft is not shown
+    // as a name anywhere (the row shows no name span until the Host decides).
     await waitFor(() => exists(`${renameRow}[aria-busy='true']`), "rename pending");
-    assert(await text(`${renameRow} .session-name`) === "Carol", "pending rename must keep the Host name");
+    assert((await browser.evaluate(`(() => { const input = document.querySelector('${renameRow} .session-rename-input'); return input?.readOnly === true && input.getAttribute('aria-busy') === 'true'; })()`)) === true, "pending rename is read-only and marked busy");
+    assert(!(await browser.evaluate(`document.body.innerText`)).includes("Zeta 草稿"), "pending rename must not show the draft as a name");
     host.renameReplies.get(renameCommands()[0].command_id)("rejected", "Agent name already exists");
-    await waitFor(() => text(".session-rename-notice [role='alert']").then((v) => v.includes("已被其他 Agent 使用")), "visible sidebar conflict for non-selected Agent");
-    assert(await text(`${renameRow} .session-name`) === "Carol" && !(await exists(`${renameRow}[aria-busy='true']`)), "rejection leaves original name and permits retry");
+    await waitFor(() => noticeOpen(), "a refusal opens the notice");
+    assert(/已被占用|已被其他 Agent 使用/.test(await noticeDetail()), `notice names the conflict: ${await noticeDetail()}`);
+    assert(!(await exists(`${renameRow}[aria-busy='true']`)), "rejection clears pending");
+    // The modal notice holds the focus: whatever control it lands on is inside
+    // the dialog, so the refused editor cannot be resubmitted by a stray key.
+    assert((await browser.evaluate(`Boolean(document.activeElement?.closest('dialog.session-notice[open]'))`)) === true, "the notice holds the focus");
+    const beforeConfirm = host.commands.length;
+    await noticeConfirm();
+    await waitFor(async () => !(await noticeOpen()), "the notice closes on its action");
+    await waitFor(() => exists(`${renameRow} .session-rename-input`), "back to edit reopens the editor");
+    assert((await browser.evaluate(`document.querySelector('${renameRow} .session-rename-input').value`)) === "Zeta 草稿", "the refused draft is kept for editing");
+    assert(host.commands.length === beforeConfirm, "answering the notice sends nothing by itself");
+    // A blank draft is refused locally on blur: the notice says so, nothing is
+    // sent, and the editor comes back for another try.
     await editName("   ", true);
-    await waitFor(() => text(".session-rename-notice").then((v) => v.includes("不能为空")), "visible blank name failure on blur");
+    await waitFor(() => noticeOpen(), "blank name opens the notice");
+    assert((await noticeDetail()).includes("不能为空"), `blank name reason: ${await noticeDetail()}`);
     assert(renameCommands().length === 1, "blank name must not be sent");
+    await noticeConfirm();
+    await waitFor(() => exists(`${renameRow} .session-rename-input`), "editor reopens after the blank notice");
+    // The original name closes the editor without a command or a notice.
     await editName("Carol", true);
     await waitFor(async () => !(await exists(`${renameRow} .session-rename-input`)), "unchanged name closes editor");
-    assert(renameCommands().length === 1 && !(await exists(".session-rename-notice")), "unchanged name is not a failure or command");
+    assert(renameCommands().length === 1 && !(await noticeOpen()), "unchanged name is not a failure or command");
     await editName("Carol Revised");
     await waitFor(() => renameCommands().length === 2, "retry sent");
     host.renameReplies.get(renameCommands()[1].command_id)("committed");
     await browser.evaluate("new Promise(requestAnimationFrame)");
-    assert(await text(`${renameRow} .session-name`) === "Carol", "committed ACK must not project a name");
+    assert(!(await browser.evaluate(`document.body.innerText`)).includes("Carol Revised"), "committed ACK must not project a name");
     host.broadcast({ type: "session_renamed", session_id: "session-c", display_name: "Carol Revised" });
     await waitFor(async () => !(await exists(`${renameRow}[aria-busy='true']`)), "projection clears pending state");
-    await waitFor(() => text(`${renameRow} .session-name`).then((v) => v === "Carol Revised"), "Host projection changes the name");
+    await waitFor(async () => text(`${renameRow} .session-name`).then((v) => v === "Carol Revised"), "Host projection changes the name");
     host.broadcast({ type: "session_renamed", session_id: "session-c", display_name: "Carol" });
-    await waitFor(() => text(`${renameRow} .session-name`).then((v) => v === "Carol"), "restore fixture name for subsequent checks");
+    await waitFor(async () => text(`${renameRow} .session-name`).then((v) => v === "Carol"), "restore fixture name for subsequent checks");
     console.log("PASS Agent rename: original while pending and after rejection, visible failure, retry, ACK is not projection");
     await browser.evaluate(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.copiedSessionId = text; } } })`);
     await browser.click(`${rowFor("session-c")} .session-copy-id`);
     await waitFor(() => browser.evaluate(`window.copiedSessionId === 'session-c'`), "copies the exact session ID");
-    await browser.click(`${rowFor("session-c")} .session-more-button`);
-    await browser.click(`${rowFor("session-c")} .session-move-action`);
-    const options = await browser.evaluate(`Array.from(document.querySelectorAll('${rowFor("session-c")} .session-team-option:not(.session-team-back)')).map((el) => ({ text: el.textContent, checked: el.getAttribute('aria-pressed'), disabled: el.disabled }))`);
-    assert(options.length === 4, `three teams + leave: ${JSON.stringify(options)}`);
-    assert(options[0].text === "Timem 开发" && options[0].checked === "false", `first team option: ${JSON.stringify(options[0])}`);
-    assert(options[3].text.startsWith("移出团队") && options[3].checked === "true" && options[3].disabled, `leave is current for a teamless Session: ${JSON.stringify(options[3])}`);
-    // Choosing a team sends exactly one move command and closes the menu.
-    await browser.evaluate(`document.querySelectorAll('${rowFor("session-c")} .session-team-option:not(.session-team-back)')[1]?.click()`);
-    await waitFor(() => moves().length === 1, `menu must send session_group_move: ${JSON.stringify(host.commands.map((c) => c.type))}`);
-    assert(moves()[0].session_id === "session-c" && moves()[0].group_id === "team-web", JSON.stringify(moves()[0]));
-    await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-team-menu`)), "menu must close after choosing");
-    // Placement is Host-authoritative: the row moves when the event lands.
-    await waitFor(async () => await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-c")}'); return Boolean(row && row.closest('.session-team-block')?.textContent?.includes('前端')); })()`), "row must move only on the Host event");
-    assert((await text(".session-team-block[data-team-id='team-web'] .session-group-count")) === "1", "team-web count after the move");
 
-    // Cross-team drag: Bob (Timem 开发) onto Carol (前端) sends the move.
-    const before = moves().length;
-    await browser.drag(`${rowFor("session-b")} .session-name`, `${rowFor("session-c")} .session-name`);
-    await waitFor(() => moves().length === before + 1, `drag must send session_group_move: ${JSON.stringify(host.commands.map((c) => c.type))}`);
-    const dragged = moves()[moves().length - 1];
-    assert(dragged.session_id === "session-b" && dragged.group_id === "team-web", JSON.stringify(dragged));
-    await waitFor(async () => await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-b")}'); return Boolean(row && row.closest('.session-team-block')?.textContent?.includes('前端')); })()`), "dragged row must move on the Host event");
-    // No optimistic move was ever recorded locally: the number of move
-    // commands equals the number of intended moves, nothing else.
-    assert(moves().length === 2, `only the two intended moves: ${JSON.stringify(moves())}`);
-    // The source team counts the remaining member only; the empty team
-    // created above keeps its block at the end of the list so its header
-    // actions stay reachable.
-    await waitFor(async () => (await text(".session-team-block[data-team-id='team-core'] .session-group-count")) === "1", "source team count after the drag");
-    assert((await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.at(-1)?.dataset.teamId; })()`)) === "team-3", "an empty team trails the recent view");
-    assert((await browser.evaluate(`document.querySelector(".session-team-block[data-team-id='team-3'] .session-group-new")?.disabled`)) === false, "empty team still offers new Agent");
-    assert((await text(".session-team-block[data-team-id='team-web'] .session-group-count")) === "2", "team-web count after the drag");
-    // Inside one team the recent view orders members by activity, so a drag
-    // between two rows of the same team sends nothing (no invisible reorder).
-    await browser.drag(`${rowFor("session-c")} .session-name`, `${rowFor("session-b")} .session-name`);
-    await sleep(300);
-    assert(moves().length === 2 && !host.commands.some((c) => c.type === "session_reorder"), `an in-team drag must not send commands: ${JSON.stringify(host.commands.map((c) => c.type))}`);
-    // Team blocks are not draggable items: a drag started on a heading must
-    // not emit any command.
-    const commandsBefore = host.commands.length;
-    await browser.drag(".session-team-block[data-team-id='team-web'] .session-group-name", ".session-team-block[data-team-id='team-3'] .session-group-name");
-    await sleep(300);
-    assert(host.commands.length === commandsBefore, `team heading drag must not send commands: ${JSON.stringify(host.commands.slice(commandsBefore))}`);
-
-    // Leaving a team goes through the row menu (the recent view has no
-    // "no team" bucket heading to drop on).
-    await browser.evaluate(`document.querySelector('${rowFor("session-b")}')?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
-    await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", ...(await (async () => { const p = await browser.evaluate(`(() => { const r = document.querySelector('${rowFor("session-b")}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`); return p; })()) });
-    await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-b")} .session-more-button')).opacity === '1'`), "team button must appear on hover (Bob)");
-    await browser.evaluate(`document.querySelector('${rowFor("session-b")} .session-more-button')?.click()`);
-    await waitFor(() => exists(`${rowFor("session-b")} .session-team-menu`), "team menu must open (Bob)");
-    await browser.click(`${rowFor("session-b")} .session-move-action`);
-    await browser.evaluate(`Array.from(document.querySelectorAll('${rowFor("session-b")} .session-team-option')).find((el) => el.textContent.startsWith('移出团队'))?.click()`);
-    await waitFor(() => moves().length === 3, `leave must send the move: ${JSON.stringify(host.commands.map((c) => c.type))}`);
-    assert(moves()[2].session_id === "session-b" && moves()[2].group_id === null, JSON.stringify(moves()[2]));
-    await waitFor(async () => await browser.evaluate(`document.querySelector('${rowFor("session-b")}')?.closest('.session-team-block')`) === null, "left row must leave the block on the Host event");
 
     // Mailbox panel: the group mail names the thread; the direct mail does not.
     await browser.click(rowFor("session-a"));
@@ -565,16 +613,24 @@ async function main() {
     const sentLines = await browser.evaluate(`Array.from(document.querySelectorAll('#mailbox-panel .mailbox-sent-line, #mailbox-panel details')).map((el) => el.textContent)`);
     assert(sentLines.some((l) => l.includes("ship it") && l.includes("id_carol001")), `sent group mail lists every recipient: ${JSON.stringify(sentLines)}`);
 
-    // At the narrowest supported width, the menu must stay inside the
-    // scrolling list, not just the viewport, and must accept real clicks.
+    // At the narrowest supported width, the standalone Agent's row menu must
+    // stay inside the scrolling list, not just the viewport, be legible with
+    // a surface in both themes, and open/close without sending anything.
     await browser.evaluate(`document.querySelector('.app-shell').style.setProperty('--left-sidebar-width', '180px')`);
     for (const theme of ["dark", "light"]) {
       await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
       await browser.frames();
-      await browser.evaluate(`document.querySelector('${rowFor("session-a")} .session-more-button')?.click()`);
-      await waitFor(() => exists(`${rowFor("session-a")} .session-team-menu`), `menu must open (${theme})`);
+      const openCarol = async () => {
+        await browser.evaluate(`document.querySelector('${rowFor("session-c")}')?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))`);
+        const p = await browser.evaluate(`(() => { const r = document.querySelector('${rowFor("session-c")}').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+        await browser.call("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+        await waitFor(() => browser.evaluate(`getComputedStyle(document.querySelector('${rowFor("session-c")} .session-more-button')).opacity === '1'`), `more button must appear on hover (${theme})`);
+        await browser.evaluate(`document.querySelector('${rowFor("session-c")} .session-more-button')?.click()`);
+        await waitFor(() => exists(`${rowFor("session-c")} .session-team-menu`), `menu must open (${theme})`);
+      };
+      await openCarol();
       const geometry = await browser.evaluate(`(() => {
-        const menu = document.querySelector('${rowFor("session-a")} .session-team-menu');
+        const menu = document.querySelector('${rowFor("session-c")} .session-team-menu');
         const { left, right, bottom } = menu.getBoundingClientRect();
         const list = menu.closest('.session-list');
         const listLeft = list.getBoundingClientRect().left;
@@ -590,26 +646,16 @@ async function main() {
       assert(geometry.color !== geometry.bg && geometry.color !== "rgba(0, 0, 0, 0)", `menu text legible (${theme}): ${JSON.stringify(geometry)}`);
       assert(geometry.bg !== "rgba(0, 0, 0, 0)", `menu has a surface (${theme}): ${JSON.stringify(geometry)}`);
       // The button is a toggle: pressing it again closes the menu without
-      // sending anything, so the theme pass never mutates membership.
-      const beforeMoves = moves().length;
-      await browser.click(`${rowFor("session-a")} .session-more-button`);
-      await waitFor(async () => !(await exists(`${rowFor("session-a")} .session-team-menu`)), `menu must close on toggle (${theme})`);
-      assert(moves().length === beforeMoves, `opening/closing the menu must not move (${theme})`);
-      // A real choice does send: pick the *other* team (the one session-a
-      // is not in), and the Host places it. Alternating keeps both theme
-      // passes exercising the same transition.
-      const otherTeam = theme === "dark" ? "前端" : "Timem 开发";
-      const otherId = theme === "dark" ? "team-web" : "team-core";
-      await browser.click(`${rowFor("session-a")} .session-more-button`);
-      await waitFor(() => exists(`${rowFor("session-a")} .session-team-menu`), `menu must reopen (${theme})`);
-      await browser.click(`${rowFor("session-a")} .session-move-action`);
-      const option = `${rowFor("session-a")} .session-team-option:nth-of-type(${theme === "dark" ? 3 : 2})`;
-      assert((await text(option)) === otherTeam, `move target (${theme})`);
-      await browser.click(option);
-      await waitFor(() => moves().length === beforeMoves + 1, `choosing a team must send the move (${theme})`);
-      assert(moves()[moves().length - 1].session_id === "session-a" && moves()[moves().length - 1].group_id === otherId, JSON.stringify(moves()));
-      await waitFor(async () => await browser.evaluate(`(() => { const row = document.querySelector('${rowFor("session-a")}'); return Boolean(row && row.closest('.session-group')?.textContent?.includes(${JSON.stringify(otherTeam)})); })()`), `session-a must move to ${otherTeam} on the Host event (${theme})`);
-      await waitFor(async () => !(await exists(`${rowFor("session-a")} .session-team-menu`)), `menu must close after a choice (${theme})`);
+      // sending anything, so the theme pass never mutates anything.
+      const beforeCommands = host.commands.length;
+      await browser.click(`${rowFor("session-c")} .session-more-button`);
+      await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-team-menu`)), `menu must close on toggle (${theme})`);
+      assert(host.commands.length === beforeCommands, `opening/closing the menu must not send (${theme})`);
+      // The menu reopens and Escape closes it, again without a command.
+      await openCarol();
+      await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(async () => !(await exists(`${rowFor("session-c")} .session-team-menu`)), `menu must close on Escape (${theme})`);
+      assert(host.commands.length === beforeCommands, `Escape on the menu must not send (${theme})`);
 
       // Composer placeholder tells the user an Agent inside a team can direct
       // the whole team; a teamless Agent keeps the ordinary hint. Both the
@@ -620,11 +666,10 @@ async function main() {
       await browser.click(".composer .text-field-expand");
       await waitFor(async () => (await placeholderOf(".expanded-text-editor textarea")).includes("也可以指挥整个团队做事情"), `team member expanded placeholder (${theme}): ${await placeholderOf(".expanded-text-editor textarea")}`);
       await browser.evaluate(`document.querySelector(".expanded-text-collapse")?.click()`);
-      // Earlier steps move Carol into a team, so pick whichever Agent the Host
       // currently reports as teamless (the row hover hint says so).
-      const teamless = await browser.evaluate(`["session-a","session-b","session-c"].find((id) => document.querySelector('[data-session-id="' + id + '"] .session')?.getAttribute('title')?.includes("未加入团队")) ?? null`);
-      assert(teamless, `the scenario must keep a teamless Agent (${theme})`);
-      await browser.click(`${rowFor(teamless)} .session`);
+      // Carol stays teamless in this scenario (nothing above moves anyone).
+      assert((await browser.evaluate(`document.querySelector('${rowFor("session-c")}')?.closest('.session-team-block')`)) === null, `the scenario must keep a teamless Agent (${theme})`);
+      await browser.click(`${rowFor("session-c")} .session`);
       await waitFor(async () => (await placeholderOf(".composer textarea")) === "输入问题，或按发送直接继续...", `teamless placeholder (${theme}): ${await placeholderOf(".composer textarea")}`);
       console.log(`team/mail acceptance: ${theme} passed`);
     }

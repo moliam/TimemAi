@@ -22,6 +22,41 @@ describe("mailbox tool presentation", () => {
     expect(html).not.toContain("&quot;to&quot;");
   });
 
+  // Every action of the mailbox schema has a presentation, so every mail
+  // call carries a banner and never folds into "tools xN".
+  it("describes team, multi and reply sends and tolerates the legacy wakeup field", () => {
+    const team = mailboxPresentation("mailbox", { action: "send_team", msg: "全员注意" })!;
+    expect(team).toEqual({ kind: "send_team", msg: "全员注意" });
+    const teamHtml = renderToStaticMarkup(<MailboxInvocation mailbox={team} />);
+    expect(teamHtml).toContain("mailbox-tool-action");
+    expect(teamHtml).toContain("全员注意");
+    const multi = mailboxPresentation("mailbox", { action: "send_multi", to: ["mb-a", " mb-b "], msg: "hi both", wakeup: "all" })!;
+    expect(multi).toEqual({ kind: "send_multi", to: ["mb-a", "mb-b"], msg: "hi both" });
+    const multiHtml = renderToStaticMarkup(<MailboxInvocation mailbox={multi} />);
+    expect(multiHtml).toContain("mb-a, mb-b");
+    expect(multiHtml).toContain("hi both");
+    const reply = mailboxPresentation("mailbox", { action: "reply", mail_id: "mail_7a3cvr", msg: "done" })!;
+    expect(reply).toEqual({ kind: "reply", mailId: "mail_7a3cvr", msg: "done" });
+    expect(renderToStaticMarkup(<MailboxInvocation mailbox={reply} />)).toContain("mail_7a3cvr");
+    expect(mailboxPresentation("mailbox", { to: "mb-x", msg: "hi", wakeup: "mention" })).toEqual({ kind: "send", to: "mb-x", msg: "hi" });
+    expect(builtInToolBanner("mailbox", { action: "send_team", msg: "x" })).toMatchObject({ kind: "mail_send_team" });
+    expect(builtInToolBanner("mailbox", { action: "send_multi", to: ["a", "b"], msg: "x" })).toMatchObject({ kind: "mail_send_multi", label: "a, b" });
+    expect(builtInToolBanner("mailbox", { action: "reply", mail_id: "m1", msg: "x" })).toMatchObject({ kind: "mail_reply", label: "m1" });
+    expect(builtInToolBanner("mailbox", { to: "a", msg: "b", wakeup: "all" })).toMatchObject({ kind: "mail_send" });
+  });
+
+  it.each([
+    { action: "send_team" }, { action: "send_team", msg: "" }, { action: "send_team", msg: "x", to: "a" },
+    { action: "send_multi", msg: "x" }, { action: "send_multi", to: [], msg: "x" }, { action: "send_multi", to: ["a", ""], msg: "x" },
+    { action: "send_multi", to: ["a"], msg: "" }, { action: "send_multi", to: "a", msg: "x" },
+    { action: "reply", msg: "x" }, { action: "reply", mail_id: "", msg: "x" }, { action: "reply", mail_id: "m1" },
+    { action: "reply", mail_id: "m1", msg: "x", to: "a" },
+    { to: "a", msg: "b", wakeup: "everyone" },
+  ])("refuses malformed team, multi, reply and wakeup inputs: %j", value => {
+    expect(mailboxPresentation("mailbox", value)).toBeUndefined();
+    expect(builtInToolBanner("mailbox", value)).toBeUndefined();
+  });
+
   it("defaults a missing action to send", () => {
     expect(mailboxPresentation("mailbox", { to: "mb-x", msg: "hi" })).toEqual({
       kind: "send",

@@ -279,14 +279,30 @@ export function selfToolPresentation(
 
 export type MailboxPresentation =
   | { kind: "send"; to: string; msg: string }
+  | { kind: "send_team"; msg: string }
+  | { kind: "send_multi"; to: string[]; msg: string }
+  | { kind: "reply"; mailId: string; msg: string }
   | { kind: "read"; mailId: string }
   | { kind: "search"; query: string }
   | { kind: "list" };
 
+// Every field of the mailbox tool schema. A call the tool accepted must
+// produce a banner: without one its row folds into "tools xN" and hides a
+// mail the Agent sent or read.
 const MAILBOX_KNOWN = new Set([
-  "action", "to", "msg", "query", "mail_id", "count",
+  "action", "to", "msg", "wakeup", "query", "mail_id", "count",
   "queue_timeout", "resp_timeout", "max_wait",
 ]);
+
+const mailboxIds = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value) || value.length === 0) return;
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !item.trim()) return;
+    ids.push(item.trim());
+  }
+  return ids;
+};
 
 export function mailboxPresentation(
   action: string,
@@ -297,13 +313,40 @@ export function mailboxPresentation(
   if (input.count !== undefined
     && (typeof input.count !== "number" || !Number.isSafeInteger(input.count)
       || input.count < 1 || input.count > 100)) return;
+  // Legacy field: accepted by the tool for older callers and ignored.
+  if (input.wakeup !== undefined && input.wakeup !== "mention" && input.wakeup !== "all") return;
   const op = input.action === undefined ? "send" : input.action;
+  const body = (input: { msg?: unknown }): string | undefined =>
+    typeof input.msg === "string" && input.msg.trim() ? input.msg : undefined;
   if (op === "send") {
     if (typeof input.to !== "string" || !input.to.trim()) return;
-    if (typeof input.msg !== "string" || !input.msg.trim()) return;
+    const msg = body(input);
+    if (!msg) return;
     if (input.query !== undefined || input.mail_id !== undefined
       || input.count !== undefined) return;
-    return { kind: "send", to: input.to.trim(), msg: input.msg };
+    return { kind: "send", to: input.to.trim(), msg };
+  }
+  if (op === "send_team") {
+    const msg = body(input);
+    if (!msg) return;
+    if (input.to !== undefined || input.query !== undefined || input.mail_id !== undefined
+      || input.count !== undefined) return;
+    return { kind: "send_team", msg };
+  }
+  if (op === "send_multi") {
+    const to = mailboxIds(input.to);
+    const msg = body(input);
+    if (!to || !msg) return;
+    if (input.query !== undefined || input.mail_id !== undefined
+      || input.count !== undefined) return;
+    return { kind: "send_multi", to, msg };
+  }
+  if (op === "reply") {
+    if (typeof input.mail_id !== "string" || !input.mail_id.trim()) return;
+    const msg = body(input);
+    if (!msg) return;
+    if (input.to !== undefined || input.query !== undefined || input.count !== undefined) return;
+    return { kind: "reply", mailId: input.mail_id.trim(), msg };
   }
   if (op === "read") {
     if (typeof input.mail_id !== "string" || !input.mail_id.trim()) return;
@@ -483,7 +526,8 @@ export function memoPresentation(action: string, input: unknown): MemoPresentati
 export type BuiltInToolBannerKind =
   | "timer_new" | "timer_delete"
   | "memo_create" | "memo_update" | "memo_delete"
-  | "mail_send" | "mail_read" | "mail_search" | "mail_list"
+  | "mail_send" | "mail_send_team" | "mail_send_multi" | "mail_reply"
+  | "mail_read" | "mail_search" | "mail_list"
   | "memory_search" | "memory_read" | "memory_write"
   | "compress" | "self_tool" | "change_cwd" | "task_finished";
 
@@ -533,6 +577,9 @@ export function builtInToolBanner(
   if (p.mailbox) {
     const mailbox = p.mailbox;
     if (mailbox.kind === "send") return { kind: "mail_send", titleKey: "tools.bannerMailSend", label: mailbox.to };
+    if (mailbox.kind === "send_team") return { kind: "mail_send_team", titleKey: "tools.bannerMailSendTeam", labelKey: "tools.bannerMailWholeTeam" };
+    if (mailbox.kind === "send_multi") return { kind: "mail_send_multi", titleKey: "tools.bannerMailSendMulti", label: mailbox.to.join(", ") };
+    if (mailbox.kind === "reply") return { kind: "mail_reply", titleKey: "tools.bannerMailReply", label: mailbox.mailId };
     if (mailbox.kind === "read") return { kind: "mail_read", titleKey: "tools.bannerMailRead", label: mailbox.mailId };
     if (mailbox.kind === "search") return { kind: "mail_search", titleKey: "tools.bannerMailSearch", label: mailbox.query };
     return { kind: "mail_list", titleKey: "tools.bannerMailList", labelKey: "tools.bannerRecentMail" };

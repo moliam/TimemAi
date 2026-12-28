@@ -76,6 +76,11 @@ describe("recent view with team blocks", () => {
     expect(styles).toContain(".session-group-unread-dot {");
     expect(styles).not.toContain(".session-group-content-indicator");
     expect(styles).toMatch(/\.session-group-list \{[^}]*min-height: 8px;/);
+    // The stroke maps one equal grid track per active row (plus the fold);
+    // the archived disclosure must stay out of that grid, or its natural
+    // height steals a track and bends the connector off the row centers.
+    expect(styles).toMatch(/\.session-group-tracks \{[^}]*grid-auto-rows: 1fr;/);
+    expect(styles).not.toMatch(/\.session-group-list \{[^}]*display: grid/);
   });
 
   it("keeps independent unread Session ids so viewing one does not clear another", () => {

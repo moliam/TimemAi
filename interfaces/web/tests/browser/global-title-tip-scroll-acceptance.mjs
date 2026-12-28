@@ -389,11 +389,15 @@ async function main() {
       `team tooltip: ${label}`,
     );
     await hover(".session-name", /未加入团队/);
-    const groups = name => host.publish({ type: "session_groups_updated", groups: [{ id: "g1", name }] });
+    // v2: a member never moves into an existing team; the Host projects the
+    // team with its admin (session-1) and the row renders in the team block.
+    const groups = name => host.publish({ type: "session_groups_updated", groups: [{ id: "g1", name, version: 2, lead_session_id: "session-1", members: [{ session_id: "session-1", display_name: SESSION_NAME, role: "admin", index: 1 }] }] });
     groups("Client A");
     host.publish({ type: "session_group_changed", session_id: "session-1", group_id: "g1" });
     await waitFor(() => browser.evaluate(`!!document.querySelector('.session-team-block .session-name')`), "session joined team");
-    await hover(".session-group-new", /Client A.*新建 Agent/);
+    // The header names its team in every control: the rename button (the
+    // v1 "new Agent" header button is gone; members are added at creation).
+    await hover('.session-group-actions button[aria-label^="重命名团队"]', /Client A/);
     await hover(".session-name", /团队: Client A/);
     await expectTeam("团队: Client A", "接入点: 未配置");
     groups("项目 Alpha");

@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { WebTurn, WebTurnUserEntry } from "../src/protocol";
 import {
+  isOutgoingMailEntry,
   isStreamMailEntry,
   isSystemTriggeredUserEntry,
   previewUserMessageText,
@@ -48,9 +50,39 @@ describe("stream mail placement", () => {
     expect(isStreamMailEntry(status, t)).toBe(false);
   });
 
+  // Mail the Agent sent is its own act in both scenes: it never takes a
+  // place in the user bubble, whether or not a human started the Turn.
+  it("always moves outgoing mail into the work stream", () => {
+    const sent = entry("hi bob", "mailbox_out", 2);
+    const receipt = entry("", "mailbox_out_status", 3);
+    for (const t of [turn("t5", [entry("send it"), sent, receipt]), turn("t6", [sent, receipt])]) {
+      expect(isStreamMailEntry(sent, t)).toBe(true);
+      expect(isStreamMailEntry(receipt, t)).toBe(true);
+      expect(isOutgoingMailEntry(sent)).toBe(true);
+      expect(isOutgoingMailEntry(receipt)).toBe(true);
+    }
+    expect(isOutgoingMailEntry(mail)).toBe(false);
+    expect(isOutgoingMailEntry(timer)).toBe(false);
+  });
+
   it("does not move timers or legacy [mailbox] text without a human entry", () => {
     expect(isStreamMailEntry(timer, turn("t3", [timer]))).toBe(false);
     expect(isStreamMailEntry(timer, turn("t4", [entry("go"), timer]))).toBe(false);
+  });
+
+  // The same renderer serves the user bubble and the work stream, and the
+  // card's direction comes from the entry alone — never from the container
+  // it happens to be placed in. Colours, face and alignment of both
+  // directions are verified in a real browser (timer-ui-acceptance.mjs).
+  it("renders one mail card whose direction is the entry's, in either place", () => {
+    const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+    expect(source).toContain('if (systemKind === "mailbox") return <MailboxEntryMessage entry={entry} />;');
+    const mailboxMessage = source.slice(source.indexOf("function MailboxEntryMessage("), source.indexOf("function renderUserEntryMessage("));
+    expect(mailboxMessage).toContain("const outgoing = isOutgoingMailEntry(entry);");
+    expect(mailboxMessage).not.toMatch(/turn-user-frame|user-supplement|closest\(/);
+    // The party card and the one-line notice both carry that direction.
+    expect(mailboxMessage.match(/data-direction=\{outgoing \? "out" : "in"\}/g)?.length).toBe(2);
+    expect(mailboxMessage).not.toContain('kind === "mailbox_out_status"');
   });
 });
 

@@ -162,6 +162,33 @@ export function MailboxInvocation({ mailbox }: { mailbox: MailboxPresentation })
         <span className="mailbox-tool-body">{mailbox.msg}</span>
       </span>
     );
+  if (mailbox.kind === "send_team")
+    return (
+      <span className="mailbox-tool-preview tool-invocation-preview" title={[t("tools.mailboxSendTeam"), mailbox.msg].join("\n")}>
+        <span className="mailbox-tool-action">{t("tools.mailboxSendTeam")}</span>
+        <span className="mailbox-tool-body">{mailbox.msg}</span>
+      </span>
+    );
+  if (mailbox.kind === "send_multi")
+    return (
+      <span
+        className="mailbox-tool-preview tool-invocation-preview"
+        title={[t("tools.mailboxSendTo", { to: mailbox.to.join(", ") }), mailbox.msg].join("\n")}
+      >
+        <span className="mailbox-tool-action">{t("tools.mailboxSendTo", { to: mailbox.to.join(", ") })}</span>
+        <span className="mailbox-tool-body">{mailbox.msg}</span>
+      </span>
+    );
+  if (mailbox.kind === "reply")
+    return (
+      <span
+        className="mailbox-tool-preview tool-invocation-preview"
+        title={[t("tools.mailboxReplyTo", { mailId: mailbox.mailId }), mailbox.msg].join("\n")}
+      >
+        <span className="mailbox-tool-action">{t("tools.mailboxReplyTo", { mailId: mailbox.mailId })}</span>
+        <span className="mailbox-tool-body">{mailbox.msg}</span>
+      </span>
+    );
   if (mailbox.kind === "read")
     return (
       <span className="mailbox-tool-preview tool-invocation-preview" title={mailbox.mailId}>

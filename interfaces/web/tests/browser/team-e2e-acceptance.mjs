@@ -1,9 +1,16 @@
 // Team end-to-end acceptance: the real `timem` binary (embedded dist) + a
 // local fake model that records every request body, driven through the real
-// WebSocket protocol and a real Chrome. Verifies the recent view with team
-// blocks, the split button and first-Agent guide against the real Host, and
-// that every model request carries a current `RESIDENT DELTA: team members` roster
-// (including a teammate's mailbox minted after the last membership event).
+// WebSocket protocol and a real Chrome. Verifies (team v2) that one
+// `session_group_create` builds the team with its admin and that every model
+// request carries the current `RESIDENT DELTA: team members` roster (a
+// teammate's mailbox minted after the last membership event, dropped when the
+// member is archived, absent for a teamless Agent); in Chrome the recent view
+// with team blocks, the split button and the real creation dialog (the typed
+// result names the admin the client enters; no first-Agent guide, no team
+// picker, no lead choice), a cancelled creation, header rename Escape/Enter,
+// delete mode, keyboard, narrow screen, light theme, the 4-member preview fold
+// and connector geometry, and external access settings that hit the target
+// Agent without starting a Turn.
 import { createStartupDiagnostics, hostRestored } from "./browser-startup.mjs";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -100,73 +107,104 @@ async function main() {
     const waitAck = (inbox, id) => waitFor(() => inbox.some((e) => e.type === "command_ack" && e.command_id === id && e.status !== "rejected" && e.status !== "failed"), async () => `ack ${id} missing: ${JSON.stringify(inbox.filter((e) => e.type === "command_ack" || e.type === "host_error").slice(-5))}`);
     send(client.ws, { type: "model_endpoint_upsert", command_id: "endpoint", endpoint: { id: "e2e", name: "E2E", model: "team-e2e", api_protocol: "openai-compatible", response_protocol: "xml", base_url: `http://127.0.0.1:${model.address().port}/v1`, api_key: "dummy", max_llm_input_tokens: 100000, max_llm_output_tokens: 2000, stream: true } });
     await waitAck(client.inbox, "endpoint");
-    // Team + two Agents through the real protocol (group_id at creation).
-    send(client.ws, { type: "session_group_create", command_id: "team", name: "E2E Team" });
-    await waitAck(client.inbox, "team");
-    const teamId = client.inbox.find((e) => e.type === "session_groups_updated")?.groups?.find((g) => g.name === "E2E Team")?.id;
+    // Team through the real protocol (v2): one `session_group_create` builds
+    // the team with its admin and the requested members, named by the Host.
+    // One Worker is requested, so the roster is 管理员-1 (the admin, "Alice"
+    // below) and Worker-1 ("Bob"); the probes address them by Session id.
+    send(client.ws, { type: "session_group_create", command_id: "team", name: "E2E Team", members: { worker: 1 } });
+    await waitFor(() => client.inbox.some((e) => e.type === "session_group_created" && e.request_id === "team"), async () => `creation result missing: ${JSON.stringify(client.inbox.filter((e) => /group|ack/.test(e.type)).slice(0, 8).map((e) => ({ type: e.type, status: e.status, error: e.error })))}`);
+    const createdResult = client.inbox.find((e) => e.type === "session_group_created" && e.request_id === "team");
+    const teamId = createdResult.group_id;
     assert(teamId, "team id");
-    const createSession = (id, name, groupId) => new Promise((res) => {
-      const before = client.inbox.length;
-      send(client.ws, { type: "session_create", command_id: id, display_name: name, workspace_dir: mem, group_id: groupId, model_endpoint_id: "e2e" });
-      waitFor(() => client.inbox.slice(before).some((e) => e.type === "session_created"), () => `${name} not created: ${JSON.stringify(client.inbox.slice(before).map((e) => e.type === "session_created" ? { type: e.type, keys: Object.keys(e), sid: e.session?.session_id } : { type: e.type, status: e.status, msg: e.message }).slice(0,12))}`).then(() => res(client.inbox.slice(before).find((e) => e.type === "session_created").session.session_id));
-    });
-    const alice = await createSession("alice", "Alice", teamId);
-    const bob = await createSession("bob", "Bob", teamId);
+    const roster = () => client.inbox.filter((e) => e.type === "session_groups_updated").at(-1)?.groups.find((g) => g.id === teamId);
+    const sessionOfRole = (role) => roster()?.members.find((m) => m.role === role && !m.archived)?.session_id;
+    await waitFor(() => sessionOfRole("admin") && sessionOfRole("worker"), async () => `both members projected: ${JSON.stringify(roster()?.members)}`);
+    const alice = sessionOfRole("admin");
+    const bob = sessionOfRole("worker");
+    assert(alice === createdResult.admin_session_id, "the typed result names the admin the roster shows");
+    // Both members use the Host's default endpoint (the environment's
+    // TIMEM_BASE_URL points at the fake model), as a created member does.
     // A model request per Session: the roster each request saw, keyed by the
     // last user message (unique per probe).
     // The resident slots ride along the user message; the roster text is the
     // slice after the slot boundary. Empty string = no slot at all.
-    const rosterFor = (probe) => { const hit = requests.filter((b) => JSON.stringify(lastUser(b)).includes(probe)).at(-1); if (!hit) return null; const whole = JSON.stringify(hit.messages.filter(m => m.role !== "system")); const at = whole.indexOf("RESIDENT DELTA: team members"); return at < 0 ? "" : whole.slice(at, at + 700); };
+    // The roster block runs from its header to the next RESIDENT DELTA header.
+    // A request is matched by its probe text, never by arrival order: a
+    // roster edit can make another Session (an archived member, an admin
+    // notice) send its own request in between.
+    const requestFor = (probe) => requests.filter((b) => JSON.stringify(lastUser(b)).includes(probe)).at(-1);
+    const rosterFor = (probe) => { const hit = requestFor(probe); if (!hit) return null; const whole = JSON.stringify(hit.messages.filter(m => m.role !== "system")); const at = whole.indexOf("RESIDENT DELTA: team members"); if (at < 0) return ""; const end = whole.indexOf("RESIDENT DELTA:", at + 10); return whole.slice(at, end < 0 ? undefined : end); };
     const probe = async (sessionId, text) => {
       const before = requests.length;
       const ackBefore = client.inbox.length;
       send(client.ws, { type: "turn_submit", command_id: `t-${text}`, session_id: sessionId, text, attachment_ids: null, input_kind: null, source_turn_id: null, role_id: null, role_ids: [] });
-      await waitFor(() => requests.length > before, () => `no model request for ${text}: logs=${JSON.stringify(logs.slice(0, 1200))} ${JSON.stringify(client.inbox.slice(ackBefore).filter((e) => ["command_ack", "host_error", "turn_queued", "turn_started"].includes(e.type)).slice(0, 6))}`, 20000);
+      await waitFor(() => requestFor(text), () => `no model request for ${text}: logs=${JSON.stringify(logs.slice(0, 1200))} ${JSON.stringify(client.inbox.slice(ackBefore).filter((e) => ["command_ack", "host_error", "turn_queued", "turn_started"].includes(e.type)).slice(0, 6))}`, 20000);
       await waitFor(() => client.inbox.slice(ackBefore).some((e) => e.type === "turn_finished"), () => `turn for ${text} did not finish: n=${requests.length} second=${JSON.stringify({ roles: (requests[before + 1]?.messages ?? []).map((m) => m.role), tail: (requests[before + 1]?.messages ?? []).slice(-2).map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)).slice(-400)) })}`, 20000);
       return rosterFor(text);
     };
-    // 1. Alice (no mailbox yet for Bob) -> placeholder; after Bob's first
-    //    mail mints his address, Alice's next request names the real id.
+    // 1. Every member holds a real address from the first request (the Host
+    //    assigns them at creation); the address is stable across a mail.
+    // v2 roster lines are `- <Host name> (<mailbox>)` with `(you)` on the
+    // reader's own line; the Host names the members, so the probes look for
+    // the role names and the mailbox, never for "Alice"/"Bob".
     const r1 = await probe(alice, "alice-probe-1");
-    assert(r1 && r1.includes("E2E Team") && r1.includes("- Bob ((no mailbox yet))"), `roster before mint: ${r1}`);
+    assert(r1 && r1.includes("E2E Team") && /- 管理员-1 \([^)]*\) \(you\)/.test(r1) && /- Worker-1 \(/.test(r1), `roster before mint: ${r1}`);
+    // v2: the Host assigns every member an address when it builds the team,
+    // so even the first request already carries real addresses (never a
+    // placeholder) on both lines.
+    const addressOf = (roster, name) => roster?.match(new RegExp(`- ${name} \\(([^)]+)\\)`))?.[1] ?? null;
+    const bobMailAtFirst = addressOf(r1, "Worker-1");
+    assert(/- Worker-1 \(id_[a-z0-9]+\)/.test(r1), `the worker's line carries his real address from the first request: ${r1}`);
+    assert(/- 管理员-1 \(id_[a-z0-9]+\) \(you\)/.test(r1), `the admin's line carries her real address from the first request: ${r1}`);
     // Bob's send is a Core topic; drive it through the real Host by having Bob
     // run a turn whose fake model output is a mailbox tool call.
     // Bob sends his first mail: mints his address. Native tool-call mode uses
     // the `mailbox` tool with `op: "send"`; resolve Alice's id from disk.
     // mailbox.json lives next to the Session metadata: <space>/sessions/<id>/.
     const mailboxName = async (sessionId) => { try { return JSON.parse(await readFile(join(mem, "sessions", sessionId, "mailbox.json"), "utf8")).mailbox_name ?? null; } catch { return null; } };
-    // Alice opens her mailbox once so she owns an address Bob can target.
-    send(client.ws, { type: "mailbox_get", command_id: "alice-mailbox", session_id: alice });
-    await waitFor(async () => (await mailboxName(alice)) !== null, "Alice's mailbox was not minted by mailbox_get", 10000);
+    // The address was assigned at creation; it is on disk next to the
+    // Session metadata.
+    await waitFor(async () => (await mailboxName(alice)) !== null && (await mailboxName(bob)) !== null, "member addresses were not persisted at creation", 10000);
     const aliceMail = await mailboxName(alice);
+    assert(aliceMail === addressOf(r1, "管理员-1") && bobMailAtFirst === (await mailboxName(bob)), "the roster lines carry the persisted addresses");
     assert(aliceMail, `alice mailbox: ${logs.slice(-500)}`);
-    nextToolCall = { probe: "bob-probe-mail", name: "mailbox", args: { op: "send", to: aliceMail, msg: "hi alice" } };
+    nextToolCall = { probe: "bob-probe-mail", name: "mailbox", args: { action: "send", to: aliceMail, msg: "hi alice" } };
     send(client.ws, { type: "turn_submit", command_id: "t-bob-mail", session_id: bob, text: "bob-probe-mail", attachment_ids: null, input_kind: null, source_turn_id: null, role_id: null, role_ids: [] });
-    await waitFor(async () => (await mailboxName(bob)) !== null, "Bob's mailbox was not minted by his first mail", 20000);
     await waitFor(() => client.inbox.some((e) => e.type === "turn_finished" && e.session_id === bob), "Bob's mail turn did not finish", 20000);
-    // 2. Alice's next request must carry Bob's real address (fix under test).
     const bobMail = await mailboxName(bob);
+    assert(bobMail === bobMailAtFirst, "the address is stable across the first mail");
     const r2 = await probe(alice, "alice-probe-2");
     assert(r2 !== null, `no request captured for alice-probe-2; models=${JSON.stringify(requests.map((b) => b.model))} firsts=${JSON.stringify(requests.map((b) => lastUser(b).slice(0, 40)))} logs=${logs.slice(0, 1500)}`);
-    assert(r2.includes(`- Bob (${bobMail})`) && !r2.includes("(no mailbox yet)"), `roster after mint: ${r2}`);
-    // 3. Bob leaves through the real command: Alice's next request drops him.
-    send(client.ws, { type: "session_group_move", command_id: "move-bob-out", session_id: bob, group_id: null });
-    await waitAck(client.inbox, "move-bob-out");
+    assert(r2.includes(`- Worker-1 (${bobMail})`), `roster after mint: ${r2}`);
+    // Delivery is the point of the send, not only the mint: Alice's mailbox
+    // holds Bob's mail from him.
+    const aliceBoxBefore = client.inbox.length;
+    send(client.ws, { type: "mailbox_get", command_id: "alice-mailbox-after", session_id: alice });
+    const delivered = () => client.inbox.slice(aliceBoxBefore).filter((e) => e.type === "mailbox_updated" && e.session_id === alice).map((e) => e.mailbox?.mails ?? []).find((mails) => mails.some((m) => m.from === bobMail && JSON.stringify(m).includes("hi alice")));
+    await waitFor(() => delivered(), "Alice's mailbox does not hold Bob's mail");
+    const aliceMails = delivered();
+    assert(aliceMails.length === 1, `exactly one mail in Alice's mailbox: ${JSON.stringify(aliceMails)}`);
+    // 3. Bob is removed through the real command (v2: removal is an archive,
+    //    an atomic roster edit; a member never "leaves"): Alice's next request
+    //    drops him and she is told there are no other members.
+    send(client.ws, { type: "session_group_member_update", command_id: "remove-bob", group_id: teamId, remove: [bob] });
+    await waitFor(() => client.inbox.some((e) => e.type === "session_group_member_result" && e.request_id === "remove-bob"), async () => `roster edit result missing: ${JSON.stringify(client.inbox.filter((e) => /group|ack/.test(e.type)).slice(-6).map((e) => ({ type: e.type, status: e.status, error: e.error })))}`);
     const r3 = await probe(alice, "alice-probe-3");
-    assert(r3 && !r3.includes("- Bob") && r3.includes("(no other members yet)"), `roster after leave: ${r3}`);
-    // 4. Alice leaves: the slot is gone.
-    send(client.ws, { type: "session_group_move", command_id: "move-alice-out", session_id: alice, group_id: null });
-    await waitAck(client.inbox, "move-alice-out");
-    const r4 = await probe(alice, "alice-probe-4");
-    assert(r4 === "", `slot must be gone after leaving: ${r4}`);
-    // 5. Deleting a non-empty team is refused by the real Host.
-    send(client.ws, { type: "session_group_move", command_id: "move-bob-in", session_id: bob, group_id: teamId });
-    await waitAck(client.inbox, "move-bob-in");
+    assert(r3 && !r3.includes("- Worker-1") && /- 管理员-1 \([^)]*\) \(you\)/.test(r3), `roster after removal: ${r3}`);
+    // 4. A teamless Agent has no roster slot at all: the default Session the
+    //    Host created at startup is standalone, so its request carries none.
+    const untitledId = client.inbox.findLast((e) => e.type === "hello")?.snapshot?.sessions?.find((x) => !x.group_id && /^Untitled \d+$/.test(x.display_name ?? ""))?.session_id;
+    assert(untitledId, "the startup default Session is projected");
+    const r4 = await probe(untitledId, "untitled-probe-4");
+    assert(r4 === "", `a teamless Agent has no roster slot: ${r4}`);
+    // 5. Deleting a non-empty team is refused by the real Host (the admin
+    //    alone keeps it non-empty; the archived Bob does not come back).
     send(client.ws, { type: "session_group_delete", command_id: "delete-nonempty", group_id: teamId });
     await waitFor(() => client.inbox.some((e) => e.type === "command_ack" && e.command_id === "delete-nonempty" && (e.status === "rejected" || e.status === "failed")) || client.inbox.some((e) => e.type === "host_error" && JSON.stringify(e).includes("session_group_not_empty")), "deleting a non-empty team must be refused");
-    console.log("PASS real Host roster: placeholder → minted mailbox → leave → slot removed; non-empty team delete refused");
+    assert(roster() && roster().id === teamId, "the team survives the refused delete");
+    console.log("PASS real Host roster: real addresses from the first request → a member's mail is delivered → member removed → no slot for a teamless Agent; non-empty team delete refused");
     // 6. Chrome against the real Host: recent view, team block, counts,
-    //    empty-team tail, split button, first-Agent guide, keyboard.
+    //    archived disclosure, split button, creation dialog, keyboard.
     browser = await startBrowser(`http://127.0.0.1:${PORT}/`);
     const exists = (sel) => browser.evaluate(`Boolean(document.querySelector(${JSON.stringify(sel)}))`);
     const text = (sel) => browser.evaluate(`document.querySelector(${JSON.stringify(sel)})?.textContent ?? ""`);
@@ -180,20 +218,13 @@ async function main() {
     await waitFor(async () => (await text(".session-team-block .session-group-count")) === "1", async () => `team count: ${await text(".session-team-block .session-group-count")}`);
     assert((await text(".session-team-block .session-group-count")) === "1", `team count: ${await text(".session-team-block .session-group-count")}`);
     assert((await browser.evaluate(`(() => { const b = document.querySelectorAll('.session-team-block')[0]; return b.querySelector('.session-group-name').textContent; })()`)) === "E2E Team", "team name");
-    // Alice is teamless and stands on her own with the hover hint.
-    assert(await browser.evaluate(`(() => { const row = ${rowFor("Alice")}; return !!row && !row.closest('.session-team-block') && (row.querySelector('.session')?.getAttribute('title') ?? '').includes('No team'); })()`), "Alice is teamless with the hover hint");
-    const chooseRequiredLead = async (groupId, sessionId) => {
-      const dialog = `document.querySelector('dialog.team-lead-required[open]')`;
-      const member = `[...${dialog}.querySelectorAll('input[type="radio"]')].find(input => input.value === ${JSON.stringify(sessionId)})`;
-      await waitFor(() => browser.evaluate(`!!${dialog} && !!${member}`), `required lead dialog offers ${sessionId}`);
-      await browser.evaluate(`${member}.click()`);
-      const confirm = `${dialog}.querySelector('[data-testid="team-lead-required-confirm"]')`;
-      await waitFor(() => browser.evaluate(`!${confirm}.disabled`), "selected lead can be confirmed");
-      await browser.evaluate(`${confirm}.click()`);
-      await waitFor(() => client.inbox.some(e => e.type === "session_groups_updated" && e.groups.some(group => group.id === groupId && group.lead_session_id === sessionId)), "Host projects the selected lead");
-      await waitFor(() => browser.evaluate(`!${dialog}`), "required dialog closes after Host projection");
-    };
-    await chooseRequiredLead(teamId, bob);
+    // v2: Alice is the admin the Host named and sits in her team block;
+    // Bob, removed above, is listed apart under the archived disclosure and
+    // the team counts active members only (the admin).
+    assert(await browser.evaluate(`(() => { const row = ${rowFor("管理员-1")}; return !!row && row.closest('.session-team-block')?.dataset.teamId === ${JSON.stringify(teamId)}; })()`), "the admin sits in her team block");
+    assert(await browser.evaluate(`(() => { const block = document.querySelector('.session-team-block[data-team-id="${teamId}"]'); const arch = block.querySelector('details.session-team-archived'); return !!arch && arch.textContent.includes("Worker-1") && !arch.open; })()`), "the removed worker is under the collapsed archived disclosure");
+    assert(!(await exists("dialog.team-lead-required[open]")), "no lead choice exists in v2");
+    assert(!(await exists(".session-team-offer")), "no first-Agent offer after a creation");
     // Split button: keyboard opens the menu, Escape closes it.
     await browser.evaluate(`document.querySelector('.split-button-arrow').focus()`);
     await waitFor(() => browser.evaluate(`document.activeElement?.classList.contains('split-button-arrow')`), "arrow must take focus");
@@ -205,83 +236,78 @@ async function main() {
     await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await waitFor(async () => !(await exists(".split-button-menu")), "Escape must close the menu");
-    // New team via the menu + form: real Host confirms -> guide -> accept ->
-    // dialog preselects the team -> create -> the new Agent lands in the team.
+    // New team (v2) via the menu + the real creation dialog: the default
+    // counts (aesthetic 0 / Worker 2 / quality 1) build four members with the
+    // admin; the Host's typed result names the admin, which the client enters
+    // with the team open. No guide, no team picker, no lead choice.
     await browser.evaluate(`document.querySelector('.split-button-arrow').click()`);
     await waitFor(() => exists(".split-button-menu"), "menu open");
     await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === 'New team')?.click()`);
-    await waitFor(() => exists(".session-group-editor"), "team form");
-    await browser.evaluate(`(() => { const input = document.querySelector('.session-group-editor input'); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'Second'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
-    // The guide is a centered native dialog that names the team.
-    await waitFor(() => exists("dialog.session-notice[open]"), "first-Agent guide after the real Host confirms the team");
-    assert((await text("dialog.session-notice[open] h2")).includes("Second"), "guide names the team");
-    assert(await browser.evaluate(`document.querySelector('dialog.session-notice[open]').querySelectorAll('.decision-actions button').length === 2`), "guide offers create and later");
-    assert(await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.at(-1)?.querySelector('.session-group-name')?.textContent; })()`) === "Second", "empty team trails the list");
-    await browser.click("dialog.session-notice[open] .decision-actions .primary");
-    await waitFor(() => exists(".new-session-backdrop"), "dialog from the guide");
-    const secondId = await browser.evaluate(`document.querySelector('.new-session-backdrop .session-group-choice select')?.value`);
-    assert(secondId && secondId !== teamId, `dialog must preselect the new team: ${secondId}`);
-    // Submit the dialog with a name; the real Host creates the Session in it.
-    await browser.evaluate(`(() => { const input = document.querySelector('.new-session-backdrop input[type="text"], .new-session-backdrop input:not([type])'); if (input) { const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'Carol'); input.dispatchEvent(new Event('input', { bubbles: true })); } })()`);
-    const createdBefore = client.inbox.filter((e) => e.type === "session_created").length;
-    await browser.evaluate(`(() => { const btn = Array.from(document.querySelectorAll('.new-session-backdrop button')).find((b) => /create|创建/i.test(b.textContent)); btn?.click(); })()`);
-    await waitFor(() => client.inbox.filter((e) => e.type === "session_created").length > createdBefore, "new Agent was not created through the real Host", 20000);
-    const carol = client.inbox.filter((e) => e.type === "session_created").at(-1).session;
-    assert(carol.group_id === secondId, `Carol must land in the new team: ${carol.group_id} vs ${secondId}`);
-    await chooseRequiredLead(secondId, carol.session_id);
-    await waitFor(async () => (await browser.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.session-team-block')).find((x) => x.querySelector('.session-group-name')?.textContent === 'Second'); return b?.querySelector('.session-group-count')?.textContent; })()`)) === "1", "Second counts its first member");
-    // The guide is gone and does not come back after a reload (UI state only).
-    assert(!(await exists("dialog.session-notice[open]")), "guide dismissed after accept");
+    const createDialog = "dialog[data-testid='team-create-dialog'][open]";
+    await waitFor(() => exists(createDialog), "creation dialog");
+    assert((await browser.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")})`)) === true, "the team name takes the focus");
+    await browser.evaluate(`(() => { const input = document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")}); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'Second'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const createSent = () => client.inbox.filter((e) => e.type === "command_ack" && e.command_id && e.status === "accepted").length;
+    await browser.evaluate(`document.querySelector(${JSON.stringify(createDialog + " [data-testid='team-create-submit']")}).click()`);
+    await waitFor(() => exists("[data-testid='team-entered-notice']"), "the client enters the admin the typed result names");
+    await waitFor(async () => !(await exists(createDialog)), "creation dialog closes on the result");
+    await waitFor(async () => (await browser.evaluate(`(() => { const b = Array.from(document.querySelectorAll('.session-team-block')).find((x) => x.querySelector('.session-group-name')?.textContent === 'Second'); return b?.querySelector('.session-group-count')?.textContent; })()`)) === "4", "Second counts its four members");
+    const secondBlock = `Array.from(document.querySelectorAll('.session-team-block')).find((x) => x.querySelector('.session-group-name')?.textContent === 'Second')`;
+    const secondId = await browser.evaluate(`(${secondBlock}).dataset.teamId`);
+    assert(secondId && secondId !== teamId, `a new team: ${secondId}`);
+    // The entered admin is the Host's named admin, selected, with no offer
+    // or notice dialog left open.
+    assert(await browser.evaluate(`(() => { const block = (${secondBlock}); const admin = block.querySelector('[data-session-id] button.session[aria-current="page"]'); const name = admin?.closest('[data-session-id]')?.querySelector('.session-name')?.textContent; return block.querySelector('.session-team-archived') === null && name === '管理员-1'; })()`), "the Host-named admin is entered and the team is whole");
+    assert(!(await exists("dialog.session-notice[open]")) && !(await exists(".session-team-offer")), "no guide or offer after the creation");
+    assert(!(await exists(".new-session-backdrop .session-group-choice")), "no team picker exists for a new Agent");
 
     // 7. Edge cases on the real Host ----------------------------------------
     const teamBlock = (name) => `Array.from(document.querySelectorAll('.session-team-block')).find((b) => (b.querySelector('.session-group-name')?.textContent ?? b.querySelector('.session-group-name-editor input')?.value) === ${JSON.stringify(name)})`;
     const commandTypes = () => client.inbox.filter((e) => e.type === "command_ack").length;
     const key = async (k, code, vk, text) => { await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk, ...(text ? { text, unmodifiedText: text } : {}) }); await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk }); };
-    // Guide: "Later" dismisses for good (UI state only, survives a reload).
+    // Cancelling the creation builds nothing, and nothing survives a reload:
+    // the entered-admin notice is UI state for the team just entered, never a
+    // replayed command or a stored offer.
     await browser.evaluate(`document.querySelector('.split-button-arrow').click()`);
-    await waitFor(() => exists(".split-button-menu"), "menu open for team 3");
+    await waitFor(() => exists(".split-button-menu"), "menu open for a cancelled creation");
     await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === 'New team')?.click()`);
-    await waitFor(() => exists(".session-group-editor"), "team form 3");
-    await browser.evaluate(`(() => { const input = document.querySelector('.session-group-editor input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Third'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    await browser.evaluate(`document.querySelector('.session-group-editor')?.requestSubmit()`);
-    await waitFor(() => exists("dialog.session-notice[open]"), "guide for Third");
-    await browser.click("dialog.session-notice[open] .decision-actions .secondary");
-    await waitFor(async () => !(await exists("dialog.session-notice[open]")), "Later must dismiss the guide");
+    await waitFor(() => exists("dialog[data-testid='team-create-dialog'][open]"), "creation dialog for a cancelled creation");
+    await browser.evaluate(`(() => { const input = document.querySelector("dialog[data-testid='team-create-dialog'][open] .team-create-name input"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Cancelled'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const groupsBeforeCancel = client.inbox.filter((e) => e.type === "session_groups_updated").at(-1)?.groups.length ?? 0;
+    await key("Escape", "Escape", 27);
+    await waitFor(async () => !(await exists("dialog[data-testid='team-create-dialog'][open]")), "Escape closes the creation dialog");
+    assert((client.inbox.filter((e) => e.type === "session_groups_updated").at(-1)?.groups.length ?? 0) === groupsBeforeCancel && !(await browser.evaluate(`Array.from(document.querySelectorAll('.session-group-name')).some((el) => el.textContent === 'Cancelled')`)), "a cancelled creation builds nothing");
     await browser.call("Page.reload", { ignoreCache: true });
     await waitFor(() => exists(".session-team-block"), "reloaded");
-    assert(!(await exists("dialog.session-notice[open]")), "the guide must not come back after a reload");
-    // Team header rename: inline editor, Escape cancels, Enter commits to the Host.
-    const thirdId = await browser.evaluate(`(${teamBlock("Third")}).dataset.teamId`);
+    assert(!(await exists("[data-testid='team-entered-notice']")) && !(await exists("dialog.session-notice[open]")) && !(await exists(".session-team-offer")), "no notice, guide or offer comes back after a reload");
+    // Team header rename: inline editor, Escape cancels, Enter commits to the
+    // Host; the name is restored through the same path so later scenes keep
+    // their fixture names.
     const teamById = (id) => `document.querySelector('.session-team-block[data-team-id="${id}"]')`;
-    await browser.evaluate(`(${teamBlock("Third")}).querySelector('.session-group-actions button[aria-label^="Rename"]').click()`);
-    await waitFor(() => exists(".session-group-name-editor input"), async () => `rename editor: buttons=${JSON.stringify(await browser.evaluate(`Array.from((${teamBlock("Third")}).querySelectorAll('.session-group-actions button')).map((b) => b.getAttribute('aria-label'))`))}`);
-    await browser.evaluate(`(() => { const input = (${teamById(thirdId)}).querySelector('.session-group-name-editor input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Cancelled'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const renameTo = async (id, from, name) => {
+      await browser.evaluate(`(${teamById(id)}).querySelector('.session-group-actions button[aria-label^="Rename"]').click()`);
+      await waitFor(() => exists(".session-group-name-editor input"), async () => `rename editor: buttons=${JSON.stringify(await browser.evaluate(`Array.from((${teamById(id)}).querySelectorAll('.session-group-actions button')).map((b) => b.getAttribute('aria-label'))`))}`);
+      await browser.evaluate(`(() => { const input = (${teamById(id)}).querySelector('.session-group-name-editor input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(name)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    };
+    await renameTo(teamId, "E2E Team", "Cancelled");
     await key("Escape", "Escape", 27);
     await waitFor(async () => !(await exists(".session-group-name-editor")), "Escape closes the rename editor");
-    assert(await browser.evaluate(`!!(${teamBlock("Third")})`), "Escape must not rename");
-    await browser.evaluate(`(${teamBlock("Third")}).querySelector('.session-group-actions button[aria-label^="Rename"]').click()`);
-    await waitFor(() => exists(".session-group-name-editor input"), "rename editor 2");
-    await browser.evaluate(`(() => { const input = (${teamById(thirdId)}).querySelector('.session-group-name-editor input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Renamed'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    assert(await browser.evaluate(`!!(${teamBlock("E2E Team")})`) && !client.inbox.some((e) => e.type === "session_groups_updated" && e.groups.some((g) => g.id === teamId && g.name === "Cancelled")), "Escape must not rename");
+    await renameTo(teamId, "E2E Team", "Renamed");
     await key("Enter", "Enter", 13, "\r");
     await waitFor(async () => (await browser.evaluate(`!!(${teamBlock("Renamed")})`)) && !(await exists(".session-group-name-editor")), "Enter must commit the rename through the Host");
-    assert(client.inbox.some((e) => e.type === "session_groups_updated" && e.groups.some((g) => g.id === thirdId && g.name === "Renamed")), "Host confirmed the rename");
-    // Deleting an empty team needs a second click; the first only arms it.
-    const acksBeforeDelete = commandTypes();
-    await browser.evaluate(`(${teamBlock("Renamed")}).querySelector('.session-group-actions button[aria-label^="Delete"]').click()`);
-    await sleep(150);
-    assert(commandTypes() === acksBeforeDelete, "the first delete click must only arm the confirmation");
-    assert(await browser.evaluate(`(${teamBlock("Renamed")}).querySelector('.session-group-actions button.confirming') !== null`), "the delete button is armed");
-    await browser.evaluate(`(${teamBlock("Renamed")}).querySelector('.session-group-actions button[aria-label^="Delete"]').click()`);
-    await waitFor(async () => !(await browser.evaluate(`!!(${teamBlock("Renamed")})`)), "the empty team disappears after the confirmed delete");
+    assert(client.inbox.some((e) => e.type === "session_groups_updated" && e.groups.some((g) => g.id === teamId && g.name === "Renamed")), "Host confirmed the rename");
+    await renameTo(teamId, "Renamed", "E2E Team");
+    await key("Enter", "Enter", 13, "\r");
+    await waitFor(async () => (await browser.evaluate(`!!(${teamBlock("E2E Team")})`)) && !(await exists(".session-group-name-editor")), "the fixture name is restored through the Host");
     // A non-empty team cannot be deleted: the button is disabled with the reason.
     assert(await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Delete"]').disabled`), "non-empty team delete is disabled");
-    assert((await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Delete"]').title`)).includes("Move every Agent out"), "disabled delete explains why");
+    assert((await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Delete"]').title`)).includes("Only a team without members"), "disabled delete explains why");
     // Delete mode disables every creation/team control and hides the guide.
     await browser.evaluate(`document.querySelector('.session-delete-manage').click()`);
     await waitFor(() => exists(".session-management-actions.deleting"), "delete mode");
     assert(await browser.evaluate(`document.querySelector('.split-button-arrow').disabled && document.querySelector('.split-button-main').disabled`), "split button disabled in delete mode");
-    assert(await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-new').disabled && (${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Rename"]').disabled`), "team header controls disabled in delete mode");
+    assert(await browser.evaluate(`(${teamBlock("E2E Team")}).querySelector('.session-group-actions button[aria-label^="Rename"]').disabled && !(${teamBlock("E2E Team")}).querySelector('.session-group-new')`), "team header controls disabled in delete mode (no new-Agent button on a header in v2)");
     await browser.evaluate(`document.querySelector('.session-delete-cancel').click()`);
     await waitFor(async () => !(await exists(".session-management-actions.deleting")), "delete mode left");
     assert(!(await browser.evaluate(`document.querySelector('.split-button-arrow').disabled`)), "split button re-enabled after delete mode");
@@ -309,8 +335,13 @@ async function main() {
     // Check compact hit targets and probe the SVG against actual icon centers,
     // without tying its geometry to a viewBox or a particular row height.
     async function checkBranches(team, expanded) {
-      const geometry = await browser.evaluate(`(() => {
+      // Measure in one evaluate that yields null while the heading is in its
+      // rename-editor state (no badge) and retry, so a transient editor
+      // from the previous scene can never be read as geometry.
+      let geometry = null;
+      await waitFor(async () => { geometry = await browser.evaluate(`(() => {
         const team = ${teamBlock(team)};
+        if (!team?.querySelector('.session-group-icon')) return null;
         const badge = team.querySelector('.session-group-icon').getBoundingClientRect();
         const count = team.querySelector('.session-group-count').getBoundingClientRect();
         const path = team.querySelector('.session-team-branches path');
@@ -322,7 +353,11 @@ async function main() {
           point.y = y;
           return path.isPointInStroke(point.matrixTransform(inverse));
         };
-        const rows = [...team.querySelectorAll('.session-row, .session-team-more')];
+        // The stroke serves the active rows and the fold only; the archived
+        // disclosure is history and is measured apart (below). By meaning,
+        // not by a wrapper class, so an older build still reports the real
+        // geometry instead of "no rows".
+        const rows = [...team.querySelectorAll('.session-row:not(.session-team-archived *), .session-team-more')];
         const targets = rows.map(row => row.querySelector('.session-member-icon, .session-team-more > svg').getBoundingClientRect());
         const hitHeights = rows.map(row => (row.querySelector('.session') ?? row).getBoundingClientRect().height);
         const rects = rows.map(row => row.getBoundingClientRect());
@@ -346,7 +381,7 @@ async function main() {
           gaps,
           fits: !fold || fold.scrollWidth <= fold.clientWidth,
         };
-      })()`);
+      })()`); return geometry; }, async () => `team block ${team} never showed its badge: ${await browser.evaluate(`JSON.stringify(Array.from(document.querySelectorAll('.session-team-block')).map((b) => [b.dataset.teamId, b.querySelector('.session-group-name')?.textContent, !!b.querySelector('.session-group-icon'), !!b.querySelector('.session-group-tracks')]))`)}`);
       // Header decorations sit below the interactive row scale. A narrow,
       // hovered heading can hide the count, so only measure it when shown.
       assert(geometry.badgeHeight > 0 && geometry.badgeHeight <= 20
@@ -362,10 +397,61 @@ async function main() {
         && geometry.fits && geometry.expanded === expanded, `team branches (${team}): ${JSON.stringify(geometry)}`);
     }
     await checkBranches("E2E Team", null);
+    // One active member and one archived: the archived disclosure lives
+    // outside the row grid, so opening or closing it must not move the
+    // stroke against the active row (the regression: its natural height
+    // stole a grid track and bent the tail off the icon center). Measure
+    // before, with the disclosure open, and after closing it again.
+    {
+      const block = teamBlock("E2E Team");
+      const archivedToggle = `(${block})?.querySelector('details.session-team-archived > summary')`;
+      const measure = async () => browser.evaluate(`(() => {
+        const team = ${block};
+        const details = team.querySelector('details.session-team-archived');
+        const row = team.querySelector('.session-row:not(.session-team-archived *)');
+        const icon = row.querySelector('.session-member-icon').getBoundingClientRect();
+        const path = team.querySelector('.session-team-branches path');
+        const box = path.getBoundingClientRect();
+        const inverse = path.getScreenCTM().inverse();
+        const point = path.ownerSVGElement.createSVGPoint();
+        const onStroke = (x, y) => { point.x = x; point.y = y; return path.isPointInStroke(point.matrixTransform(inverse)); };
+        const badge = team.querySelector('.session-group-icon').getBoundingClientRect();
+        const spine = badge.left + badge.width / 2;
+        // The reference is the active row itself: the disclosure sits below
+        // the active rows (never between the heading and them) and the row
+        // does not move when it opens or closes.
+        const rowBox = row.getBoundingClientRect();
+        return {
+          open: details.open,
+          iconLeft: icon.left, iconRight: icon.right, iconCenter: icon.top + icon.height / 2,
+          lineLeft: box.left, lineRight: box.right,
+          anchored: Math.abs(box.left - spine) < 1,
+          elbow: onStroke(box.right - 1, icon.top + icon.height / 2),
+          // The stroke never reaches into the icon's horizontal span.
+          clear: box.right <= icon.left,
+          rowHeight: rowBox.height,
+          detailsBelow: details.getBoundingClientRect().top >= rowBox.bottom - 1,
+        };
+      })()`);
+      const sameGeometry = (a, b) => ["anchored", "elbow", "clear", "detailsBelow"].every((key) => a[key] === b[key])
+        && ["iconLeft", "iconRight", "iconCenter", "lineLeft", "lineRight", "rowHeight"].every((key) => Math.abs(a[key] - b[key]) < 1);
+      const collapsed = await measure();
+      assert(collapsed.anchored && collapsed.elbow && collapsed.clear && collapsed.detailsBelow, `collapsed archived disclosure, one active member: ${JSON.stringify(collapsed)}`);
+      // Open, then close: the active row, the stroke and the grid must not
+      // move in either direction (the disclosure only grows below the grid).
+      for (const open of [true, false]) {
+        await browser.evaluate(`${archivedToggle}.click()`);
+        const disclosureOpen = () => browser.evaluate(`(${block})?.querySelector('details.session-team-archived')?.open`);
+        await waitFor(async () => (await disclosureOpen()) === open, `archived disclosure ${open ? "opens" : "closes"}`);
+        await browser.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const state = await measure();
+        assert(state.open === open && sameGeometry(state, collapsed), `${open ? "open" : "re-closed"} archived disclosure keeps the stroke on the active row: ${JSON.stringify({ state, collapsed })}`);
+      }
+    }
     // Preview fold: 4 members show 3 + "1 more"; expanding shows all and folds back.
     const moreTeam = client.inbox.filter((e) => e.type === "session_groups_updated").at(-1).groups.find((g) => g.name === "Second");
-    const createdIds = [];
-    for (const name of ["Dave", "Erin", "Frank"]) { const before = client.inbox.filter((e) => e.type === "session_created").length; send(client.ws, { type: "session_create", command_id: `c-${name}`, display_name: name, workspace_dir: mem, group_id: moreTeam.id, model_endpoint_id: "e2e" }); await waitFor(() => client.inbox.filter((e) => e.type === "session_created").length > before, `${name} created`, 20000); createdIds.push(client.inbox.filter((e) => e.type === "session_created").at(-1).session.session_id); }
+    // Second was built with four members by the creation dialog above (v2:
+    // members are never moved in from outside), so the preview folds it.
     // Three visible rows are also valid *before* the fourth event reaches
     // Chrome. Wait for the projected total and preview in the same paint.
     await waitFor(() => browser.evaluate(`(() => {
@@ -451,7 +537,7 @@ async function main() {
     assert(await browser.evaluate(`Array.from(document.querySelectorAll('.session-list [data-session-id]')).every((row) => row.closest('.session-team-block') === row.closest('.session-team-block') && (row.closest('.session-team-block') ? row.closest('.session-team-block').querySelectorAll('[data-session-id]').length >= 1 : true))`), "every row is in at most one block");
     // Real Chrome + embedded WebUI + real Host. Only model and lark-cli are mocked.
     const zoe = await browser.evaluate(`(${rowFor("Zoe")}).dataset.sessionId`);
-    await browser.evaluate(`(${rowFor("Alice")}).querySelector('.session').click()`);
+    await browser.evaluate(`(${rowFor("管理员-1")}).querySelector('.session').click()`);
     await waitFor(() => exists(`[data-session-id="${alice}"].active`), "Alice selected before external access setup");
     const from = client.inbox.length;
     const modelBefore = requests.length;
@@ -516,7 +602,15 @@ async function main() {
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button')?.click()`);
     await waitFor(() => exists("dialog.external-access .external-access-dot.listening"), "Host reports Feishu listening");
     assert(await status(zoe) === 404, "Feishu works with General disabled");
-    await waitFor(async () => (await readFile(replies, "utf8")).split("\n").filter(Boolean).map(JSON.parse).some(r => r.message_id === "om_managed_owner" && r.text === "ok"), "Feishu mock receives reply from its own request");
+    // The owner's event must start a Turn whose reply the mock records. If
+    // the Host drops the event before its binding is adopted (a Host race:
+    // the stream is consumed before `adopt` registers the binding), no model
+    // request carries the owner frame; say so instead of a bare timeout.
+    const ownerRequest = () => requests.filter((b) => JSON.stringify(b.messages.filter((m) => m.role === "user")).includes("hello from managed feishu")).length;
+    await waitFor(async () => (await readFile(replies, "utf8")).split("\n").filter(Boolean).map(JSON.parse).some(r => r.message_id === "om_managed_owner" && r.text === "ok"), async () => {
+      let recorded = []; try { recorded = (await readFile(replies, "utf8")).split("\n").filter(Boolean).map(JSON.parse); } catch {}
+      return `Feishu mock receives reply from its own request: model requests carrying the owner event=${ownerRequest()} (0 = the Host admitted no Turn for the owner's event), replies recorded=${JSON.stringify(recorded.map((r) => [r.message_id, r.text]))}`;
+    }, 15000);
     await browser.call("Page.reload", { ignoreCache: true });
     await waitFor(() => browser.evaluate(`!!${rowFor("Zoe")}`), "Zoe after Feishu settings refresh");
     await openPanel();
@@ -532,9 +626,8 @@ async function main() {
       && ownerReplies[0].profile === "smoke-profile" && ownerReplies[0].text === "ok" && ownerReplies[0].key.endsWith(":seq1"),
       "one scoped reply reaches only the owner message on its original profile");
     console.log("PASS external access in Chrome vs real Host: menu target, no setup Turn, both tabs save and refresh, owner Feishu mock reply, disable");
-    console.log("PASS edge cases: one default Session (never on reload), guide Later, rename Escape/Enter, two-step delete, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast, 4-member fold both ways, teamless row on its own");
-    console.log("unused-marker( guide Later + reload, rename Escape/Enter, two-step delete, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast, 4-member fold, block follows activity");
-    console.log("PASS Chrome vs real Host: team block/count/empty tail, split button keyboard, first-Agent guide → dialog preselect → created in team");
+    console.log("PASS edge cases: one default Session (never on reload), cancelled creation, no notice after reload, rename Escape/Enter, non-empty delete disabled, delete mode, Space/blur, narrow screen, light contrast");
+    console.log("PASS Chrome vs real Host: team block/count/archived disclosure, split button keyboard, creation dialog → typed result names the admin → entered, no guide/picker/lead choice");
   } finally {
     try { await browser?.close?.(); } catch {}
     host.kill("SIGTERM"); await sleep(300); if (host.exitCode === null) host.kill("SIGKILL");

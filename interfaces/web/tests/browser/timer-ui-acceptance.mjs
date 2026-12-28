@@ -427,6 +427,44 @@ async function main() {
       && expandedMail.geometry.withinViewport && expandedMail.geometry.bodyWhiteSpace === "pre-wrap",
       `expanded long mail must wrap inside its card: ${JSON.stringify(expandedMail.geometry)}`);
     await streamMailBounds(false);
+    // The direction is the card's own: outgoing mail the Agent sent is a
+    // cream card in the agent's face at the right edge of the agent text
+    // area, never in the user bubble; received mail is blue in both the
+    // work stream and the mail-started bubble, painted by the card and not
+    // by its container. Same in dark and light.
+    const outCard = '[data-turn-id="mail-status"] .mail-card.out';
+    const bubbleIn = '[data-turn-id="mail-group"] .mail-card.in';
+    const streamIn = `${plain} .user-supplement-line .mail-card.in`;
+    const mailStyle = (selector) => browser.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null;
+      const cs = getComputedStyle(el); const rect = el.getBoundingClientRect();
+      const area = el.closest('.turn-stream-tools') ?? el.closest('.turn-user-frame'); const areaRect = area.getBoundingClientRect();
+      const row = el.closest('.turn-work-item'); const bubble = el.closest('.turn-user-content');
+      return { bg: cs.backgroundColor, color: cs.color, font: cs.fontFamily, weight: cs.fontWeight,
+        inBubble: !!el.closest('.turn-user-frame'), right: Math.round(rect.right), left: Math.round(rect.left),
+        areaRight: Math.round(areaRect.right), areaLeft: Math.round(areaRect.left),
+        rowBg: row ? getComputedStyle(row).backgroundColor : null, rowIcon: row ? getComputedStyle(row.querySelector('.activity-mark')).display : null,
+        bubbleBg: bubble ? getComputedStyle(bubble).backgroundColor : null,
+        icon: el.querySelector('.mailbox-entry-glyph')?.classList.contains('lucide-send') };
+    })()`);
+    const agentFace = () => browser.evaluate(`(() => { const cs = getComputedStyle(document.querySelector('[data-turn-id="mail-status"] .turn-final-delivery')); return { font: cs.fontFamily, weight: cs.fontWeight }; })()`);
+    const seen = {};
+    for (const theme of ["dark", "light"]) {
+      await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+      const out = await mailStyle(outCard), bubble = await mailStyle(bubbleIn), stream = await mailStyle(streamIn), face = await agentFace();
+      assert(out && bubble && stream, `mail cards missing in ${theme}`);
+      assert(!out.inBubble && out.icon, `outgoing mail must be in the work stream with the Send icon: ${JSON.stringify(out)}`);
+      assert(out.bg !== "rgba(0, 0, 0, 0)" && out.bg !== stream.bg && out.bg !== bubble.bg, `outgoing mail is cream, not the incoming blue: ${JSON.stringify({ out, bubble, stream })}`);
+      assert(out.font === face.font && out.weight === face.weight, `outgoing mail uses the agent text face: ${JSON.stringify({ out, face })}`);
+      assert(out.rowBg === "rgba(0, 0, 0, 0)" && out.rowIcon === "none" && out.rowIcon !== null, `the supplement row does not frame outgoing mail: ${JSON.stringify(out)}`);
+      assert(Math.abs(out.right - out.areaRight) <= 1, `outgoing mail is aligned to the right edge of the agent text area: ${JSON.stringify(out)}`);
+      assert(bubble.inBubble && !stream.inBubble, `incoming mail: one in the mail-started bubble, one in the work stream: ${JSON.stringify({ bubble, stream })}`);
+      assert(bubble.bg === stream.bg && bubble.color === stream.color && bubble.bg !== "rgba(0, 0, 0, 0)", `incoming mail is the same blue in both places: ${JSON.stringify({ bubble, stream })}`);
+      assert(bubble.bubbleBg === "rgba(0, 0, 0, 0)", `a mail-only bubble adds no fill of its own: ${JSON.stringify(bubble)}`);
+      seen[theme] = { out: out.bg, in: bubble.bg };
+    }
+    assert(seen.dark.out !== seen.light.out && seen.dark.in !== seen.light.in, `both themes paint mail: ${JSON.stringify(seen)}`);
+    await browser.evaluate(`document.documentElement.dataset.theme = "dark"`);
     const statusCard = '[data-turn-id="mail-status"] .mail-card';
     await waitFor(() => exists(statusCard), "metadata-only outgoing mail missing");
     assert(await browser.evaluate(`(() => {

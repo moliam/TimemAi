@@ -2239,20 +2239,65 @@ body {
 .turn-user-entry + .turn-user-entry { border-color: #3b5366; }
 .turn-user-entry > span { color: #8fc3e8; }
 .turn-user-entry.approval { background: #22313d; color: #c3d1da; }
-/* Timer-fired and mailbox-injected entries are runtime-generated, never
-   hand-typed: off-white fill with dark text. */
-.turn-user-entry.timer,
-.turn-user-entry.mailbox { background: #cdd4da; color: #262f38; }
-.turn-user-entry.timer > span,
-.turn-user-entry.mailbox > span { color: #52606a; }
+/* Timer-fired entries are runtime-generated, never hand-typed: off-white
+   fill with dark text. Mail cards are not styled here: a card carries its
+   own direction and paints itself, the same inside the bubble and inside the
+   work stream. */
+.turn-user-entry.timer { background: #cdd4da; color: #262f38; }
+.turn-user-entry.timer > span { color: #52606a; }
 .mailbox-entry-head { margin: 0 0 5px; overflow-wrap: anywhere; }
 .mailbox-entry-glyph { display: inline-block; vertical-align: -.13em; margin-inline-end: 5px; color: inherit; opacity: .8; }
 .turn-user-entry.system-triggered .mailbox-entry-glyph { width: 13px; height: 13px; }
 .mailbox-entry-head > span { margin: 0; }
+/* A mail card owns its direction. Received mail keeps the blue of the user
+   side it answers on; mail the Agent sent is the Agent's own act, so it takes
+   the agent text face and a cream fill, and is aligned to the agent text area
+   inside the work stream. Both look the same wherever the Host places them. */
 .mail-card { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
-.mail-card .mailbox-entry-head { margin: 0; }
-.mail-card .mailbox-entry-head > span { margin-inline-end: 8px; }
-.mail-card .mailbox-entry-head .mailbox-entry-glyph { width: 1.2em; height: 1.2em; opacity: 1; vertical-align: -.22em; margin-inline-end: 3px; }
+.mail-card.in { background: #263746; color: #e7f1f8; }
+.mail-card.in dt { color: #8fc3e8; }
+.mail-card.out {
+  padding: 10px 14px;
+  border-radius: 16px 16px 4px 16px;
+  background: #efe4cc;
+  color: #2f2718;
+  font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif;
+  font-weight: var(--agent-font-weight);
+  font-size: var(--content-size);
+  line-height: 1.58;
+}
+.mail-card.out dt, .mail-card.out dt > span { color: #6f5a2e; }
+.mail-card.in dt > span { color: #8fc3e8; }
+/* A receipt or status line has no parties to list: it is a one-line notice
+   carrying the same direction colours as the card it belongs to. */
+.mail-notice { display: block; padding: 5px 10px; border-radius: 12px 12px 4px 12px; }
+.mail-notice .mailbox-entry-glyph { width: 1.2em; height: 1.2em; opacity: 1; vertical-align: -.22em; margin-inline-end: 6px; }
+.mail-notice > span { margin: 0; }
+.mail-notice.in { background: #263746; color: #e7f1f8; font-size: 12px; line-height: 1.5; }
+.mail-notice.out { background: #efe4cc; color: #2f2718; font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); font-size: var(--content-size); line-height: 1.58; }
+:root[data-theme="light"] .mail-notice.in { background: #d9edff; color: #17324d; }
+:root[data-theme="light"] .mail-notice.out { background: #fbf3e0; color: #3d3120; }
+.mail-card > dt .mailbox-entry-glyph, .mail-card dd .mailbox-entry-glyph { width: 1.2em; height: 1.2em; opacity: 1; vertical-align: -.22em; margin-inline-end: 3px; }
+.mail-card > dt > span, .mail-card dd > span { margin-inline-end: 8px; }
+:root[data-theme="light"] .mail-card.out { background: #fbf3e0; color: #3d3120; }
+:root[data-theme="light"] .mail-card.out dt, :root[data-theme="light"] .mail-card.out dt > span { color: #7a5c1c; }
+:root[data-theme="light"] .mail-card.in dt > span { color: #286792; }
+:root[data-theme="light"] .mail-card.in { background: #d9edff; color: #17324d; }
+:root[data-theme="light"] .mail-card.in dt { color: #286792; }
+/* In the work stream the Agent's own mail sits at the agent text area: the
+   supplement row loses its user-bubble fill, the icon column collapses and the
+   cream card is aligned to the right edge of that area. */
+.turn-stream-tools .turn-work-item.user-supplement.mail-out {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+  margin: 10px 0;
+  width: 100%;
+}
+.turn-stream-tools .turn-work-item.user-supplement.mail-out > .activity-mark { display: none; }
+.turn-work-item.user-supplement.mail-out > .user-supplement-line { width: fit-content; max-width: 100%; margin-inline-start: auto; }
+:root[data-theme="light"] .turn-stream-tools .turn-work-item.user-supplement.mail-out { background: transparent; }
 .mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 3px; align-items: baseline; margin: 0 0 3px; font-size: 12px; line-height: 1.35; }
 .mail-card dt { font: 600 11px/1.35 var(--insights-title-font); white-space: nowrap; text-align: end; }
 .mail-card dd { margin: 0; min-width: 0; display: flex; align-items: baseline; gap: 4px; }
@@ -2283,8 +2328,14 @@ body {
 .system-entry-toggle:focus-visible { outline: 1px solid currentColor; }
 .turn-user-content.system-only { background: #cdd4da; color: #262f38; border-color: #b9c3cb; }
 :root[data-theme="light"] .turn-user-content.system-only { background: #e6eaee; color: #38424c; border-color: #cdd5dc; }
-:root[data-theme="light"] .turn-user-entry.timer,
-:root[data-theme="light"] .turn-user-entry.mailbox { background: #e6eaee; color: #38424c; }
+:root[data-theme="light"] .turn-user-entry.timer { background: #e6eaee; color: #38424c; }
+/* Inside the bubble a mail card paints itself: a bubble whose entries are
+   all mail adds no grey fill, padding or rule of its own, so the blue is not
+   doubled by grey. Its radius and clipping stay, so the card reads as the
+   bubble. Timer-only bubbles keep the neutral system fill above. */
+.turn-user-content.system-only:has(.turn-user-entry.mailbox) { background: transparent; border-color: transparent; padding: 0; }
+.turn-user-content.system-only:has(.turn-user-entry.mailbox) .turn-user-entry.mailbox { padding: 0; background: transparent; }
+.turn-user-content.system-only .turn-user-entry.mailbox + .turn-user-entry.mailbox { border-top: 0; margin-top: 8px; }
 :root[data-theme="light"] .turn-user-content,
 :root[data-theme="light"] .turn-stream-tools .turn-work-item.user-supplement { background: #d9edff; color: #17324d; }
 :root[data-theme="light"] .turn-user-entry { color: #17324d; }
@@ -4635,7 +4686,17 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   background: color-mix(in srgb, var(--management-card) 55%, var(--management-panel));
   box-shadow: none;
 }
+/* The list is only the collapsible region (aria-controls target). */
 .session-group-list {
+  min-height: 8px;
+}
+.session-group-list[hidden] { display: none; }
+/* One equal grid track per active row and per fold: the branch stroke maps
+   its viewBox onto exactly these tracks, so the archived disclosure (which
+   has its own natural height) stays outside the grid, right below it. The
+   gutter is on the tracks so the stroke keeps its offset from the team
+   axis; the archived disclosure indents to the same edge. */
+.session-group-tracks {
   position: relative;
   min-height: 8px;
   padding-left: var(--team-gutter);
@@ -4643,9 +4704,8 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   grid-template-columns: minmax(0, 1fr);
   grid-auto-rows: 1fr;
 }
-.session-group-list[hidden] { display: none; }
 /* Inset both edges within each track so equal-track branch centers stay put. */
-.session-group-list > :is(.session-row, .session-team-more) { margin-block: 0.5px; }
+.session-group-tracks > :is(.session-row, .session-team-more) { margin-block: 0.5px; }
 .session-team-branches {
   position: absolute;
   top: 0;
@@ -4748,7 +4808,8 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .session-archived-mark { flex: none; margin-left: 6px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 650; letter-spacing: .02em; line-height: 16px; background: #26312e; color: #9aa8a4; }
 .session-group-archived-count { flex: none; margin-left: 2px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--management-border, #2a3532); color: var(--management-muted, #7f918c); font-size: 10px; font-weight: 600; letter-spacing: .02em; line-height: 15px; }
 /* Archived members: history, folded under the active roster and visually apart. */
-.session-team-archived { margin: 2px 0 2px 14px; padding-left: 8px; border-left: 1px dashed #2f3b37; }
+/* Same left edge as before the split: the list gutter plus the old inset. */
+.session-team-archived { margin: 2px 0 2px calc(var(--team-gutter) + 14px); padding-left: 8px; border-left: 1px dashed #2f3b37; }
 .session-team-archived > summary { list-style: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 0; font-size: 11px; color: var(--management-muted, #7f918c); cursor: pointer; user-select: none; }
 .session-team-archived > summary::-webkit-details-marker { display: none; }
 .session-team-archived > summary::before { content: ""; width: 0; height: 0; border-left: 4px solid currentColor; border-top: 3px solid transparent; border-bottom: 3px solid transparent; transition: transform .12s; }
