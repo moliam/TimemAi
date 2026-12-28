@@ -75,6 +75,54 @@ const groupTurn = () => ({
       ] },
   }],
 });
+// A receipt the Host submits as its own Turn (no active Turn to join), a
+// legacy plain notice and a body with explicit line breaks: each must keep
+// exactly one time, the notice its notice shape, the body its line breaks.
+const receiptTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-receipt", created_at_ms: now + 5,
+  user_entries: [{ kind: "mailbox_status", text: "[mailbox] 已读通知", created_at_ms: now + 5 }],
+});
+const legacyNoticeTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-legacy", created_at_ms: now + 6,
+  user_entries: [{ kind: "mailbox", text: "[mailbox] 投递提醒：请稍后复查", created_at_ms: now + 6 }],
+});
+const lineBreakTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-lines", created_at_ms: now + 7,
+  user_entries: [{ kind: "mailbox", text: "[mailbox] id_lines 发来 mail:\nfirst line\nsecond line\nthird line", created_at_ms: now + 7 }],
+});
+// A timer whose prompt carries line breaks: one line is shown, the rest is
+// reachable, and the breaks survive the expansion (the shared body renderer
+// keeps this for every system entry, not only mail).
+const timerLinesTurn = () => ({
+  ...plainTaskTurn(), turn_id: "timer-lines", created_at_ms: now + 8,
+  user_entries: [{ kind: "timer", text: "[timer:多行提示] first line\nsecond line\nthird line", created_at_ms: now + 8 }],
+});
+// A recipient known only by id: on a phone the id is its only name and
+// must stay visible, unlike an id that merely repeats a name.
+const idOnlyTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-id-only", created_at_ms: now + 9,
+  user_entries: [{ kind: "mailbox", text: "[mailbox] id_solo 发来 mail:\n仅 ID 的收件人。", created_at_ms: now + 9,
+    mail_card: { version: 1, mail_id: "mail_id_only", direction: "in", sender: { id: "id_solo", name: "Solo" },
+      recipients: [{ id: "id_recipient_only", name: null, status: "accepted" }] } }],
+});
+// Two parties with the same short name and different ids: on a phone both
+// repeating ids step aside, so a touch user needs one visible, focusable way
+// to read them (the card's details entry), not a hover title.
+const sameNameTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-same-name", created_at_ms: now + 10,
+  user_entries: [{ kind: "mailbox", text: "[mailbox] id_ssssssss 发来 mail:\n同名不同 ID。", created_at_ms: now + 10,
+    mail_card: { version: 1, mail_id: "mail_same_name", direction: "in", sender: { id: "id_ssssssss", name: "Review" },
+      recipients: [{ id: "id_rrrrrrrr", name: "Review", status: "accepted" }] } }],
+});
+// A named recipient on an outgoing status card: the Host attaches recipient
+// names, and the card has no details entry, so on a phone its id must stay
+// readable outright (the repeating-id rule is an incoming card's affair).
+const namedOutTurn = () => ({
+  ...plainTaskTurn(), turn_id: "mail-named-out", created_at_ms: now + 11,
+  user_entries: [{ kind: "mailbox_out_status", text: "[mailbox] 投递完成", created_at_ms: now + 11,
+    mail_card: { version: 1, mail_id: "mail_named_out", direction: "out", sender: { id: "id_self", name: "Self" },
+      recipients: [{ id: "id_rrrrrrrr", name: "Review", status: "accepted" }] } }],
+});
 const plainTaskTurn = () => ({
   turn_id: "turn-plain-task", state: "finished", created_at_ms: now,
   user_entries: [
@@ -107,7 +155,7 @@ const session = () => ({
   timers: authoritativeTimers,
   contexts: [{ context_id: "context-1", current_dir: "/work", worker_ids: ["worker-1"] }],
   workers: [worker("ready")], active_context_id: "context-1", primary_worker_id: "worker-1",
-  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), groupTurn(), statusTurn(), timerFiredTurn(), resumeTurn()],
+  attachments: [], roles: [], messages: [], turns: [plainTaskTurn(), groupTurn(), statusTurn(), timerFiredTurn(), resumeTurn(), receiptTurn(), legacyNoticeTurn(), lineBreakTurn(), timerLinesTurn(), idOnlyTurn(), sameNameTurn(), namedOutTurn()],
   history_before_cursor: null, history_has_more: false,
   active_turn_id: null, cancelling_turn_id: null, pending_turn_id: null,
   message_queue: {
@@ -397,36 +445,48 @@ async function main() {
     const streamMail = await browser.evaluate(`Array.from(document.querySelectorAll('${plain} .user-supplement-line')).filter(line => line.querySelector('.mailbox-entry-head')).map(line => line.textContent)`);
     assert(streamMail.length === 2, `expected the mail and its receipt in the stream: ${JSON.stringify(streamMail)}`);
     assert(streamMail.some(text => text.startsWith("来自：") && text.includes("id_peer") && text.includes("请顺便检查 README。")), `mail sender/body missing: ${JSON.stringify(streamMail)}`);
-    assert(streamMail.includes("已读通知"), `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
+    // The receipt notice now carries its own time text after the notice.
+    assert(streamMail.filter(text => text.includes("已读通知")).length === 1, `mailbox receipt missing or duplicated: ${JSON.stringify(streamMail)}`);
     assert(await browser.evaluate(`Array.from(document.querySelectorAll('.mailbox-entry-head')).every(head => {
       const icon = head.firstElementChild;
       return icon?.matches('svg.mailbox-entry-glyph') && icon.getAttribute('aria-hidden') === 'true'
-        && getComputedStyle(icon).display === 'inline-block' && !head.querySelector('.mailbox-entry-badge');
+        && icon.getBoundingClientRect().width >= 10 && !head.querySelector('.mailbox-entry-badge');
     })`), "mail cards and receipts must lead with a small inline icon");
+    // The card gives the mail body a two-line preview, then the toggle
+    // reveals the rest. Collapsed, the body is clamped to exactly two lines
+    // of the card's width (cut vertically, never widened or scrolled
+    // sideways); expanded, the whole text wraps inside the card.
     const streamMailBounds = async (expanded) => {
       const line = `${plain} .user-supplement-line:has(.mailbox-entry-head)`;
       if (expanded) await browser.evaluate(`document.querySelector('${line} .system-entry-toggle')?.click()`);
       await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
       const toggle = await browser.evaluate(`Boolean(document.querySelector('${line} .system-entry-toggle'))`);
       return { toggle, geometry: await browser.evaluate(
-        `(() => { const line = document.querySelector('${line}'); const item = line.closest('.turn-work-item'); const body = line.querySelector('.system-entry-text-body');
-           const rect = item.getBoundingClientRect();
-           return { expanded: line.querySelector('.system-entry-text').classList.contains('expanded') === ${expanded},
+        `(() => { const line = document.querySelector('${line}'); const item = line.closest('.turn-work-item'); const text = line.querySelector('.system-entry-text'); const body = line.querySelector('.system-entry-text-body');
+           const rect = item.getBoundingClientRect(); const cs = getComputedStyle(body);
+           return { expanded: text.classList.contains('expanded') === ${expanded},
                     itemOverflow: item.scrollWidth - item.clientWidth, lineOverflow: line.scrollWidth - line.clientWidth,
-                    bodyWhiteSpace: getComputedStyle(body).whiteSpace, withinViewport: rect.right <= innerWidth + 1,
-                    bodyClipped: ${expanded} || body.scrollWidth > body.clientWidth }; })()`),
+                    bodyWhiteSpace: cs.whiteSpace, lineClamp: cs.webkitLineClamp, withinViewport: rect.right <= innerWidth + 1,
+                    sidewaysOverflow: body.scrollWidth - body.clientWidth, cutLines: body.scrollHeight - body.clientHeight,
+                    rows: Math.round(body.getBoundingClientRect().height / parseFloat(cs.lineHeight)) }; })()`),
       };
     };
     const collapsedMail = await streamMailBounds(false);
     assert(collapsedMail.toggle, "long mail body must offer an expand toggle");
     assert(collapsedMail.geometry.expanded && collapsedMail.geometry.itemOverflow <= 1 && collapsedMail.geometry.lineOverflow <= 1
-      && collapsedMail.geometry.withinViewport && collapsedMail.geometry.bodyClipped && collapsedMail.geometry.bodyWhiteSpace === "nowrap",
-      `collapsed long mail must stay inside its card: ${JSON.stringify(collapsedMail.geometry)}`);
+      && collapsedMail.geometry.withinViewport && collapsedMail.geometry.sidewaysOverflow <= 1 && collapsedMail.geometry.cutLines > 0
+      && collapsedMail.geometry.bodyWhiteSpace === "pre-wrap" && collapsedMail.geometry.lineClamp === "2" && collapsedMail.geometry.rows === 2,
+      `collapsed long mail shows a two-line preview inside its card: ${JSON.stringify(collapsedMail.geometry)}`);
     const expandedMail = await streamMailBounds(true);
     assert(expandedMail.geometry.expanded && expandedMail.geometry.itemOverflow <= 1 && expandedMail.geometry.lineOverflow <= 1
-      && expandedMail.geometry.withinViewport && expandedMail.geometry.bodyWhiteSpace === "pre-wrap",
+      && expandedMail.geometry.withinViewport && expandedMail.geometry.sidewaysOverflow <= 1 && expandedMail.geometry.cutLines <= 1
+      && expandedMail.geometry.bodyWhiteSpace === "pre-wrap" && expandedMail.geometry.rows > 2,
       `expanded long mail must wrap inside its card: ${JSON.stringify(expandedMail.geometry)}`);
     await streamMailBounds(false);
+    // A short body never carries a control that would reveal nothing (the
+    // resource notice is one short line; the timer prompt above is long).
+    assert(await browser.evaluate(`(() => { const body = document.querySelector('${plain} .turn-user-entry.resource_observation .system-entry-text-body'); return body && body.textContent === '资源使用提醒' && body.scrollHeight <= body.clientHeight + 1 && !document.querySelector('${plain} .turn-user-entry.resource_observation .system-entry-toggle'); })()`),
+      "a short system body offers no expand toggle");
     // The direction is the card's own: outgoing mail the Agent sent is a
     // cream card in the agent's face at the right edge of the agent text
     // area, never in the user bubble; received mail is blue in both the
@@ -465,20 +525,188 @@ async function main() {
     }
     assert(seen.dark.out !== seen.light.out && seen.dark.in !== seen.light.in, `both themes paint mail: ${JSON.stringify(seen)}`);
     await browser.evaluate(`document.documentElement.dataset.theme = "dark"`);
+    // The incoming card is built to be read, in both themes and at 320px:
+    // two compact route rows (From, then -> To) with the party field on the
+    // label's own line; the id yields to the name but stays inspectable; the
+    // bubble repeats no time under the card — the card carries its own full
+    // local time, never clipped, named for assistive tech.
+    for (const [theme, width] of [["dark", 1280], ["light", 1280], ["light", 320], ["dark", 320]]) {
+      await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      await browser.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+      await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
+      const readable = await browser.evaluate(`(() => {
+        const card = document.querySelector('[data-turn-id="mail-group"] .mail-card'); const cardRect = card.getBoundingClientRect();
+        const route = card.querySelector('.mail-card-route');
+        const rows = [...card.querySelectorAll('.mail-route-field')].map((field) => { const label = field.querySelector('.mail-route-label'); const parties = field.querySelector('.mail-parties');
+          const l = label.getBoundingClientRect(), v = parties.getBoundingClientRect();
+          return { label: [...field.querySelectorAll('.mail-route-label')].map((e) => e.textContent).join(''), arrow: !!field.querySelector('.mail-route-arrow[aria-hidden="true"]'),
+            sameLine: Math.abs(l.top - v.top) < 6, labelFirst: l.left <= v.left + 1, onRoute: (() => { const rt = route.getBoundingClientRect(); return l.top >= rt.top - 1 && l.bottom <= rt.bottom + 1; })(), clipped: parties.scrollWidth - parties.clientWidth,
+            partiesWidth: Math.round(parties.getBoundingClientRect().width) }; });
+        const routeLine = { top: Math.round(route.getBoundingClientRect().top - cardRect.top), height: Math.round(route.getBoundingClientRect().height), fields: rows.length,
+          oneLine: rows.every((r) => r.onRoute), timeOnRoute: (() => { const time = card.querySelector('.mail-card-time'); if (!time) return false; const t = time.getBoundingClientRect(), r = route.getBoundingClientRect(); return t.top >= r.top - 1 && t.bottom <= r.bottom + 1; })(),
+          cardHeight: Math.round(cardRect.height), overflow: route.scrollWidth - route.clientWidth };
+        const id = card.querySelector('.mail-party-name + .mail-party-id'); const time = card.querySelector('.mail-card-time');
+        const name = card.querySelector('.mail-party-name');
+        return { rows, routeLine,
+          idSubdued: parseFloat(getComputedStyle(id).opacity) < parseFloat(getComputedStyle(name).opacity) && parseFloat(getComputedStyle(id).fontSize) <= parseFloat(getComputedStyle(name).fontSize),
+          idTitle: id.title, idText: id.textContent,
+          time: time && { text: time.textContent, aria: time.getAttribute('aria-label'), datetime: time.getAttribute('datetime'),
+            // The card formats with the browser's own locale; expect exactly that, not a fixed 24h pattern.
+            expected: new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(new Date(${JSON.stringify(now)})),
+            clipped: time.scrollWidth - time.clientWidth + time.scrollHeight - time.clientHeight,
+            inside: card.contains(time) && time.getBoundingClientRect().right <= cardRect.right && time.getBoundingClientRect().bottom <= cardRect.bottom,
+            fontSize: parseFloat(getComputedStyle(time).fontSize) },
+          bubbleTime: !!card.closest('.turn-user-content')?.querySelector('.turn-entry-time'),
+          overflow: card.scrollWidth - card.clientWidth, withinViewport: cardRect.right <= innerWidth + 1 };
+      })()`);
+      // Design (aesthetic lead): one route line "From: sender -> To: recipients",
+      // the time at its end, the card no taller than the two-line body needs,
+      // and the recipients keep room to be read at every width (never crushed
+      // to nothing by the sender and the fold button).
+      // Above the narrowest phones the route is one line (≤24px) and the card
+      // no taller than the two-line body plus the phone's details entry needs
+      // (≤130px); at ≤340 the recipients move to a second route line so
+      // nothing is crushed (route ≤48px, card ≤150px).
+      const oneLine = width > 340;
+      assert(readable.rows.length === 2 && readable.rows.every((r, index) => r.label === ["来自：", "接收："][index] && r.sameLine && r.labelFirst)
+        && !readable.rows[0].arrow && readable.rows[1].arrow && readable.routeLine.timeOnRoute
+        && (oneLine ? readable.routeLine.oneLine && readable.routeLine.height <= 24 && readable.routeLine.cardHeight <= 130 : readable.routeLine.height <= 48 && readable.routeLine.cardHeight <= 150)
+        && readable.routeLine.overflow <= 1 && readable.rows[1].partiesWidth >= (width <= 340 ? 60 : 72),
+        `incoming card reads as one route line at ${theme}/${width}: ${JSON.stringify(readable)}`);
+      // At phone widths an id that repeats a name steps aside and comes back
+      // when the list is opened; the name keeps the full id on hover so
+      // same-name parties stay tellable apart; an id that is the party's
+      // only name stays; the route itself fits, not only the card.
+      const ids = await browser.evaluate(`(() => {
+        const card = document.querySelector('[data-turn-id="mail-group"] .mail-card'); const route = card.querySelector('.mail-card-route');
+        const named = card.querySelector('.mail-route-field:not(.is-sender) .mail-party-name + .mail-party-id');
+        const name = card.querySelector('.mail-route-field:not(.is-sender) .mail-party-name');
+        const only = document.querySelector('[data-turn-id="mail-id-only"] .mail-route-field:not(.is-sender) .mail-party-id');
+        return { named: named ? getComputedStyle(named).display : null, nameTitle: name?.title ?? null,
+          only: only ? getComputedStyle(only).display : null, onlyText: only?.textContent ?? null,
+          routeFits: route.scrollWidth <= route.clientWidth + 1, docScroll: document.documentElement.scrollWidth - innerWidth };
+      })()`);
+      assert(width > 480 ? ids.named !== "none" : ids.named === "none", `a repeating id yields its room only at phone widths (${width}): ${JSON.stringify(ids)}`);
+      assert(ids.nameTitle === `小明 (${longMailId})`, `the name carries the full id on hover (${width}): ${JSON.stringify(ids)}`);
+      assert(ids.only !== "none" && /^inline/.test(ids.only) && ids.onlyText === "id_recipient_only", `an id that is the only name stays visible (${width}): ${JSON.stringify(ids)}`);
+      assert(ids.routeFits && ids.docScroll <= 1, `the route fits the card and the page never scrolls sideways (${width}): ${JSON.stringify(ids)}`);
+      // An outgoing card with a named recipient keeps its id at every width:
+      // it has no details entry, so a hidden id there would be unreadable
+      // on a phone. It stays one line, fits, and carries no button.
+      const namedOut = await browser.evaluate(`(() => { const card = document.querySelector('[data-turn-id="mail-named-out"] .mail-card'); const id = card.querySelector('.mail-party-id'); const route = card.querySelector('.mail-card-route');
+        return { idText: id?.textContent, idVisible: !!id && getComputedStyle(id).display !== 'none' && id.getBoundingClientRect().width > 0, idTitle: card.querySelector('.mail-party-name')?.title,
+          routeH: Math.round(route.getBoundingClientRect().height), overflow: route.scrollWidth - route.clientWidth, docScroll: document.documentElement.scrollWidth - innerWidth,
+          buttons: card.querySelectorAll('button').length, labels: [...card.querySelectorAll('.mail-route-label')].map((e) => e.textContent).join('') }; })()`);
+      assert(namedOut.idText === "id_rrrrrrrr" && namedOut.idVisible && namedOut.idTitle === "Review (id_rrrrrrrr)" && namedOut.overflow <= 1 && namedOut.docScroll <= 1 && namedOut.buttons === 0 && namedOut.labels === "发送接收：" && namedOut.routeH <= (width > 340 ? 24 : 48),
+        `a named outgoing recipient keeps its readable id (${width}): ${JSON.stringify(namedOut)}`);
+      if (width <= 480) {
+        // A CDP Enter activates a focused <button> only when the keydown
+        // carries text (as a real keyboard does); without it nothing fires
+        // and a keyboard check would pass on a stale state.
+        const pressEnter = async () => {
+          await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r", unmodifiedText: "\r" });
+          await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+          await browser.evaluate(`new Promise(r => requestAnimationFrame(r))`);
+        };
+        // Touch and keyboard, no hover: both repeating ids are hidden until
+        // the card's details entry is opened by a real tap or by Enter on the
+        // focused button; then both full ids are visible on the card.
+        const same = '[data-turn-id="mail-same-name"]';
+        const idsState = () => browser.evaluate(`(() => { const card = document.querySelector('${same} .mail-card'); return [...card.querySelectorAll('.mail-party-id')].map((e) => ({ text: e.textContent, visible: getComputedStyle(e).display !== 'none' && e.getBoundingClientRect().width > 0 })); })()`);
+        const entry = () => browser.evaluate(`(() => { const card = document.querySelector('${same} .mail-card'); const button = card.querySelector('.mail-card-details'); if (!button) return null; const r = button.getBoundingClientRect(); return { visible: getComputedStyle(button).display !== 'none' && r.width >= 24 && r.height >= 24, x: r.left + r.width / 2, y: r.top + r.height / 2, expanded: button.getAttribute('aria-expanded') }; })()`);
+        // The previous width's keyboard check left the entry open (two
+        // Enters: close, reopen); start this width from the closed state.
+        if ((await entry())?.expanded === "true") {
+          await browser.evaluate(`document.querySelector('${same} .mail-card-details').focus()`);
+          await pressEnter();
+        }
+        const hiddenBefore = (await idsState()).every((id) => id.text !== "id_ssssssss" && id.text !== "id_rrrrrrrr" ? true : !id.visible);
+        const first = await entry();
+        assert(hiddenBefore && first && first.visible && first.expanded === "false", `same-name ids step aside while the details entry is visible and tappable (${width}): ${JSON.stringify({ ids: await idsState(), first })}`);
+        // Real tap on the visible button. The sidebar's close transition
+        // (200ms) is still running right after the viewport narrows; a tap
+        // that lands on it would be swallowed, so wait until it is hidden.
+        await waitFor(async () => browser.evaluate(`(() => { const sb = document.querySelector('.sidebar'); return !sb || getComputedStyle(sb).visibility === 'hidden' || sb.getBoundingClientRect().right <= 0; })()`), `the sidebar has finished sliding out of the phone viewport (${width})`);
+        await browser.evaluate(`document.querySelector('${same}').scrollIntoView({ block: "center" })`);
+        await browser.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const target = await entry();
+        await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x: target.x, y: target.y, button: "left", clickCount: 1 });
+        await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: target.x, y: target.y, button: "left", clickCount: 1 });
+        await waitFor(async () => (await idsState()).filter((id) => id.visible).length === 2, `a tap on the details entry shows both same-name ids (${width})`);
+        const tapped = await entry();
+        assert(tapped.expanded === "true", `the tapped entry reports its open state (${width}): ${JSON.stringify(tapped)}`);
+        // Keyboard: focus the entry and press Enter to close and reopen it.
+        await browser.evaluate(`document.querySelector('${same} .mail-card-details').focus()`);
+        const focused = await browser.evaluate(`document.activeElement === document.querySelector('${same} .mail-card-details')`);
+        // Close, then reopen: both full ids hide, then show again.
+        await pressEnter();
+        const closedByKeyboard = await idsState();
+        assert(closedByKeyboard.every((id) => !id.visible), `Enter on the focused entry closes the details (${width}): ${JSON.stringify(closedByKeyboard)}`);
+        await pressEnter();
+        const afterKeyboard = await idsState();
+        assert(focused && afterKeyboard.every((id) => id.visible), `Enter on the focused entry reopens every id (${width}): ${JSON.stringify(afterKeyboard)}`);
+        assert(await browser.evaluate(`(() => { const card = document.querySelector('${same} .mail-card'); const route = card.querySelector('.mail-card-route'); return route.scrollWidth <= route.clientWidth + 1 && card.scrollWidth <= card.clientWidth + 1; })()`), `the opened details fit the card (${width})`);
+      }
+      assert(readable.idSubdued && readable.idTitle && readable.idTitle.length > 10 && readable.idText.includes(readable.idTitle),
+        `the id yields to the name and stays inspectable: ${JSON.stringify(readable)}`);
+      assert(readable.time && readable.time.text === readable.time.expected && readable.time.aria === readable.time.text && readable.time.datetime === new Date(now).toISOString()
+        && readable.time.clipped <= 1 && readable.time.inside && readable.time.fontSize < 12 && !readable.bubbleTime,
+        `the card carries its own full time, unclipped, once: ${JSON.stringify(readable.time)}`);
+      assert(readable.overflow <= 1 && readable.withinViewport, `incoming card fits ${theme}/${width}: ${JSON.stringify(readable)}`);
+    }
+    await browser.call("Emulation.clearDeviceMetricsOverride", {});
+    await browser.evaluate(`document.documentElement.dataset.theme = "dark"`);
+    // The arrow is drawn, not written: the accessibility tree names the
+    // recipients term as its plain label only, no stray "→" word.
+    const ax = await browser.call("Accessibility.getFullAXTree", {});
+    // The route is plain text, not a term list: assistive tech reads the two
+    // labels as words and never a stray arrow.
+    const staticTexts = ax.nodes.filter((node) => node.role?.value === "StaticText").map((node) => (node.name?.value ?? "").trim());
+    assert(staticTexts.includes("来自：") && staticTexts.includes("接收：") && !staticTexts.includes("→"),
+      `the route reads as its labels to assistive tech: ${JSON.stringify(staticTexts.filter((t) => t.includes("：") || t === "→"))}`);
+    // A receipt Turn of its own and a legacy plain notice keep exactly one
+    // time each: inside the notice, with its datetime and matching name.
+    for (const [turnId, selector] of [["mail-receipt", ".mail-notice"], ["mail-legacy", ".mail-notice"]]) {
+      const times = await browser.evaluate(`(() => { const turn = document.querySelector('[data-turn-id="${turnId}"]'); return [...turn.querySelectorAll('time')].map((time) => ({ inNotice: !!time.closest('${selector}'), datetime: time.getAttribute('datetime'), aria: time.getAttribute('aria-label'), text: time.textContent, noticeShape: !!turn.querySelector('${selector} > .mailbox-entry-glyph') && turn.querySelector('${selector}').textContent.trim().length < 40 })); })()`);
+      assert(times.length === 1 && times[0].inNotice && /^\d{4}-\d{2}-\d{2}T/.test(times[0].datetime) && times[0].aria === times[0].text && times[0].noticeShape,
+        `${turnId} keeps exactly one time inside its notice: ${JSON.stringify(times)}`);
+    }
+    // A body with explicit line breaks keeps them: two lines shown, the
+    // third makes the toggle appear, expanding shows all three.
+    const linesBody = '[data-turn-id="mail-lines"] .system-entry-text-body';
+    await browser.evaluate(`document.querySelector('[data-turn-id="mail-lines"] .turn-user-frame')?.scrollIntoView()`);
+    const lineState = () => browser.evaluate(`(() => { const body = document.querySelector('${linesBody}'); const cs = getComputedStyle(body); return { rows: Math.round(body.getBoundingClientRect().height / parseFloat(cs.lineHeight)), whiteSpace: cs.whiteSpace, clamp: cs.webkitLineClamp, cut: body.scrollHeight - body.clientHeight, toggle: !!document.querySelector('[data-turn-id="mail-lines"] .system-entry-toggle'), expanded: body.parentElement.classList.contains('expanded') }; })()`);
+    const linesCollapsed = await lineState();
+    assert(linesCollapsed.rows === 2 && linesCollapsed.whiteSpace === "pre-wrap" && linesCollapsed.clamp === "2" && linesCollapsed.cut > 0 && linesCollapsed.toggle && !linesCollapsed.expanded,
+      `explicit line breaks show two lines and offer the third: ${JSON.stringify(linesCollapsed)}`);
+    await browser.evaluate(`document.querySelector('[data-turn-id="mail-lines"] .system-entry-toggle').click()`);
+    await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
+    const linesExpanded = await lineState();
+    assert(linesExpanded.rows === 3 && linesExpanded.expanded && linesExpanded.cut <= 1, `expanding shows every line: ${JSON.stringify(linesExpanded)}`);
+    // A short multi-line system prompt (timer) keeps the same interaction.
+    const timerLinesBody = '[data-turn-id="timer-lines"] .system-entry-text-body';
+    const timerLinesState = () => browser.evaluate(`(() => { const body = document.querySelector('${timerLinesBody}'); const cs = getComputedStyle(body); return { rows: Math.round(body.getBoundingClientRect().height / parseFloat(cs.lineHeight)), whiteSpace: cs.whiteSpace, clamp: cs.webkitLineClamp, cut: body.scrollHeight - body.clientHeight, toggle: !!document.querySelector('[data-turn-id="timer-lines"] .system-entry-toggle'), expanded: body.parentElement.classList.contains('expanded') }; })()`);
+    const timerLinesCollapsed = await timerLinesState();
+    assert(timerLinesCollapsed.rows === 1 && timerLinesCollapsed.whiteSpace === "pre-wrap" && timerLinesCollapsed.clamp === "1" && timerLinesCollapsed.cut > 0 && timerLinesCollapsed.toggle && !timerLinesCollapsed.expanded,
+      `a multi-line timer prompt stays one line and expandable: ${JSON.stringify(timerLinesCollapsed)}`);
+    await browser.evaluate(`document.querySelector('[data-turn-id="timer-lines"] .system-entry-toggle').click()`);
+    await browser.evaluate(`new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)))`);
+    const timerLinesExpanded = await timerLinesState();
+    assert(timerLinesExpanded.rows === 3 && timerLinesExpanded.expanded && timerLinesExpanded.cut <= 1, `expanding a timer prompt keeps its line breaks: ${JSON.stringify(timerLinesExpanded)}`);
     const statusCard = '[data-turn-id="mail-status"] .mail-card';
     await waitFor(() => exists(statusCard), "metadata-only outgoing mail missing");
     assert(await browser.evaluate(`(() => {
       const el = document.querySelector('${statusCard}');
       const parties = el.querySelectorAll('.mail-party-status');
-      return el.querySelector('.mailbox-entry-head').textContent === '发送接收：'
-        && el.querySelector('dt .lucide-send') && el.querySelectorAll('dd').length === 1 && !el.textContent.includes('id_sender')
+      return [...el.querySelectorAll('.mail-route-label')].map((e) => e.textContent).join('') === '发送接收：'
+        && el.querySelector('.mail-card-route > .lucide-send') && el.querySelectorAll('.mail-route-field').length === 1 && !el.textContent.includes('id_sender')
         && parties.length === 2 && parties[0].offsetTop === parties[1].offsetTop
         && [...parties].every(p => p.textContent === '✓' && p.classList.contains('accepted') && p.getAttribute('aria-label'))
         && el.querySelector('.mail-party-separator')?.textContent.trim() === ';'
         && el.textContent.includes('id_only') && !el.textContent.includes('FORBIDDEN_BODY')
         && !el.querySelector('.system-entry-text,button');
     })()`), "outgoing status must show recipients without a body or toggle");
-    const shortRow = `${statusCard} dd:last-child`;
+    const shortRow = `${statusCard} .mail-route-field`;
     // With bare ✓ chips the short list is ~114px wide, so the field must be
     // squeezed below that to exercise the real overflow path.
     await click(`document.querySelector('${shortRow}').style.width = '60px'`);
@@ -489,47 +717,64 @@ async function main() {
     await waitFor(async () => !await exists(`${shortRow} button`), "a widened field must release its toggle");
     const group = '[data-turn-id="mail-group"] .mail-card';
     await waitFor(() => exists(group), "opening mail card missing");
-    const checkHeader = async (selector, outgoing, labels) => {
+    const checkHeader = async (selector, outgoing, labels, width) => {
       const result = await browser.evaluate(`(() => {
         const card = document.querySelector('${selector}');
-        const terms = [...card.querySelectorAll('dt')], fields = [...card.querySelectorAll('dd')];
-        return { labels: terms.map(t => t.textContent),
-          inline: terms.every((t,i) => Math.abs(t.getBoundingClientRect().top - fields[i].getBoundingClientRect().top) < 5),
-          rows: card.querySelector('dl').offsetHeight, overflow: card.scrollWidth - card.clientWidth,
-          icon: !!terms[0].querySelector('${outgoing ? ".lucide-send" : ".lucide-mail"}'),
-          standalone: !!card.querySelector(':scope > .mailbox-entry-head') };
+        const fields = [...card.querySelectorAll('.mail-route-field')];
+        return { labels: fields.map((f) => [...f.querySelectorAll('.mail-route-label')].map((l) => l.textContent).join('')),
+          inline: fields.every((f) => Math.abs(f.querySelector('.mail-route-label').getBoundingClientRect().top - f.querySelector('.mail-parties').getBoundingClientRect().top) < 5),
+          rows: card.querySelector('.mail-card-route').offsetHeight, overflow: card.scrollWidth - card.clientWidth,
+          icon: !!card.querySelector('.mail-card-route > ${outgoing ? ".lucide-send" : ".lucide-mail"}'),
+          standalone: !!card.querySelector(':scope > .mailbox-entry-head:not(.mail-card-route)') };
       })()`);
+      // One route line; at ≤340 the recipients take a second line (≤48px).
       assert(result.labels.join() === labels && result.inline && result.icon && !result.standalone && result.overflow <= 1
-        && result.rows <= (outgoing ? 24 : 48), `mail header: ${JSON.stringify(result)}`);
+        && result.rows <= (width > 340 ? 24 : 48), `mail header is one route line: ${JSON.stringify(result)}`);
     };
     for (const width of [1280, 390, 320]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
-      const buttons = `${group} dd button`;
-      await waitFor(() => browser.evaluate(`document.querySelectorAll('${buttons}[aria-expanded="false"]').length === 2`), `long mail fields not folded at ${width}`);
-      await checkHeader(group, false, "来自：,接收：");
-      await checkHeader(statusCard, true, "发送接收：");
-      assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.clientHeight < 24 && e.scrollWidth > e.clientWidth)`), "fields must default to one line");
-      for (const index of [1, 0]) {
-        await click(`document.querySelectorAll('${buttons}')[${index}].click()`);
-        await waitFor(() => browser.evaluate(`document.querySelectorAll('${buttons}[aria-expanded="true"]').length === ${2-index}`), "fields should expand independently");
+      const buttons = `${group} .mail-route-field button`;
+      // Every field is one line; a field whose list really overflows offers a
+      // folded button, one that fits offers none (a phone hides the repeating
+      // id, which can make the sender fit).
+      await waitFor(async () => browser.evaluate(`[...document.querySelectorAll('${group} .mail-route-field')].every((field) => { const list = field.querySelector('.mail-parties'); const button = field.querySelector('button[aria-expanded="false"]'); return list.clientHeight < 24 && (list.scrollWidth > list.clientWidth + 1 ? !!button : !button); })`), `fields fold exactly where they overflow at ${width}`);
+      // Above 340 the long recipients list needs the fold; at ≤340 it owns
+      // the second route line, where the same list fits and needs no fold
+      // (nothing hidden, nothing to open) — either way it is fully readable.
+      assert(await browser.evaluate(`(() => { const field = document.querySelector('${group} .mail-route-field:not(.is-sender)'); const list = field.querySelector('.mail-parties'); return field.querySelector('button[aria-expanded="false"]') !== null || (list.scrollWidth <= list.clientWidth + 1 && field.getBoundingClientRect().width >= 150); })()`), `the long recipients are readable, folded or whole, at ${width}`);
+      await checkHeader(group, false, "来自：,接收：", width);
+      await checkHeader(statusCard, true, "发送接收：", width);
+      // Each field expands on its own, from the last to the first; a field
+      // without a button (it fits) simply stays as it is.
+      const foldCount = await browser.evaluate(`document.querySelectorAll('${buttons}').length`);
+      for (let opened = 1; opened <= foldCount; opened += 1) {
+        await click(`document.querySelectorAll('${buttons}')[${foldCount - opened}].click()`);
+        await waitFor(() => browser.evaluate(`document.querySelectorAll('${buttons}[aria-expanded="true"]').length === ${opened}`), "fields should expand independently");
       }
-      assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.clientHeight > 24 && e.scrollWidth <= e.clientWidth + 1) && !document.querySelector('${group} .system-entry-text.expanded')`), "unfolded identities must wrap without opening the body");
+      assert(await browser.evaluate(`[...document.querySelectorAll('${group} .mail-parties')].every(e => e.classList.contains('expanded') ? e.clientHeight > 24 && e.scrollWidth <= e.clientWidth + 1 : e.clientHeight < 24) && !document.querySelector('${group} .system-entry-text.expanded')`), "unfolded identities must wrap without opening the body");
       const result = await browser.evaluate(`(() => {
         const card = document.querySelector('${group}');
-        const head = card.querySelector('.mailbox-entry-head');
-        return { direction: head.textContent, headFits: head.scrollWidth <= head.clientWidth + 1,
+        const route = card.querySelector('.mail-card-route');
+        return { direction: [...card.querySelectorAll('.mail-route-label')].map((e) => e.textContent).join(','),
+          headFits: route.scrollWidth <= route.clientWidth + 1,
           identities: [...card.querySelectorAll('.mail-party-identity')].map(e => e.textContent),
-          subdued: parseFloat(getComputedStyle(card.querySelector('.mailbox-entry-head')).fontSize) < parseFloat(getComputedStyle(card.querySelector('.system-entry-text-body')).fontSize),
-          labels: [...card.querySelectorAll('dt')].map(e => e.textContent),
+          subdued: parseFloat(getComputedStyle(card.querySelector('.mail-route-label')).fontSize) < parseFloat(getComputedStyle(card.querySelector('.system-entry-text-body')).fontSize),
+          labels: [...card.querySelectorAll('.mail-route-field')].map((f) => [...f.querySelectorAll('.mail-route-label')].map((l) => l.textContent).join('')),
           names: [...card.querySelectorAll('.mail-party-name')].map(e => e.textContent),
           statuses: [...card.querySelectorAll('.mail-party-status')].map(e => e.textContent),
           acceptedNames: [...card.querySelectorAll('.mail-party-status.accepted')].map(e => e.getAttribute('role') + '|' + e.getAttribute('aria-label') + '|' + e.title),
           body: card.querySelector('.system-entry-text-body').textContent,
           fits: [...card.querySelectorAll('.mail-party-identity, bdi')].every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1) };
       })()`);
-      assert(result.direction === "来自：" && result.headFits && result.fits && result.subdued && result.identities.join() === [`小明(${longMailId}a)`, `小明(${longMailId})`, "id_c"].join() && result.names.join() === "小明,小明"
+      assert(result.direction === "来自：,接收：" && result.headFits && result.fits && result.subdued && result.identities.join() === [`小明${longMailId}a`, `小明${longMailId}`, "id_c"].join() && result.names.join() === "小明,小明"
         && result.labels.join() === "来自：,接收：" && result.statuses.join() === "✓,投递失败" && result.acceptedNames.join() === "img|已投递|已投递" && result.body === groupBody,
         `mail card at ${width}: ${JSON.stringify(result)}`);
+      // Opened fields show every id again, also where a phone had hidden it.
+      // Where a field folds, opening it shows every id again; where nothing
+      // folds (≤340) the card's details entry is the way in, and it too shows
+      // every id. Either way every id on the card is readable.
+      assert(await browser.evaluate(`(() => { const expanded = [...document.querySelectorAll('${group} .mail-parties.expanded .mail-party-id')]; return expanded.length >= 2 && expanded.every((e) => getComputedStyle(e).display !== 'none'); })()`)
+        || (width <= 340 && await browser.evaluate(`(() => { const card = document.querySelector('${group}'); card.querySelector('.mail-card-details').click(); return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve([...card.querySelectorAll('.mail-party-id')].every((e) => getComputedStyle(e).display !== 'none' && e.getBoundingClientRect().width > 0))))); })()`)), `opened fields show every id at ${width}`);
       await click(`document.querySelectorAll('${buttons}').forEach(button => button.click())`);
     }
     await browser.call("Emulation.clearDeviceMetricsOverride", {});
@@ -541,42 +786,52 @@ async function main() {
     sentEntry.mail_card.direction = "out";
     sentEntry.text = groupBody;
     host.broadcast({ type: "turn_updated", session_id: "session-1", turn: sent });
-    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '发送接收：'`), "outgoing body must be labelled as outgoing");
+    await waitFor(() => browser.evaluate(`[...document.querySelectorAll('${group} .mail-route-label')].map((e) => e.textContent).join('') === '发送接收：'`), "outgoing body must be labelled as outgoing");
     const switchLocale = async (locale) => browser.evaluate(`(() => {
       const key = 'timem-web-locale-v1'; localStorage.setItem(key, '${locale}');
       window.dispatchEvent(new StorageEvent('storage', { key, newValue: '${locale}' }));
     })()`);
     await browser.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 900, deviceScaleFactor: 1, mobile: false });
     await switchLocale("en");
-    await waitFor(() => browser.evaluate(`document.querySelector('${group} dt')?.textContent === 'SentTo:'`), "English sent label");
-    await checkHeader(group, true, "SentTo:");
+    await waitFor(() => browser.evaluate(`[...document.querySelectorAll('${group} .mail-route-label')].map((e) => e.textContent).join('') === 'SentTo:'`), "English sent label");
+    await checkHeader(group, true, "SentTo:", 320);
     assert(await browser.evaluate(`(() => {
       const card = document.querySelector('${group}');
-      return card.querySelectorAll('dd').length === 1 && card.querySelectorAll('.mail-party-id').length === 2
+      return card.querySelectorAll('.mail-route-field').length === 1 && card.querySelectorAll('.mail-party-id').length === 2
         && !card.textContent.includes('${longMailId}a') && card.querySelector('.system-entry-text-body').textContent === ${JSON.stringify(groupBody)};
     })()`), "outgoing card has recipients and body, no sender");
-    await click(`document.querySelector('${group} dd button').click()`);
-    await waitFor(() => exists(`${group} dd button[aria-expanded="true"]`), "outgoing recipient expansion");
-    assert(await browser.evaluate(`!document.querySelector('${group} .system-entry-text.expanded')`), "body is independent");
-    await click(`document.querySelector('${group} dd button').click()`);
+    // At 320 the recipients own the whole second line: if the list still
+    // overflows it folds and opens on its own; if it fits there is no
+    // button to press. Either way the body stays closed.
+    if (await exists(`${group} .mail-route-field button`)) {
+      await click(`document.querySelector('${group} .mail-route-field button').click()`);
+      await waitFor(() => exists(`${group} .mail-route-field button[aria-expanded="true"]`), "outgoing recipient expansion");
+      assert(await browser.evaluate(`!document.querySelector('${group} .system-entry-text.expanded')`), "body is independent");
+      await click(`document.querySelector('${group} .mail-route-field button').click()`);
+    } else {
+      assert(await browser.evaluate(`(() => { const list = document.querySelector('${group} .mail-route-field .mail-parties'); return list.scrollWidth <= list.clientWidth + 1 && !document.querySelector('${group} .system-entry-text.expanded'); })()`), "a fitting outgoing list needs no fold and leaves the body closed");
+    }
     host.broadcast({ type: "turn_updated", session_id: "session-1", turn: groupTurn() });
-    await waitFor(() => browser.evaluate(`document.querySelector('${group} dt')?.textContent === 'From:'`), "English incoming label");
-    await checkHeader(group, false, "From:,To:");
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mail-route-label')?.textContent === 'From:'`), "English incoming label");
+    await checkHeader(group, false, "From:,To:", 320);
     await switchLocale("zh");
     await browser.call("Emulation.clearDeviceMetricsOverride", {});
-    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mailbox-entry-head')?.textContent === '来自：'`), "replayed incoming mail must restore its direction");
+    await waitFor(() => browser.evaluate(`document.querySelector('${group} .mail-route-label')?.textContent === '来自：'`), "replayed incoming mail must restore its direction");
 
     // Dynamic content: the Host re-projects the same turn with a different
     // party list. A field that no longer overflows must drop its toggle (even
     // if it was expanded), and one that starts overflowing must gain it, while
     // the sibling field and the body toggle keep their own state.
-    const groupDd = `${group} dd`;
+    const groupDd = `${group} .mail-route-field`;
     const shortRecipients = () => ({ ...groupTurn(), state: "finished", user_entries: [{
       ...groupTurn().user_entries[0],
       mail_card: { ...groupTurn().user_entries[0].mail_card,
         recipients: [{ id: "id_short", name: null, status: "accepted" }] },
     }] });
     const toggles = () => browser.evaluate(`document.querySelectorAll('${groupDd} button').length`);
+    // Back at the default width both long fields fold again.
+    await browser.evaluate(`document.querySelectorAll('${group} .mail-route-field button[aria-expanded="true"]').forEach((button) => button.click())`);
+    await waitFor(() => browser.evaluate(`document.querySelectorAll('${group} .mail-route-field button[aria-expanded="false"]').length === 2`), "both long fields fold again at the default width");
     assert(await toggles() === 2, "long sender and recipients must both be folded before the replay");
     // Expand the recipients first so the replay has to collapse an open list.
     await click(`document.querySelectorAll('${groupDd} button')[1].click()`);

@@ -1398,6 +1398,8 @@ export const en: Strings = {
     cardOutgoing: "Sent",
     cardSender: "From:",
     cardRecipients: "To:",
+    cardDetails: "Details",
+    cardDetailsHide: "Hide",
     cardUnknown: "Unknown",
     cardAccepted: "Delivered",
     cardFailed: "Delivery failed",

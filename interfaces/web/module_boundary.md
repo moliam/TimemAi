@@ -11,12 +11,34 @@ Before changing this module, read `docs/turn-state-projection-architecture.md` f
 It may contain:
 
 - Opening and mid-turn Mail cards show `name(id)` or just the ID when unnamed.
-  The Host entry kind selects the localized header: outgoing mail (including
-  metadata-only) has one row with Send icon, Sent and To, never the sender;
-  incoming has Mail icon and From on the first row, To on the second. There
-  is no separate title. Receipt notices keep their envelope.
-  Separate recipients inline with semicolons. Sender and recipient lines each
-  collapse independently only when they overflow; this is local display state.
+  The header is one route line: incoming mail reads "From: sender → To:
+  recipients" (the arrow is a `mail-route-arrow` span, `aria-hidden` and drawn
+  through a CSS mask, never text, so the accessibility tree reads only the
+  labels), outgoing mail
+  (including metadata-only) reads "Sent To: recipients" and never shows the
+  sender. There is no separate title. The card's full local time ends the
+  same line (`time` with `datetime` and the same text as aria-label, never
+  clipped); every mail entry — party card, receipt notice, legacy plain
+  notice alike — carries exactly one, and the bubble repeats no time under
+  any of them. A name outweighs its id: the id is smaller and lighter, shows
+  without parentheses, keeps the full id on hover (the name's title carries
+  it too) and, on phones (≤480px), an id that merely repeats a name steps
+  aside until the list is opened, while an id that is the party's only name
+  stays — this rule is an incoming card's only: an outgoing card has no
+  details entry, so its ids stay visible at every width and a long list
+  folds as on wider layouts. On the narrowest phones (≤340px) an incoming
+  route may wrap: each field takes its own line, so a list that fits there
+  has no fold at all and nothing is hidden; an outgoing card keeps its
+  one-line route. Separate recipients inline with semicolons. Sender and
+  recipient lists each collapse independently only when the list really
+  overflows its own room; this is local display state. On phones (≤480px)
+  an incoming card also carries the one visible, focusable "details" entry
+  (`button.mail-card-details`, `aria-expanded`): a real tap or Enter opens
+  every party list on the card so touch and keyboard users can read the full
+  ids a phone hid; wider layouts fold each field on its own instead, and an
+  outgoing card keeps its plain, button-free status line. Every system body (mail, timer, notice) is a clamped preview that
+  keeps the sender's line breaks: one line, two for mail, with an expand
+  toggle only when the preview really overflows.
   A recipient the Host accepted shows a bare ✓ (`role="img"` so assistive tech names it from aria-label; wording kept as title/aria);
   it means "left this Host / queued", never "read". Failed and unknown keep
   their full wording.
@@ -26,6 +48,8 @@ It may contain:
   Legacy incoming headers supply only the sender; recipients remain unknown.
   Display the original body as text, stripping only the incoming envelope;
   `mailbox_out` must contain only Host-authorized visible text. `mailbox_out_status` renders metadata only. Receipts stay notices.
+  No colour is added for the card: everything derives from the direction
+  colours, `currentColor` and opacity.
 
 - The settings gear and About share one Host upgrade status reader. Read on
   connection and foreground, follow active work and refresh while About is

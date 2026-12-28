@@ -14968,12 +14968,12 @@ const TurnInteraction = memo(function TurnInteraction({
                   <Trash2 size={13} />
                 </button>
                 <UserEntryContent entry={entry} />
-                <time
+                {systemKind === "mailbox" ? null : <time
                   className="turn-entry-time"
                   dateTime={new Date(entry.created_at_ms).toISOString()}
                   data-time={formatUserEntryTime(entry.created_at_ms)}
                   aria-label={formatUserEntryTime(entry.created_at_ms)}
-                />
+                />}
               </div>
             ))}
           </div>
@@ -23530,8 +23530,10 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
   return (
     <span className="mail-party">
       <span className="mail-party-identity">
-        {name && name !== party.id && <bdi className="mail-party-name">{name}</bdi>}
-        <bdi className="mail-party-id" dir="ltr">{name && name !== party.id ? `(${party.id})` : party.id}</bdi>
+        {/* The name carries the full id on hover: where a phone hides the
+            repeating id, same-name parties stay tellable apart. */}
+        {name && name !== party.id && <bdi className="mail-party-name" title={`${name} (${party.id})`}>{name}</bdi>}
+        <bdi className="mail-party-id" dir="ltr" title={party.id}>{party.id}</bdi>
       </span>
       {status && (
         // `accepted` is the Host's "left this Host / queued for the recipient"
@@ -23552,22 +23554,28 @@ function MailPartyRow({ party, status }: { party: MailParty; status?: string }) 
   );
 }
 
-function MailPartyLine({ label, prefix, children }: { label: string; prefix?: ReactNode; children: ReactNode }) {
+/** One field of the route line: a visible label, then the party list, which
+ * folds on its own only when it overflows; the arrow (incoming recipients)
+ * is drawn between the fields and hidden from assistive tech. */
+function MailRouteField({ labels, parties, sender, arrow }: {
+  labels: string[]; parties: ReactNode; sender?: boolean; arrow?: boolean;
+}) {
   const id = useId();
   const line = useRef<HTMLDivElement>(null);
   const [overflow, setOverflow] = useState(false);
   const [expanded, setExpanded] = useState(false);
   useLayoutEffect(() => {
     const content = line.current;
-    const row = content?.parentElement;
-    if (!content || !row) return;
+    const field = content?.parentElement;
+    if (!content || !field) return;
     const measure = () => {
-      if (!row.clientWidth) return;
-      // Compare the unwrapped list with the whole row, not the space left by
-      // the button. Otherwise the button itself can keep a short list clipped.
+      if (!content.clientWidth) return;
+      // Compare the unwrapped list with the room the list itself has: the
+      // label, the arrow and any button sit outside it. Measuring against the
+      // field would miss a list that is really clipped behind the button.
       const wrapped = content.classList.contains("expanded");
       if (wrapped) content.classList.add("measuring");
-      const clipped = content.scrollWidth > row.clientWidth;
+      const clipped = content.scrollWidth > content.clientWidth + 1;
       if (wrapped) content.classList.remove("measuring");
       setOverflow(clipped);
       if (!clipped) setExpanded(false);
@@ -23575,24 +23583,25 @@ function MailPartyLine({ label, prefix, children }: { label: string; prefix?: Re
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(row);
+    observer.observe(content);
+    observer.observe(field);
     return () => observer.disconnect();
-  }, [children]);
+  }, [parties]);
   const action = expanded ? t("systemEntry.collapse") : t("systemEntry.expand");
+  const label = labels.join("");
   return (
-    <>
-      <dt className={prefix ? "mailbox-entry-head" : undefined}>{prefix}{label}</dt>
-      <dd>
-        <div id={id} ref={line} className={`mail-parties${expanded ? " expanded" : ""}`}>{children}</div>
-        {overflow && (
-          <button type="button" className="system-entry-toggle" aria-controls={id}
-            aria-expanded={expanded} aria-label={`${action} ${label}`} onClick={() => setExpanded(!expanded)}>
-            {expanded ? <ChevronUp size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
-            {action}
-          </button>
-        )}
-      </dd>
-    </>
+    <span className={`mail-route-field${sender ? " is-sender" : ""}`}>
+      {arrow && <span className="mail-route-arrow" aria-hidden="true" />}
+      {labels.map((text) => <span key={text} className="mail-route-label">{text}</span>)}
+      <div id={id} ref={line} className={`mail-parties${expanded ? " expanded" : ""}`}>{parties}</div>
+      {overflow && (
+        <button type="button" className="system-entry-toggle" aria-controls={id}
+          aria-expanded={expanded} aria-label={`${action} ${label}`} onClick={() => setExpanded(!expanded)}>
+          {expanded ? <ChevronUp size={11} aria-hidden="true" /> : <ChevronDown size={11} aria-hidden="true" />}
+          {action}
+        </button>
+      )}
+    </span>
   );
 }
 
@@ -23600,6 +23609,10 @@ function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   // Historical turns can stay memoized across a language change.
   useT();
   const outgoing = isOutgoingMailEntry(entry);
+  // Phones hide an id that repeats a name; this entry, always visible and
+  // focusable there, opens every party list so touch and keyboard users can
+  // read the full ids. Wider layouts fold each field on its own instead.
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const card = entry.mail_card?.version === 1 && entry.mail_card.direction === (outgoing ? "out" : "in")
     ? entry.mail_card : undefined;
   const mail = outgoing ? { sender: "", body: entry.kind === "mailbox_out" && card ? entry.text : "" }
@@ -23607,40 +23620,72 @@ function MailboxEntryMessage({ entry }: { entry: WebTurnUserEntry }) {
   const Glyph = outgoing ? Send : Mail;
   const glyph = <Glyph className="mailbox-entry-glyph" size={12} strokeWidth={2} aria-hidden="true" />;
   if (!mail) {
+    // A receipt or a legacy plain notice is a one-line card of the same
+    // family: it carries its own time too, so the bubble never needs to
+    // repeat one under any mail entry.
     return (
       <div className={`mailbox-entry-head mail-notice ${outgoing ? "out" : "in"}`} data-testid="mail-card" data-direction={outgoing ? "out" : "in"}>
         {glyph}<span>{entry.text.replace(/^\[mailbox\]\s*/, "")}</span>
+        <MailCardTime createdAtMs={entry.created_at_ms} />
       </div>
     );
   }
   // Only Host evidence can identify recipients. Never join historical mail
   // against a mutable roster or interpret mentions as delivery outcomes.
   const sender = card?.sender ?? { id: mail.sender };
+  const recipients = card?.recipients?.length ? card.recipients.map((party, index) => (
+    <Fragment key={`${party.id}:${index}`}>
+      {index > 0 && <span className="mail-party-separator">; </span>}
+      <MailPartyRow party={party} status={party.status} />
+    </Fragment>
+  )) : t("mailbox.cardUnknown");
   // The card carries its direction: its colors, type and alignment are the
   // card's own, the same in the work stream and in the bubble, never the
-  // container's.
+  // container's. The header is one route line — "From: sender -> To:
+  // recipients" for incoming mail, "Sent: recipients" for outgoing — with the
+  // card's time at the end of the same line.
   return (
-    <div className={`mail-card ${outgoing ? "out" : "in"}`} data-testid="mail-card" data-direction={outgoing ? "out" : "in"}>
-      <dl>
-        {!outgoing && (
-          <MailPartyLine prefix={glyph} label={t("mailbox.cardSender")}>
-            {sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")}
-          </MailPartyLine>
-        )}
-        <MailPartyLine
-          prefix={outgoing && <>{glyph}<span>{t("mailbox.cardOutgoing")}</span></>}
-          label={t("mailbox.cardRecipients")}
-        >
-          {card?.recipients?.length ? card.recipients.map((party, index) => (
-            <Fragment key={`${party.id}:${index}`}>
-              {index > 0 && <span className="mail-party-separator">; </span>}
-              <MailPartyRow party={party} status={party.status} />
-            </Fragment>
-          )) : t("mailbox.cardUnknown")}
-        </MailPartyLine>
-      </dl>
-      {mail.body && <CollapsibleSystemEntryText text={mail.body} />}
+    <div className={`mail-card ${outgoing ? "out" : "in"}${detailsOpen ? " details-open" : ""}`} data-testid="mail-card" data-direction={outgoing ? "out" : "in"}>
+      <div className="mail-card-route mailbox-entry-head">
+        {glyph}
+        {outgoing
+          ? <MailRouteField labels={[t("mailbox.cardOutgoing"), t("mailbox.cardRecipients")]} parties={recipients} />
+          : <>
+              <MailRouteField labels={[t("mailbox.cardSender")]} sender parties={sender.id ? <MailPartyRow party={sender} /> : t("mailbox.cardUnknown")} />
+              <MailRouteField labels={[t("mailbox.cardRecipients")]} arrow parties={recipients} />
+            </>}
+        <MailCardTime createdAtMs={entry.created_at_ms} />
+      </div>
+      {mail.body && <CollapsibleSystemEntryText text={mail.body} lines={2} />}
+      {/* Only an incoming card carries the two-sided route whose repeating
+          ids a phone hides; an outgoing card keeps its plain, button-free
+          status line. */}
+      {!outgoing && <button
+        type="button"
+        className="mail-card-details"
+        aria-expanded={detailsOpen}
+        onClick={() => setDetailsOpen((value) => !value)}
+      >
+        {detailsOpen ? t("mailbox.cardDetailsHide") : t("mailbox.cardDetails")}
+      </button>}
     </div>
+  );
+}
+
+/** The card's own time line: the full local wall-clock time, kept as a
+ * `time` element with its `datetime`, so the bubble does not repeat it
+ * outside the card. */
+function MailCardTime({ createdAtMs }: { createdAtMs: number }) {
+  const text = formatUserEntryTime(createdAtMs);
+  if (!text) return null;
+  return (
+    <time
+      className="mail-card-time"
+      dateTime={new Date(createdAtMs).toISOString()}
+      aria-label={text}
+    >
+      {text}
+    </time>
   );
 }
 

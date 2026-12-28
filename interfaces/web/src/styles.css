@@ -2253,11 +2253,10 @@ body {
    side it answers on; mail the Agent sent is the Agent's own act, so it takes
    the agent text face and a cream fill, and is aligned to the agent text area
    inside the work stream. Both look the same wherever the Host places them. */
-.mail-card { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.mail-card { min-width: 0; max-width: 100%; padding: 9px 14px 10px; overflow-wrap: anywhere; white-space: normal; }
 .mail-card.in { background: #263746; color: #e7f1f8; }
-.mail-card.in dt { color: #8fc3e8; }
+.mail-card.in .mail-route-label { color: #8fc3e8; }
 .mail-card.out {
-  padding: 10px 14px;
   border-radius: 16px 16px 4px 16px;
   background: #efe4cc;
   color: #2f2718;
@@ -2266,8 +2265,7 @@ body {
   font-size: var(--content-size);
   line-height: 1.58;
 }
-.mail-card.out dt, .mail-card.out dt > span { color: #6f5a2e; }
-.mail-card.in dt > span { color: #8fc3e8; }
+.mail-card.out .mail-route-label { color: #6f5a2e; }
 /* A receipt or status line has no parties to list: it is a one-line notice
    carrying the same direction colours as the card it belongs to. */
 .mail-notice { display: block; padding: 5px 10px; border-radius: 12px 12px 4px 12px; }
@@ -2277,13 +2275,10 @@ body {
 .mail-notice.out { background: #efe4cc; color: #2f2718; font-family: var(--agent-other-font), var(--agent-chinese-font), sans-serif; font-weight: var(--agent-font-weight); font-size: var(--content-size); line-height: 1.58; }
 :root[data-theme="light"] .mail-notice.in { background: #d9edff; color: #17324d; }
 :root[data-theme="light"] .mail-notice.out { background: #fbf3e0; color: #3d3120; }
-.mail-card > dt .mailbox-entry-glyph, .mail-card dd .mailbox-entry-glyph { width: 1.2em; height: 1.2em; opacity: 1; vertical-align: -.22em; margin-inline-end: 3px; }
-.mail-card > dt > span, .mail-card dd > span { margin-inline-end: 8px; }
 :root[data-theme="light"] .mail-card.out { background: #fbf3e0; color: #3d3120; }
-:root[data-theme="light"] .mail-card.out dt, :root[data-theme="light"] .mail-card.out dt > span { color: #7a5c1c; }
-:root[data-theme="light"] .mail-card.in dt > span { color: #286792; }
+:root[data-theme="light"] .mail-card.out .mail-route-label { color: #7a5c1c; }
 :root[data-theme="light"] .mail-card.in { background: #d9edff; color: #17324d; }
-:root[data-theme="light"] .mail-card.in dt { color: #286792; }
+:root[data-theme="light"] .mail-card.in .mail-route-label { color: #286792; }
 /* In the work stream the Agent's own mail sits at the agent text area: the
    supplement row loses its user-bubble fill, the icon column collapses and the
    cream card is aligned to the right edge of that area. */
@@ -2298,19 +2293,91 @@ body {
 .turn-stream-tools .turn-work-item.user-supplement.mail-out > .activity-mark { display: none; }
 .turn-work-item.user-supplement.mail-out > .user-supplement-line { width: fit-content; max-width: 100%; margin-inline-start: auto; }
 :root[data-theme="light"] .turn-stream-tools .turn-work-item.user-supplement.mail-out { background: transparent; }
-.mail-card dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 3px; align-items: baseline; margin: 0 0 3px; font-size: 12px; line-height: 1.35; }
-.mail-card dt { font: 600 11px/1.35 var(--insights-title-font); white-space: nowrap; text-align: end; }
-.mail-card dd { margin: 0; min-width: 0; display: flex; align-items: baseline; gap: 4px; }
-.mail-parties { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* One route line: "From: sender -> To: recipients" (incoming) or "Sent:
+   recipients" (outgoing), then the card's time at the end of the same line.
+   The sender field may take up to 45% so the name stays whole; the recipients
+   field takes the rest and folds; the time never yields. Every field has an
+   explicit flex basis — left to content they both overflow and crush the
+   labels. */
+.mail-card-route { display: flex; align-items: baseline; gap: 6px; min-width: 0; margin: 0 0 6px; font-size: 12px; line-height: 18px; }
+.mail-card-route > .mailbox-entry-glyph { flex: none; width: 1.2em; height: 1.2em; opacity: 1; align-self: center; }
+.mail-route-field { display: flex; align-items: baseline; gap: 4px; flex: 1 1 0; min-width: 0; }
+.mail-route-field.is-sender { flex: 0 1 auto; max-width: min(45%, 160px); }
+.mail-route-field.is-sender .mail-parties { flex: 0 1 auto; }
+.mail-route-field.is-sender .mail-party-name { flex: none; }
+.mail-route-field.is-sender .mail-party-id { display: inline-block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.mail-route-label { flex: none; font: 600 11px/18px var(--insights-title-font); white-space: nowrap; }
+/* The arrow is drawn, not written: a text `content` would reach the
+   accessibility tree as its own word. */
+.mail-route-arrow { flex: none; align-self: center; width: 12px; height: 9px; background: currentColor; opacity: .55;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 11 8'%3E%3Cpath d='M0 4h9.3M6.6 1.3 9.3 4 6.6 6.7' fill='none' stroke='black' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 11 8'%3E%3Cpath d='M0 4h9.3M6.6 1.3 9.3 4 6.6 6.7' fill='none' stroke='black' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.mail-route-field .mail-parties { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Recipients are who the mail went to: they keep a readable minimum at every
+   width, folded or expanded, instead of being crushed by the sender and the
+   fold button. On phones the id steps aside (still on hover) until the list
+   is opened. */
+.mail-route-field:not(.is-sender) .mail-parties { min-width: 72px; }
+/* The card's details entry: hidden where every field folds on its own; on a
+   phone it is the one visible, focusable way to read every full id. */
+.mail-card-details { display: none; }
+
+@media (max-width: 480px) {
+  .mail-card-route { gap: 4px; }
+  .mail-card-details {
+    display: inline-flex; align-items: center; min-height: 24px; margin-top: 6px; padding: 2px 9px;
+    border: 1px solid color-mix(in srgb, currentColor 28%, transparent); border-radius: 999px;
+    background: transparent; color: inherit; font: 600 11px/1.4 var(--ui-font); cursor: pointer;
+  }
+  .mail-card-details:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  /* On a phone an incoming card's id that merely repeats its name steps
+     aside; the name itself carries the full id on hover (its title), an
+     opened list or the card's details entry shows every id. An id that is
+     the party's only name stays. An outgoing card keeps its ids: it has
+     no details entry, so hiding them would leave a touch user no way to
+     read a named recipient. Outranks the sender id rule above. */
+  .mail-card.in .mail-route-field .mail-party-name + .mail-party-id { display: none; }
+  .mail-card.in .mail-parties.expanded .mail-party-name + .mail-party-id { display: inline; }
+  /* The arrow yields on phones: "To:" already says where the line goes. */
+  .mail-card-route .mail-route-field .mail-route-arrow { display: none; }
+  .mail-card-route .mail-route-field.is-sender { max-width: 40%; }
+  /* A fold button keeps its icon and its accessible name; its visible word
+     would cost the parties a third of a phone card. */
+  .mail-card-route .system-entry-toggle { min-width: 24px; min-height: 24px; justify-content: center; padding: 1px 3px; }
+  .mail-card-route .system-entry-toggle > span { display: none; }
+}
+@media (max-width: 340px) {
+  /* The narrowest phones cannot hold an incoming card's whole route on one
+     line: its recipients field moves to a second line, every fold button
+     stays reachable (icon only, at least 24px), and the card's details entry
+     opens every id. An outgoing card has one field and keeps the one-line
+     route with its list folding, like every wider width. */
+  .mail-card.in .mail-card-route { flex-wrap: wrap; row-gap: 2px; }
+  .mail-card.in .mail-route-field { flex: 1 1 auto; max-width: 100%; }
+  .mail-card.in .mail-route-field.is-sender { flex: 0 1 auto; max-width: 100%; }
+  .mail-card.in .mail-route-field:not(.is-sender) .mail-parties { min-width: 60px; }
+  .mail-card.in .mail-route-arrow { display: inline-block; }
+}
 .mail-parties.expanded:not(.measuring) { white-space: normal; overflow-wrap: anywhere; }
-.mail-party-separator { margin-inline: 3px 5px; opacity: .75; }
+.mail-party-separator { margin-inline: 2px 4px; opacity: .6; }
 .mail-party-name { font-weight: 600; }
-.mail-party-id { font: 11px/1.35 var(--insights-mono-font); }
-.mail-party-name + .mail-party-id { opacity: .82; }
+/* The id yields to the name and stays inspectable: smaller, lighter, full on hover. */
+.mail-party-id { font: 10.5px/1.3 var(--insights-mono-font); opacity: .55; margin-inline-start: 4px; }
+.mail-party-id:hover, .mail-party-id:focus-visible { opacity: 1; }
 .mail-party-status { margin-inline-start: 5px; white-space: nowrap; font-size: 11px; border-radius: 4px; padding: 0 5px; background: color-mix(in srgb, currentColor 9%, transparent); }
 .mail-party-status.accepted { padding: 0; background: transparent; font-weight: 600; opacity: .8; }
 .mail-party-status.failed { font-weight: 700; border: 1px solid currentColor; }
-.mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 4px 0 0; font-size: 12px; font-weight: 400; }
+.mail-card .system-entry-text { border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent); padding: 7px 0 0; font-size: 12.5px; font-weight: 400; line-height: 1.55; padding-right: 0; }
+.mail-card .system-entry-toggle { vertical-align: baseline; margin-inline-start: 6px; }
+/* The card's own time line: same face and placement as a bubble's time,
+   muted through the card's colour so both themes read it without a new tint. */
+.mail-card-time { flex: none; margin-inline-start: auto; color: inherit; opacity: .62; font: 10px/18px var(--ui-font); white-space: nowrap; user-select: none; }
+.mail-card.details-open .mail-card-route { flex-wrap: wrap; }
+.mail-card.details-open .mail-route-field { flex: 1 1 100%; max-width: 100%; }
+.mail-card.details-open .mail-parties { white-space: normal; overflow-wrap: anywhere; }
+.mail-card.in.details-open .mail-party-name + .mail-party-id { display: inline; }
+.mail-notice .mail-card-time { display: inline; margin-inline-start: 8px; font: 10px/1.5 var(--ui-font); }
 /* System-triggered entries on the user side (timer, mailbox delivery and
    mailbox status) are machine-injected: smaller type and the same neutral
    system-prompt card, never the hand-typed user bubble. */
@@ -2320,8 +2387,16 @@ body {
 /* Content lines render in a lighter, slightly smaller face so the system
    meta line (head) and the machine-delivered body read as distinct areas. */
 .system-entry-text { display: flex; align-items: flex-start; gap: 6px; padding-right: 26px; font-size: 11px; font-weight: 300; line-height: 1.55; }
-.system-entry-text-body { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.system-entry-text.expanded .system-entry-text-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Every system body is a clamped preview that keeps the sender's own line
+   breaks: one line by default, more when the caller allows. Clamping after
+   pre-wrap is what lets a short multi-line prompt measure as overflowing
+   (a collapsed `nowrap` line never would), so the toggle appears for it. */
+.system-entry-text-body {
+  flex: 1 1 auto; min-width: 0;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--entry-preview-lines, 1);
+  overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.system-entry-text.expanded .system-entry-text-body { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .system-entry-toggle { flex: none; display: inline-flex; align-items: center; gap: 2px; margin: 0; padding: 1px 6px; border: none; border-radius: 999px; background: transparent; color: inherit; font: inherit; font-size: 10px; line-height: 1.5; opacity: 0.55; cursor: pointer; }
 .system-entry-toggle > span { margin: 0; color: inherit; }
 .system-entry-toggle:hover { opacity: 1; }

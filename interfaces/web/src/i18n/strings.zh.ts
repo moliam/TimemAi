@@ -1404,6 +1404,8 @@ export const zh = {
     cardOutgoing: "发送",
     cardSender: "来自：",
     cardRecipients: "接收：",
+    cardDetails: "详情",
+    cardDetailsHide: "收起",
     cardUnknown: "未知",
     cardAccepted: "已投递",
     cardFailed: "投递失败",
