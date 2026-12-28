@@ -336,6 +336,10 @@ pub(super) fn apply_gate(state: &AppState, session_id: &str, gate: &TeamGate) {
     session.team_index = gate.index;
     session.archived = gate.archived;
     session.input_blocked_reason = gate.blocked_reason;
+    // The row is shown as a whole by the Hello that follows: a frozen
+    // member (archived, or a team awaiting confirmation) carries no open
+    // channel in it, whatever it saved.
+    close_frozen_channels(session);
 }
 
 /// Mints the mailbox address of every active member now, so the roster a
@@ -407,6 +411,21 @@ pub(super) fn snapshot_must_be_kept(state: &AppState, session_id: &str) -> bool 
 /// Projects one team's manifest facts onto its members' rows: name, role,
 /// index, archived, why input is blocked. Pure (no IO, no second lock), so
 /// the commit path can run it under the same locks a reader takes.
+/// Closes the channel mirror of a frozen row on a copy a client is shown
+/// as a whole (a snapshot, or a row at cold restore before its Hello): no
+/// channel is open for it whatever it saved, the saved count stays. Pure;
+/// the command path refuses the row anyway. Never applied to the live rows
+/// of an edit: those keep their last published mirror so the edit still
+/// sees a difference and publishes `SessionExternalInputChanged` to every
+/// client already connected (`close_and_project`).
+fn close_frozen_channels(session: &mut WebSession) {
+    if session.input_blocked_reason.is_some() {
+        session.external_input.general_api = false;
+        session.external_input.feishu.listening = 0;
+        session.accepts_external_input = false;
+    }
+}
+
 fn project_rows<'a>(group: &SessionGroup, sessions: impl IntoIterator<Item = &'a mut WebSession>) {
     let unsupported = group.unsupported_version.is_some();
     let pending = unsupported || group.migration_required();
@@ -565,6 +584,7 @@ pub(super) fn project_snapshot_rows(groups: &[SessionGroup], sessions: &mut Vec<
             continue;
         }
         project_rows(group, std::slice::from_mut(session));
+        close_frozen_channels(session);
     }
 }
 
@@ -762,11 +782,14 @@ fn settle_archived_member(state: &AppState, session_id: &str) {
     publish_message_queue(state, session_id);
 }
 
-/// Closes the external gate of an archived member. Called only after the
+/// Closes the external gate of an archived member and republishes its
+/// external-input projection, so a client already connected sees the gate
+/// closed in this edit (not only on its next Hello) and the settled row
+/// published right after carries the same bits. Called only after the
 /// manifest is saved (the manifest itself already refuses every input for
 /// an archived member), so a failed save never leaves a gate closed.
 fn close_admission(state: &AppState, session_id: &str) {
-    state.external_access.remove(session_id);
+    state.external_access.close_and_project(state, session_id);
 }
 
 /// Active (non-archived) member count after a hypothetical edit.
@@ -1133,6 +1156,12 @@ pub(super) fn confirm_roles(
     ensure_mailboxes(state, group_id);
     let _ = sync_team_rosters(state, &group_members(state, group_id));
     publish_groups(state);
+    // The rows showed no open channel while frozen; republish their
+    // external input from the table first, so the rows republished right
+    // after carry a listener that kept running, or the saved General flag.
+    state
+        .external_access
+        .reproject(state, &group_members(state, group_id));
     publish_restored_members(state, group_id);
     Ok(WireEvent::SessionGroupRolesConfirmed {
         group_id: group_id.to_string(),

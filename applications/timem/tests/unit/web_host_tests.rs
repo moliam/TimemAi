@@ -37026,6 +37026,180 @@ async fn assert_dead(pid: u32) {
     }
 }
 
+/// Archiving a member closes its external input in the three layers the
+/// Host keeps apart: what the user saved stays as it was (the General flag
+/// and the binding list, so the configuration count does not change), the
+/// effective projection says "nothing open" at once to every client that is
+/// already connected (not only on their next Hello), and the command path
+/// refuses the row. The listener child is killed, the admin's projection is
+/// untouched, a snapshot (a new or reconnecting client) shows the same
+/// closed channels, and a restart keeps all of it.
+#[cfg(unix)]
+#[tokio::test]
+async fn archiving_a_member_closes_its_external_input_projection_at_once() {
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(format!("timem-team-archive-ext-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = root.join("data");
+    state.template = std::sync::Arc::new(template);
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let (team, admin) = routing_team_create(&state, "ArchiveExt", members_with(1));
+    let worker = member_of(&group_summary(&state, &team), "Worker-1")
+        .session_id
+        .clone();
+    let epoch = *state.mem_epoch.read().unwrap();
+    // The member saved a General API override and one Feishu binding, and
+    // its listener is running: the row shows both channels open.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&worker).unwrap();
+        session.external_access =
+            agent_core::session_store::ExternalAccessSettings::from_feishu_bindings([
+                agent_core::session_store::FeishuBinding {
+                    profile: "team-a".into(),
+                    app_id: Some("cli_a".into()),
+                },
+            ])
+            .unwrap();
+        session.external_access.general_enabled = Some(true);
+    }
+    let child_pid = {
+        let link = crate::server::external_access::tests::live_link_stub();
+        external_access::test_api::insert_live_binding(&state, &worker, "team-a", "cli_a", epoch, link)
+    };
+    state.external_access.reproject(&state, &[worker.clone(), admin.clone()]);
+    let open = |id: &str| {
+        let sessions = state.sessions.lock().unwrap();
+        let session = sessions.get(id).unwrap();
+        (session.external_input, session.accepts_external_input)
+    };
+    let (worker_open, worker_accepts) = open(&worker);
+    assert_eq!(
+        (worker_open.general_api, worker_open.feishu.listening, worker_open.feishu.total),
+        (true, 1, 1),
+        "both channels open before the archive"
+    );
+    assert!(worker_accepts);
+    let (admin_open, admin_accepts) = open(&admin);
+    // Two clients that are already connected when the archive lands.
+    let mut first = state.events.subscribe();
+    let mut second = state.events.subscribe();
+    // Observed alive before the archive, so "gone" after it is a real kill.
+    assert!(alive(child_pid), "the fixture child is alive before the archive");
+
+    let Some(WireEvent::SessionGroupMemberResult { .. }) = handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("archive-ext"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: team.clone(),
+            add: Default::default(),
+            remove: vec![worker.clone()],
+        },
+    )
+    .unwrap() else {
+        panic!("member result");
+    };
+
+    // The projection event reaches both connected clients before the
+    // archive is announced, with the saved count kept.
+    for receiver in [&mut first, &mut second] {
+        let events = drain_wire_events(receiver);
+        let changed_at = events.iter().position(|event| {
+            matches!(
+                event,
+                WireEvent::SessionExternalInputChanged {
+                    session_id,
+                    accepts_external_input: false,
+                    external_input,
+                } if session_id == &worker
+                    && !external_input.general_api
+                    && external_input.feishu.listening == 0
+                    && external_input.feishu.total == 1
+            )
+        });
+        let archived_at = events
+            .iter()
+            .position(|event| matches!(event, WireEvent::SessionArchived { session_id, .. } if session_id == &worker));
+        let (Some(changed_at), Some(archived_at)) = (changed_at, archived_at) else {
+            panic!("the closed projection and the archive are both published: {events:?}");
+        };
+        assert!(changed_at < archived_at, "the channels close before the archive is announced");
+    }
+    assert_dead(child_pid).await;
+    assert!(external_access::test_api::gate_closed(&state, &worker), "the gate stays closed");
+    let (worker_closed, worker_accepts) = open(&worker);
+    assert_eq!(
+        (worker_closed.general_api, worker_closed.feishu.listening, worker_closed.feishu.total),
+        (false, 0, 1),
+        "no open channel, the saved count kept"
+    );
+    assert!(!worker_accepts);
+    // What the user saved is untouched: the override and the binding list.
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = sessions.get(&worker).unwrap();
+        assert_eq!(session.external_access.general_enabled, Some(true));
+        assert_eq!(session.external_access.feishu_bindings().len(), 1);
+    }
+    // The admin's projection is exactly what it was.
+    assert_eq!(open(&admin), (admin_open, admin_accepts));
+    // The command path refuses the member with the Host's reason.
+    assert_eq!(
+        handle_command(
+            &state,
+            TEST_PORT,
+            ClientCommand::TurnSubmit {
+                session_id: worker.clone(),
+                text: "still there?".to_string(),
+                attachment_ids: None,
+                input_kind: None,
+                source_turn_id: None,
+                role_id: None,
+                role_ids: Vec::new(),
+            },
+        )
+        .unwrap_err(),
+        "session_archived"
+    );
+    // A snapshot (a new or reconnecting client) shows the same closed
+    // channels for the member and the admin's untouched ones.
+    let mut snapshot: Vec<crate::server::WebSession> = {
+        let sessions = state.sessions.lock().unwrap();
+        [&worker, &admin]
+            .iter()
+            .map(|id| sessions.get(*id).unwrap().clone())
+            .collect()
+    };
+    let groups = state.mem.lock().unwrap().session_groups.clone();
+    crate::server::teams::project_snapshot_rows(&groups, &mut snapshot);
+    let (member, admin_row) = (
+        snapshot.iter().find(|s| s.session_id == worker).unwrap(),
+        snapshot.iter().find(|s| s.session_id == admin).unwrap(),
+    );
+    assert!(!member.external_input.general_api && !member.accepts_external_input);
+    assert_eq!(member.external_input.feishu.listening, 0);
+    assert_eq!(member.external_input.feishu.total, 1);
+    assert_eq!(
+        (admin_row.external_input, admin_row.accepts_external_input),
+        (admin_open, admin_accepts)
+    );
+    // A restart keeps the member archived and closed with its configuration.
+    state.sessions.lock().unwrap().clear();
+    restore_stored_sessions(&state).unwrap();
+    let (after, accepts) = open(&worker);
+    assert!((after.general_api, after.feishu.listening, after.feishu.total) == (false, 0, 1));
+    assert!(!accepts);
+    let row = session_row(&state, &worker);
+    assert!(row.archived);
+    assert_eq!(row.input_blocked_reason, Some("archived"));
+    assert_eq!(row.external_access.general_enabled, Some(true));
+    assert_eq!(row.external_access.feishu_bindings().len(), 1);
+}
+
 #[cfg(unix)]
 fn make_read_only(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;

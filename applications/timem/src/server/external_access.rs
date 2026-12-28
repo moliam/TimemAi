@@ -158,9 +158,10 @@ impl Runtime {
     }
 
     /// Close the gate of one Agent before its first irreversible deletion
-    /// step: no connection may land for it from here on. The bindings and
-    /// the claim rows go now; a child that is still being started is
-    /// refused at its landing and killed there.
+    /// step, or when a team member is archived (its row stays, read-only,
+    /// and the gate stays closed for good): no connection may land for it
+    /// from here on. The bindings and the claim rows go now; a child that
+    /// is still being started is refused at its landing and killed there.
     pub(super) fn remove(&self, id: &str) {
         let Some(mut state) = self.locked() else {
             return;
@@ -192,6 +193,54 @@ impl Runtime {
     pub(super) fn forget_deleting(&self, id: &str) {
         if let Some(mut state) = self.locked() {
             state.deleting.remove(id);
+        }
+    }
+
+    /// Close the gate of `id` (`remove`) and republish its external-input
+    /// projection at once, so a client that is already connected sees the
+    /// closed gate in the same edit and not only after a later Hello. The
+    /// manifest already refuses every input for the member, so the row's
+    /// `accepts` bit and listener count must say so now: the bindings are
+    /// gone from the table, the children are killed by their drop, and the
+    /// saved list stays as `total`. Locks: MEM → sessions → table, the
+    /// Host's order; a poisoned lock leaves the stale row for the next
+    /// Hello, which recomputes from the table.
+    pub(super) fn close_and_project(&self, state: &AppState, id: &str) {
+        self.remove(id);
+        let Ok(live_epoch) = state.mem_epoch.read() else {
+            return;
+        };
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(table) = self.locked() else {
+            return;
+        };
+        if let Some(session) = sessions.get_mut(id) {
+            project_input(state, session, &table, *live_epoch);
+        }
+    }
+
+    /// Recompute and publish the external-input projection of the listed
+    /// rows from the table, for an edit that unfreezes them (a roles
+    /// confirmation): the rows showed no open channel while frozen and
+    /// must not wait for the next listener event to tell the truth. The
+    /// lock order is the Host's (MEM → sessions → table); a poisoned lock
+    /// leaves the row to its next Hello.
+    pub(super) fn reproject(&self, state: &AppState, ids: &[String]) {
+        let Ok(live_epoch) = state.mem_epoch.read() else {
+            return;
+        };
+        let Ok(mut sessions) = state.sessions.lock() else {
+            return;
+        };
+        let Some(table) = self.locked() else {
+            return;
+        };
+        for id in ids {
+            if let Some(session) = sessions.get_mut(id) {
+                project_input(state, session, &table, *live_epoch);
+            }
         }
     }
 
@@ -959,14 +1008,23 @@ fn listening_bindings(table: &RuntimeState, id: &str, epoch: u64) -> usize {
 /// flag. The caller holds the sessions lock and the table lock, and passes
 /// the live MEM epoch it holds (lock order MEM → sessions → table: this
 /// never takes the MEM lock itself). No profile or credential leaves here.
+///
+/// Three layers stay apart: what the user saved (`external_access`, never
+/// touched here), what is effectively open right now (this projection), and
+/// what the command path admits. A frozen Agent (archived, or a team whose
+/// migration is not confirmed) admits nothing through any channel, so no
+/// channel is shown as open for it, whatever it saved; `feishu.total` still
+/// counts the saved bindings, so a frozen member keeps its configuration.
 fn external_input_projection(
     state: &AppState,
     session: &super::WebSession,
     table: &RuntimeState,
     epoch: u64,
 ) -> ExternalInputProjection {
+    let frozen = session.input_blocked_reason.is_some();
     ExternalInputProjection {
-        general_api: general_enabled(&session.external_access, state.agent_api.enabled()),
+        general_api: !frozen
+            && general_enabled(&session.external_access, state.agent_api.enabled()),
         feishu: FeishuListeners {
             listening: u32::try_from(listening_bindings(table, &session.session_id, epoch))
                 .unwrap_or(u32::MAX),
