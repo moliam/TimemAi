@@ -15,6 +15,7 @@ UI layer or a second owner of Agent, Session, or Turn semantics.
   family follows the same rule: the Bridge only places the paths and methods; check, apply,
   restart semantics, and their authentication live in the product host.
   `POST /api/external-access-recovery` routes a bounded 4 KiB request; the Host owns the one-time offer and activation.
+  `POST /api/external-access/:session_id/feishu/groups` places the 4 KiB metadata request only; the Host owns authentication, CLI discovery and audience validation.
   `/api/agent/v1` likewise places fixed routes and the submission body bound;
   authentication and Session admission are injected by the product host.
 - `src/transport.rs`: Axum WebSocket frame splitting, bounded JSON text decoding/encoding,

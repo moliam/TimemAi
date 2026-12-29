@@ -38,6 +38,7 @@ pub struct BrowserRouteHandlers<S> {
     pub external_access_recovery: MethodRouter<S>,
     /// Probe one Feishu bot App ID through the local lark-cli; changes nothing.
     pub external_access_probe: MethodRouter<S>,
+    pub external_access_groups: MethodRouter<S>,
     pub agent_status: MethodRouter<S>,
     pub agent_submit: MethodRouter<S>,
     pub agent_result: MethodRouter<S>,
@@ -93,6 +94,12 @@ where
             handlers
                 .external_access
                 .layer(DefaultBodyLimit::max(max_external_access_bytes)),
+        )
+        .route(
+            "/api/external-access/:session_id/feishu/groups",
+            handlers
+                .external_access_groups
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/external-access/:session_id/feishu/probe",
@@ -165,6 +172,7 @@ mod tests {
                 .put(|_: Bytes| async { "external_access" }),
             external_access_recovery: post(|_: Bytes| async { "external_access_recovery" }),
             external_access_probe: post(|_: Bytes| async { "external_access_probe" }),
+            external_access_groups: post(|_: Bytes| async { "external_access_groups" }),
             agent_status: get(|| async { "agent_status" }),
             agent_submit: post(|_: Bytes| async { "agent_submit" }),
             agent_result: get(|| async { "agent_result" }),
@@ -258,6 +266,10 @@ mod tests {
         // Upgrade control endpoints are POST-only besides the status probe.
         for (path, expected) in [
             ("/api/external-access-recovery", "external_access_recovery"),
+            (
+                "/api/external-access/s1/feishu/groups",
+                "external_access_groups",
+            ),
             ("/api/upgrade/check", "upgrade_check"),
             ("/api/upgrade/apply", "upgrade_apply"),
             ("/api/upgrade/restart", "upgrade_restart"),
@@ -330,20 +342,21 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "a body exactly at the bound is accepted"
         );
-        let probe = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024)
-            .oneshot(
-                Request::post("/api/external-access/s1/feishu/probe")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("x".repeat(4097)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            probe.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "probe stays at its small fixed bound"
-        );
+        for path in [
+            "/api/external-access/s1/feishu/probe",
+            "/api/external-access/s1/feishu/groups",
+        ] {
+            let oversized = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024)
+                .oneshot(
+                    Request::post(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("x".repeat(4097)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
     }
 
     #[tokio::test]

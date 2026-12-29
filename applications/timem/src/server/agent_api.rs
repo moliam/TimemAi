@@ -148,9 +148,12 @@ impl AgentApi {
         &self,
         command: &str,
         cursor: usize,
+        link_id: u64,
     ) -> Option<(Vec<(usize, String)>, bool)> {
         let scoped = self.scoped.lock().ok()?;
-        let request = scoped.values().find(|r| r.command == command)?;
+        let request = scoped
+            .values()
+            .find(|r| r.command == command && r.permit.link_id == Some(link_id))?;
         let fresh = request
             .replies
             .iter()
@@ -302,7 +305,7 @@ impl AgentApi {
             .retain(|_, r| {
                 r.session != session
                     || (match &r.permit.binding {
-                        Some(binding) => bindings.contains(binding),
+                        Some(binding) => bindings.iter().any(|saved| saved.same_authority(binding)),
                         None => next.general_enabled == Some(true),
                     } && (!r.permit.requires_files || r.permit.files_allowed_by(next)))
             });
@@ -380,6 +383,7 @@ pub(super) struct Access {
     /// Host-internal connection (never a wire token) names it by its key,
     /// and admission checks the key against the live binding table.
     key: Option<external_access::Key>,
+    link_id: Option<u64>,
     binding: Option<agent_core::session_store::FeishuBinding>,
     result_scope: Option<String>,
     incoming: Option<std::sync::Arc<Vec<Incoming>>>,
@@ -394,6 +398,7 @@ impl Access {
     pub(super) fn for_binding(
         key: external_access::Key,
         binding: agent_core::session_store::FeishuBinding,
+        link_id: u64,
         result_scope: String,
         epoch: u64,
         file_generation: std::sync::Arc<()>,
@@ -401,6 +406,7 @@ impl Access {
     ) -> Self {
         Self {
             key: Some(key),
+            link_id: Some(link_id),
             binding: Some(binding),
             result_scope: Some(result_scope),
             epoch,
@@ -423,7 +429,9 @@ impl Access {
         match self.binding.as_ref().filter(|_| self.key.is_some()) {
             // Managed: the saved binding under the same App is the authority
             // for its files, exactly as for its text.
-            Some(binding) => settings.feishu_bindings().contains(binding),
+            Some(binding) => settings
+                .feishu_binding(&binding.profile)
+                .is_some_and(|saved| saved.same_authority(binding)),
             // General API: the explicit attachment flag, nothing else.
             None => settings.general_enabled == Some(true) && settings.general_attachments_enabled,
         }
@@ -448,12 +456,13 @@ impl Access {
     /// a transient loss) and ends the moment the row is taken away. It
     /// admits nothing new.
     fn allows_in_flight(&self, state: &AppState, id: &str, session: &WebSession) -> bool {
-        match &self.key {
-            Some(key) => {
+        match (&self.key, self.link_id) {
+            (Some(key), Some(link_id)) => {
                 (!self.requires_files || self.files_allowed(session))
-                    && state.external_access.holds_key(key, self.epoch)
+                    && state.external_access.holds_link(key, self.epoch, link_id)
             }
-            None => self.allows(state, id, session),
+            (None, None) => self.allows(state, id, session),
+            _ => false,
         }
     }
 
@@ -461,12 +470,15 @@ impl Access {
         if self.requires_files && !self.files_allowed(session) {
             return false;
         }
-        match &self.key {
-            Some(key) => state.external_access.allows_key(key, self.epoch),
-            None => external_access::general_enabled(
+        match (&self.key, self.link_id) {
+            (Some(key), Some(link_id)) => {
+                state.external_access.allows_link(key, self.epoch, link_id)
+            }
+            (None, None) => external_access::general_enabled(
                 &session.external_access,
                 state.agent_api.enabled(),
             ),
+            _ => false,
         }
     }
 
@@ -775,6 +787,7 @@ fn access(
         requires_files: false,
         result_scope: None,
         key: None,
+        link_id: None,
     };
     if !permit.allows(state, id, session) {
         return Err(not_found());
@@ -1287,7 +1300,7 @@ pub(super) async fn submit(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "command_lane_unavailable",
                 None,
-            )
+            );
         }
     };
     let browser_command = BrowserCommand {
@@ -1332,7 +1345,7 @@ pub(super) async fn submit(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "submit_worker_failed",
                 None,
-            )
+            );
         }
     };
     if let Some(error) = completion.legacy_error.as_deref() {
@@ -1707,6 +1720,7 @@ mod tests {
             permit: Access {
                 epoch: 1,
                 key: None,
+                link_id: None,
                 binding: None,
                 result_scope: None,
                 incoming: None,

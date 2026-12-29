@@ -12,6 +12,8 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 
 ## Belongs here
 
+- Session-store Feishu binding persistence owns the additive private-default `FeishuScope` and distinguishes audience authority (profile, App ID, exact group ID) from display metadata. A changed audience drops reconnect intent; Host owns verification and listener behavior.
+
 - Core validates the session-specific user System suffix and appends it literally
   inside the System boundary. It does not belong to dynamic prompt history or
   context snapshots.

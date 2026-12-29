@@ -205,11 +205,10 @@ const MAX_PROMPT_CONTEXT_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 pub const SHUTDOWN_PHASE_ERROR_PREFIX: &str = "graceful_shutdown_error:";
 const MAX_SESSION_UPLOADS: usize = 20;
 const MAX_BROWSER_COMMAND_BYTES: usize = 1024 * 1024;
-/// Settings PUT body: the previous list and the new list, each within the
-/// binding byte budget, plus field names and the epoch. Larger bodies are
-/// refused before parsing; a legitimate list never reaches this.
+/// Settings PUT carries previous/new profile lists, previous scope and a
+/// scope delta. Bound all four projections using the saved byte budget.
 fn external_access_settings_body_limit() -> usize {
-    2 * agent_core::session_store::MAX_FEISHU_BINDINGS_BYTES + 1024
+    4 * agent_core::session_store::MAX_FEISHU_BINDINGS_BYTES + 1024
 }
 const BROWSER_COMMAND_QUEUE_CAPACITY: usize = 32;
 const MAX_COMMAND_ID_BYTES: usize = 256;
@@ -5439,6 +5438,7 @@ fn build_router(state: AppState, port: u16) -> Router {
                 .post(external_access::export_connection),
             external_access_recovery: post(external_access::recover),
             external_access_probe: post(external_access::feishu_probe),
+            external_access_groups: post(external_access::feishu_groups),
             agent_status: get(agent_api::status),
             agent_submit: post(agent_api::submit),
             agent_result: get(agent_api::result),

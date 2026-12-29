@@ -3,7 +3,7 @@ use super::{
     authorized_api_request, current_session_store, feishu_link, feishu_process, host_is_loopback,
     stored_session_from_web_session_with_store, AppState, AuthQuery,
 };
-use agent_core::session_store::{ExternalAccessSettings, FeishuBinding};
+use agent_core::session_store::{ExternalAccessSettings, FeishuBinding, FeishuScope};
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -136,6 +136,8 @@ pub(super) struct TestHooks {
     /// signal that the task is alive behind the gate, having peeked at a
     /// stream that has not ended.
     pub(super) gate_waiters: std::sync::atomic::AtomicUsize,
+    pub(super) before_reaction_spawn: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(super) outbound_waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl Runtime {
@@ -173,6 +175,20 @@ impl Runtime {
                 .gate_waiters
                 .load(std::sync::atomic::Ordering::Acquire)
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_reaction_pause(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.test_hooks.lock().ok()?.before_reaction_spawn.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_outbound_wait(&self) {
+        if let Ok(hooks) = self.test_hooks.lock() {
+            hooks
+                .outbound_waiters
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub(super) fn clear(&self) {
@@ -338,20 +354,67 @@ impl Runtime {
         binding.running().then(|| f(binding))
     }
 
-    /// Whether the binding `key` is a live connection under `epoch`: the
-    /// gate a new event passes. A connection down for an in-place restore
-    /// admits nothing.
+    #[cfg(test)]
     pub(super) fn allows_key(&self, key: &Key, epoch: u64) -> bool {
         self.with_key(key, epoch, |_| ()).is_some()
     }
 
-    /// Whether the binding `key` is still the row a request was admitted
-    /// through under `epoch`: the gate a request's own replies pass. It
-    /// holds while the row holds its link, including the span a dead child
-    /// is being replaced — work the Agent already accepted is not dropped
-    /// for a transient loss — and ends the moment the row is taken away
-    /// (a revoked binding, a changed identity, a deleted Agent, a MEM
-    /// switch). It grants admission to nothing new.
+    pub(super) fn allows_link(&self, key: &Key, epoch: u64, link_id: u64) -> bool {
+        self.with_key(key, epoch, |binding| {
+            binding.link.as_ref().is_some_and(|l| l.id() == link_id)
+        }) == Some(true)
+    }
+
+    /// Outbound CLI creation and revocation contend on the same table lock.
+    /// A send already started before removal cannot be recalled.
+    pub(super) fn spawn_outbound(
+        &self,
+        key: &Key,
+        epoch: u64,
+        link_id: u64,
+        command: &mut tokio::process::Command,
+    ) -> Result<tokio::process::Child, &'static str> {
+        let table = self.locked().ok_or("external_access_disabled")?;
+        let binding = table
+            .bindings
+            .get(key)
+            .filter(|b| {
+                b.epoch == epoch && b.link.as_ref().is_some_and(|link| link.id() == link_id)
+            })
+            .ok_or("external_access_disabled")?;
+        if !binding.running() {
+            return Err("feishu_gateway_restoring");
+        }
+        command.spawn().map_err(|_| "feishu_cli_unavailable")
+    }
+
+    /// Close the running gate as soon as the stream is known to have ended,
+    /// even if the consumer process itself has not exited. Serialize with
+    /// outbound launches; the exact row remains owned for in-place recovery.
+    pub(super) fn mark_link_down(&self, key: &Key, epoch: u64, link_id: u64) {
+        if let Some(table) = self.locked() {
+            if let Some(link) = table
+                .bindings
+                .get(key)
+                .filter(|b| b.epoch == epoch)
+                .and_then(|b| b.link.as_ref())
+                .filter(|l| l.id() == link_id)
+            {
+                link.mark_down();
+            }
+        }
+    }
+
+    /// A transient child exit keeps the row and its in-flight requests.
+    pub(super) fn holds_link(&self, key: &Key, epoch: u64, link_id: u64) -> bool {
+        self.locked().is_some_and(|state| {
+            state.bindings.get(key).is_some_and(|b| {
+                b.epoch == epoch && b.link.as_ref().is_some_and(|link| link.id() == link_id)
+            })
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn holds_key(&self, key: &Key, epoch: u64) -> bool {
         self.locked().is_some_and(|state| {
             state
@@ -416,7 +479,6 @@ impl Runtime {
         // same check guards the spawn and the ready re-check of a restore,
         // so a freeze that lands between them refuses the second one too.
         if frozen_failure(session).is_some()
-            || !saved_binding_matches(session, &key.profile, app_id)
             || !session.external_access.reconnect_requested(&key.profile)
         {
             return false;
@@ -425,10 +487,10 @@ impl Runtime {
         // a user's explicit start (or a re-save) now owns.
         table.bindings.get(key).is_some_and(|binding| {
             binding.epoch == epoch
-                && binding
-                    .link
-                    .as_ref()
-                    .is_some_and(|link| link.id() == link_id)
+                && binding.link.as_ref().is_some_and(|link| {
+                    link.id() == link_id
+                        && saved_binding_matches(session, &key.profile, app_id, link.audience())
+                })
         })
     }
 
@@ -587,6 +649,7 @@ pub(super) struct Update {
     /// sends it must not send `feishu_profile`.
     #[serde(default)]
     feishu_profiles: Option<Vec<String>>,
+    feishu_scopes: Option<Vec<ScopeEdit>>,
     previous: Previous,
 }
 
@@ -600,6 +663,61 @@ struct Previous {
     /// marks a legacy client whose picture of the settings is incomplete.
     #[serde(default)]
     feishu_profiles: Option<Vec<String>>,
+    feishu_scopes: Option<Vec<ScopeEntry>>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ScopeEntry {
+    profile: String,
+    scope: FeishuScope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeEdit {
+    profile: String,
+    scope: FeishuScope,
+    #[serde(default)]
+    confirm_group: bool,
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
+fn scope_projection(binding: &FeishuBinding) -> Value {
+    let mut scope = json!(binding.scope);
+    if binding.scope.group_id().is_some() {
+        if let Some(name) = &binding.group_name {
+            scope["group_name"] = json!(name);
+        }
+    }
+    scope
+}
+
+fn projected_scope(scope: &Value) -> Option<FeishuScope> {
+    match scope["mode"].as_str()? {
+        "private_only" => Some(FeishuScope::PrivateOnly),
+        "private_and_group" => Some(FeishuScope::PrivateAndGroup {
+            chat_id: scope["chat_id"].as_str()?.to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+fn scope_entries(saved: &ExternalAccessSettings) -> Vec<ScopeEntry> {
+    saved
+        .feishu_bindings()
+        .into_iter()
+        .map(|binding| ScopeEntry {
+            profile: binding.profile,
+            scope: binding.scope,
+        })
+        .collect()
 }
 
 /// Deserialize `null` and a missing field differently: `Some(None)` when the
@@ -666,6 +784,9 @@ const UNAVAILABLE: Failure = (
     "external_access_unavailable",
 );
 const CONFLICT: Failure = (StatusCode::CONFLICT, "external_access_conflict");
+const STALE: Failure = (StatusCode::CONFLICT, "external_access_stale");
+const MAX_GROUP_VERIFICATIONS_PER_SAVE: usize = 4;
+const GROUP_INVALID: Failure = (StatusCode::UNPROCESSABLE_ENTITY, "feishu_group_invalid");
 const NOT_FOUND: Failure = (StatusCode::NOT_FOUND, "session_not_found");
 /// A frozen member (a team awaiting its mapping, an unsupported team, an
 /// archived member) keeps its saved bindings but may neither change them
@@ -787,6 +908,7 @@ fn projection(
                 "profile": binding.profile,
                 "app_id": binding.app_id,
                 "running": running,
+                "scope": scope_projection(binding),
                 "error": failure,
             })
         })
@@ -807,6 +929,7 @@ fn projection(
         "feishu_profile": session.external_access.feishu_profile,
         "feishu_running": primary.as_ref().is_some_and(|b| b["running"] == Value::Bool(true)),
         "feishu_bindings": bindings,
+        "feishu_scopes_supported": true,
         "profiles": profiles,
         "feishu_error": primary.as_ref().and_then(|b| b["error"].as_str()),
     }))
@@ -990,6 +1113,111 @@ pub(super) async fn feishu_probe(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GroupsRequest {
+    profile: String,
+    page_token: Option<String>,
+}
+
+fn group_failure(code: &'static str) -> Failure {
+    let code = match code {
+        "feishu_profile_not_found" => "feishu_profile_not_authenticated",
+        "feishu_profile_not_authenticated"
+        | "feishu_profile_mismatch"
+        | "feishu_cli_unavailable"
+        | "feishu_group_invalid"
+        | "feishu_bot_not_in_group" => code,
+        _ => "feishu_group_list_unavailable",
+    };
+    let status = match code {
+        "feishu_profile_mismatch" => StatusCode::CONFLICT,
+        "feishu_cli_unavailable" | "feishu_group_list_unavailable" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (status, code)
+}
+
+pub(super) async fn feishu_groups(
+    State((state, _)): State<(AppState, u16)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    request: Result<Json<GroupsRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if !headers.contains_key(axum::http::header::ORIGIN)
+        || !authorized(&state, &AuthQuery { token: None }, &headers, peer)
+    {
+        return error((StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(_)) => {
+            return error(GROUP_INVALID)
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
+    if !valid_profile_name(&request.profile)
+        || request
+            .page_token
+            .as_deref()
+            .is_some_and(|token| !feishu_process::valid_page_token(token))
+    {
+        return error(GROUP_INVALID);
+    }
+    let Ok(_discovery) = state.external_access.discovery.try_lock() else {
+        return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
+    };
+    let snapshot = || -> Result<(u64, Option<String>), Failure> {
+        let epoch = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
+        if state
+            .session_restore_in_progress
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(CONFLICT);
+        }
+        let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE)?;
+        let session = sessions.get(&id).ok_or(NOT_FOUND)?;
+        if let Some(failure) = frozen_failure(session) {
+            return Err(failure);
+        }
+        Ok((
+            *epoch,
+            session
+                .external_access
+                .feishu_binding(&request.profile)
+                .and_then(|b| b.app_id),
+        ))
+    };
+    let before = match snapshot() {
+        Ok(value) => value,
+        Err(failure) => return error(failure),
+    };
+    let identity = match feishu_process::resolve_group_profile(&request.profile).await {
+        Ok(identity) => identity,
+        Err(code) => return error(group_failure(code)),
+    };
+    if before
+        .1
+        .as_deref()
+        .is_some_and(|app| app != identity.app_id)
+    {
+        return error(group_failure("feishu_profile_mismatch"));
+    }
+    match feishu_process::group_page(&identity, request.page_token.as_deref()).await {
+        Ok(page) => match snapshot() {
+            Ok(after) if after == before => {
+                ([("cache-control", "no-store")], Json(page)).into_response()
+            }
+            Ok(_) => error(CONFLICT),
+            Err(failure) => error(failure),
+        },
+        Err(code) => error(group_failure(code)),
+    }
+}
+
 pub(super) fn general_enabled(settings: &ExternalAccessSettings, inherited: bool) -> bool {
     settings.general_enabled.unwrap_or(inherited)
 }
@@ -1122,28 +1350,92 @@ fn list_settings(
     saved: &ExternalAccessSettings,
     general_enabled: Option<Option<bool>>,
 ) -> Result<ExternalAccessSettings, Failure> {
-    match ExternalAccessSettings::from_feishu_bindings(resolved.into_iter().map(
-        |(profile, app_id)| FeishuBinding {
-            profile,
-            app_id: Some(app_id),
-        },
-    )) {
+    let bindings =
+        resolved
+            .into_iter()
+            .map(|(profile, app_id)| match saved.feishu_binding(&profile) {
+                Some(old) if old.app_id.as_deref() == Some(&app_id) => old,
+                _ => FeishuBinding::private(profile, Some(app_id)),
+            });
+    scoped_settings(bindings, saved, general_enabled)
+}
+
+fn scoped_settings(
+    bindings: impl IntoIterator<Item = FeishuBinding>,
+    saved: &ExternalAccessSettings,
+    general_enabled: Option<Option<bool>>,
+) -> Result<ExternalAccessSettings, Failure> {
+    match ExternalAccessSettings::from_feishu_bindings(bindings) {
         Ok(bindings) => Ok(ExternalAccessSettings {
-            // Same rule as the list-untouched path: an omitted flag keeps
-            // the saved one; an explicit value, including `null`, is written.
             general_enabled: requested_general_flag(saved, general_enabled),
-            // The reconnect intent is the Host's record of a connection the
-            // user had and lost; a client cannot write it. A binding the
-            // user kept with the same App ID keeps it; one removed or
-            // re-identified (a different bot behind the same name) loses it.
             feishu_reconnect: ExternalAccessSettings::retain_reconnect(saved, &bindings),
             ..bindings
         }),
         Err("feishu_bindings_limit") => {
             Err((StatusCode::PAYLOAD_TOO_LARGE, "feishu_bindings_limit"))
         }
+        Err("feishu_group_invalid") => Err(GROUP_INVALID),
         Err(_) => Err((StatusCode::UNPROCESSABLE_ENTITY, "feishu_profile_invalid")),
     }
+}
+
+async fn apply_scope_edits(
+    saved: &ExternalAccessSettings,
+    next: ExternalAccessSettings,
+    edits: &[ScopeEdit],
+    general_enabled: Option<Option<bool>>,
+) -> Result<ExternalAccessSettings, Failure> {
+    let mut bindings = next.feishu_bindings();
+    let mut edited = HashSet::new();
+    let mut verifications = 0;
+    for edit in edits {
+        if !edit.scope.valid()
+            || !edited.insert(&edit.profile)
+            || !bindings.iter().any(|b| b.profile == edit.profile)
+        {
+            return Err(GROUP_INVALID);
+        }
+        if edit.scope.group_id().is_some()
+            && bindings
+                .iter()
+                .any(|b| b.profile == edit.profile && b.scope != edit.scope)
+        {
+            if !edit.confirm_group {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "feishu_group_confirm_required",
+                ));
+            }
+            verifications += 1;
+        }
+    }
+    if verifications > MAX_GROUP_VERIFICATIONS_PER_SAVE {
+        return Err(GROUP_INVALID);
+    }
+    for edit in edits {
+        let binding = bindings
+            .iter_mut()
+            .find(|b| b.profile == edit.profile)
+            .ok_or(GROUP_INVALID)?;
+        if binding.scope == edit.scope {
+            continue;
+        }
+        binding.group_name = if let Some(chat_id) = edit.scope.group_id() {
+            let identity = feishu_process::resolve_group_profile(&binding.profile)
+                .await
+                .map_err(group_failure)?;
+            if binding.app_id.as_deref() != Some(&identity.app_id) {
+                return Err(group_failure("feishu_profile_mismatch"));
+            }
+            feishu_process::verified_group_name(&identity, chat_id)
+                .await
+                .map_err(group_failure)?
+        } else {
+            None
+        };
+        binding.scope = edit.scope.clone();
+    }
+    scoped_settings(bindings, saved, general_enabled)
 }
 
 fn apply_general_files(
@@ -1171,6 +1463,13 @@ fn apply_general_files(
 
 fn saved_matches(session: &super::WebSession, previous: &Previous) -> Result<(), Failure> {
     let saved = &session.external_access;
+    if previous
+        .feishu_scopes
+        .as_ref()
+        .is_some_and(|scopes| *scopes != scope_entries(saved))
+    {
+        return Err(STALE);
+    }
     if saved.general_enabled != previous.general_enabled
         || previous
             .general_attachments_enabled
@@ -1211,7 +1510,11 @@ fn revoked_profiles(saved: &ExternalAccessSettings, next: &ExternalAccessSetting
     saved
         .feishu_bindings()
         .into_iter()
-        .filter(|old| next.feishu_binding(&old.profile).as_ref() != Some(old))
+        .filter(|old| {
+            !next
+                .feishu_binding(&old.profile)
+                .is_some_and(|new| old.same_authority(&new))
+        })
         .map(|old| old.profile)
         .collect()
 }
@@ -1305,6 +1608,12 @@ fn persist(
         .filter_map(|profile| {
             let key = Key::new(id, &profile);
             table.failures.remove(&key);
+            if let Some(plan) = &mut table.recovery {
+                plan.pending.remove(&key);
+            }
+            if let Some(plan) = &mut table.reconnect {
+                plan.pending.remove(&key);
+            }
             table.bindings.remove(&key)
         })
         .collect();
@@ -1440,6 +1749,7 @@ async fn activate(
     profile: &str,
     app_id: &str,
     approved_owner: Option<&str>,
+    audience: &FeishuScope,
 ) -> Result<(), &'static str> {
     let key = Key::new(id, profile);
     // Lock order everywhere: MEM → sessions → table. One table lock, so
@@ -1468,7 +1778,8 @@ async fn activate(
         if let Some((_, reason)) = frozen_failure(session) {
             return Err(reason);
         }
-        if table.deleting.contains(id) || !saved_binding_matches(session, profile, app_id) {
+        if table.deleting.contains(id) || !saved_binding_matches(session, profile, app_id, audience)
+        {
             return Err("external_access_conflict");
         }
         if table
@@ -1532,7 +1843,7 @@ async fn activate(
         if frozen_failure(session).is_some() {
             return Err("external_access_conflict");
         }
-        if !saved_binding_matches(session, profile, app_id) {
+        if !saved_binding_matches(session, profile, app_id, audience) {
             return Err("external_access_conflict");
         }
         if let Some(reason) = admission_failure(&table.bindings, &key, app_id) {
@@ -1540,8 +1851,16 @@ async fn activate(
         }
         command.spawn().map_err(|_| "feishu_gateway_unavailable")
     };
+    let binding = {
+        let sessions = state.sessions.lock().map_err(|_| UNAVAILABLE.1)?;
+        sessions
+            .get(id)
+            .and_then(|s| s.external_access.feishu_binding(profile))
+            .filter(|b| b.scope == *audience && b.app_id.as_deref() == Some(app_id))
+            .ok_or(CONFLICT.1)?
+    };
     let link =
-        feishu_link::start(state, &identity, id, app_id, &scope, epoch, spawn_guarded).await?;
+        feishu_link::start(state, &identity, id, binding, &scope, epoch, spawn_guarded).await?;
     let state = state.clone();
     let app_id = app_id.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1601,7 +1920,7 @@ fn adopt(
         || table.deleting.contains(id)
         || !sessions
             .get(id)
-            .is_some_and(|session| saved_binding_matches(session, profile, app_id))
+            .is_some_and(|session| saved_binding_matches(session, profile, app_id, link.audience()))
         || sessions
             .get(id)
             .is_some_and(|session| frozen_failure(session).is_some())
@@ -1701,13 +2020,18 @@ fn adopt(
 }
 
 /// Whether the Agent still saves `profile` with exactly this App ID.
-fn saved_binding_matches(session: &super::WebSession, profile: &str, app_id: &str) -> bool {
+fn saved_binding_matches(
+    session: &super::WebSession,
+    profile: &str,
+    app_id: &str,
+    audience: &FeishuScope,
+) -> bool {
     session
         .external_access
         .feishu_binding(profile)
-        .and_then(|b| b.app_id)
-        .as_deref()
-        == Some(app_id)
+        .is_some_and(|b| {
+            b.app_id.as_deref() == Some(app_id) && &b.scope == audience && b.scope.valid()
+        })
 }
 
 /// Validate every requested profile name and resolve each to the local
@@ -1796,10 +2120,26 @@ pub(super) async fn put(
     Path(id): Path<String>,
     Query(auth): Query<AuthQuery>,
     headers: HeaderMap,
-    Json(update): Json<Update>,
+    request: Result<Json<Update>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if !authorized(&state, &auth, &headers, peer) {
         return error((StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let Json(update) = match request {
+        Ok(update) => update,
+        Err(axum::extract::rejection::JsonRejection::JsonDataError(ref data))
+            if data
+                .body_text()
+                .split_once(": feishu_scopes")
+                .is_some_and(|(_, path)| path.starts_with(['[', '.', ':']))
+                || data.body_text().contains(": previous.feishu_scopes") =>
+        {
+            return error(GROUP_INVALID);
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
+    if update.feishu_scopes.is_some() && update.previous.feishu_scopes.is_none() {
+        return error(STALE);
     }
     let requested = match update.requested() {
         Ok(requested) => requested,
@@ -1809,9 +2149,31 @@ pub(super) async fn put(
         return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
     };
     let epoch = update.mem_epoch;
+    // Refuse a stale/frozen group change before consulting the external CLI.
+    if update.feishu_scopes.is_some() {
+        match state.mem_epoch.read() {
+            Ok(live)
+                if *live == epoch
+                    && !state
+                        .session_restore_in_progress
+                        .load(std::sync::atomic::Ordering::SeqCst) => {}
+            Ok(_) => return error(STALE),
+            Err(_) => return error(UNAVAILABLE),
+        }
+    }
     let saved = match state.sessions.lock() {
         Ok(sessions) => match sessions.get(&id) {
-            Some(session) => session.external_access.clone(),
+            Some(session) => {
+                if update.feishu_scopes.is_some() {
+                    if let Some(failure) = frozen_failure(session) {
+                        return error(failure);
+                    }
+                    if let Err(failure) = saved_matches(session, &update.previous) {
+                        return error(if failure == CONFLICT { STALE } else { failure });
+                    }
+                }
+                session.external_access.clone()
+            }
             None => return error(NOT_FOUND),
         },
         Err(_) => return error(UNAVAILABLE),
@@ -1836,6 +2198,15 @@ pub(super) async fn put(
             }
         }
     };
+    if let Some(edits) = &update.feishu_scopes {
+        let Ok(_discovery) = state.external_access.discovery.try_lock() else {
+            return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
+        };
+        next = match apply_scope_edits(&saved, next, edits, update.general_enabled).await {
+            Ok(next) => next,
+            Err(failure) => return error(failure),
+        };
+    }
     let worker = state.clone();
     let key = id.clone();
     if let Err(failure) = apply_general_files(&update, &saved, &mut next) {
@@ -1929,10 +2300,14 @@ pub(super) fn guidance(
 const RECOVERY_ROWS: usize = 4096;
 
 struct Recovery {
-    /// session/profile → (app_id, owner label, owner scope) as resolved when
-    /// the user saw the list. Start refuses a row whose identity changed.
-    pending: HashMap<Key, (Option<String>, Option<String>, Option<String>)>,
+    /// The exact saved authority and resolved owner shown in the claim.
+    pending: HashMap<Key, RecoveryApproval>,
     ticket: Option<String>,
+}
+
+struct RecoveryApproval {
+    binding: FeishuBinding,
+    owner_scope: Option<String>,
 }
 
 /// Why a client asked for the list. `Auto` is the startup/reconnect prompt:
@@ -1972,7 +2347,13 @@ pub(super) fn prepare_recovery(state: &AppState) {
             if binding.app_id.is_none() || pending.len() >= RECOVERY_ROWS {
                 continue;
             }
-            pending.insert(Key::new(id, &binding.profile), (binding.app_id, None, None));
+            pending.insert(
+                Key::new(id, &binding.profile),
+                RecoveryApproval {
+                    binding,
+                    owner_scope: None,
+                },
+            );
         }
     }
     if let Some(mut table) = state.external_access.locked() {
@@ -1997,6 +2378,7 @@ pub(super) enum RecoveryRequest {
         mem_epoch: u64,
         session_id: String,
         profile: String,
+        feishu_scope: Option<FeishuScope>,
     },
 }
 
@@ -2024,9 +2406,9 @@ fn connectable_rows(
             continue;
         }
         for binding in session.external_access.feishu_bindings() {
-            let Some(app_id) = binding.app_id else {
+            if binding.app_id.is_none() || !binding.scope.valid() {
                 continue;
-            };
+            }
             // Only a disconnect the user did not choose is asked about: a
             // binding that never connected, one stopped or re-identified by
             // the user, and records from before the intent existed are
@@ -2054,8 +2436,7 @@ fn connectable_rows(
             }
             rows.push(RecoveryRow {
                 key,
-                profile: binding.profile,
-                app_id,
+                binding,
                 display_name: session.display_name.clone(),
                 general: general_enabled(&session.external_access, state.agent_api.enabled()),
             });
@@ -2067,8 +2448,7 @@ fn connectable_rows(
 /// One startable row as read under the locks.
 struct RecoveryRow {
     key: Key,
-    profile: String,
-    app_id: String,
+    binding: FeishuBinding,
     display_name: String,
     /// The Agent's own effective General API flag, as the dialog shows it.
     general: bool,
@@ -2083,7 +2463,7 @@ async fn resolve_rows(
     rows: Vec<RecoveryRow>,
 ) -> (
     Vec<serde_json::Value>,
-    HashMap<Key, (Option<String>, Option<String>, Option<String>)>,
+    HashMap<Key, RecoveryApproval>,
     HashSet<String>,
 ) {
     // One listing decides which rows can resolve at all; a profile the CLI
@@ -2100,14 +2480,17 @@ async fn resolve_rows(
     let mut agents_with_feishu = HashSet::new();
     for RecoveryRow {
         key,
-        profile,
-        app_id,
+        binding,
         display_name,
         general,
     } in rows
     {
-        let resolved = match listed.get(&profile) {
-            Some(_) => match feishu_process::resolve(&profile).await {
+        let profile = &binding.profile;
+        let Some(app_id) = &binding.app_id else {
+            continue;
+        };
+        let resolved = match listed.get(profile) {
+            Some(_) => match feishu_process::resolve(profile).await {
                 Ok(identity) => {
                     let label = identity
                         .user_name
@@ -2120,15 +2503,14 @@ async fn resolve_rows(
             },
             None => None,
         };
-        let item = match &resolved {
-            Some((verified, _, _)) if verified == &app_id => {
+        let mut item = match &resolved {
+            Some((verified, _, _)) if verified == app_id => {
                 pending.insert(
                     key.clone(),
-                    (
-                        Some(app_id.clone()),
-                        resolved.as_ref().map(|(_, l, _)| l.clone()),
-                        resolved.as_ref().map(|(_, _, s)| s.clone()),
-                    ),
+                    RecoveryApproval {
+                        binding: binding.clone(),
+                        owner_scope: resolved.as_ref().map(|(_, _, s)| s.clone()),
+                    },
                 );
                 serde_json::Map::from_iter([
                     ("session_id".to_owned(), json!(key.session)),
@@ -2154,6 +2536,7 @@ async fn resolve_rows(
                 ("unavailable".to_owned(), json!(true)),
             ]),
         };
+        item.insert("scope".into(), scope_projection(&binding));
         agents_with_feishu.insert(key.session.clone());
         items.push(serde_json::Value::Object(item));
     }
@@ -2221,14 +2604,13 @@ async fn claim_recovery(state: &AppState, purpose: Purpose) -> Result<serde_json
     let mut table = state.external_access.locked().ok_or(UNAVAILABLE)?;
     // A MEM switch during the listing invalidates every row.
     let keep = if *live_epoch != epoch { 0 } else { usize::MAX };
-    let still_current = |table: &RuntimeState, key: &Key, app_id: &Option<String>| {
+    let still_current = |table: &RuntimeState, key: &Key, app_id: &str, audience: &FeishuScope| {
         !table.deleting.contains(&key.session)
             && sessions.get(&key.session).is_some_and(|session| {
                 if frozen_failure(session).is_some() {
                     return false;
                 }
-                let saved = session.external_access.feishu_binding(&key.profile);
-                app_id.as_deref() == saved.as_ref().and_then(|b| b.app_id.as_deref())
+                saved_binding_matches(session, &key.profile, app_id, audience)
                     && (purpose == Purpose::Manual
                         || session.external_access.reconnect_requested(&key.profile))
             })
@@ -2249,13 +2631,23 @@ async fn claim_recovery(state: &AppState, purpose: Purpose) -> Result<serde_json
                     .get(id)
                     .is_some_and(|session| frozen_failure(session).is_none())
                 && (item["feishu"].as_bool() != Some(true)
-                    || still_current(&table, &key, &item["app_id"].as_str().map(str::to_owned)))
+                    || item["app_id"].as_str().is_some_and(|app_id| {
+                        projected_scope(&item["scope"])
+                            .is_some_and(|scope| still_current(&table, &key, app_id, &scope))
+                    }))
         })
         .take(keep)
         .collect();
-    let pending: HashMap<Key, (Option<String>, Option<String>, Option<String>)> = pending
+    let pending: HashMap<Key, RecoveryApproval> = pending
         .into_iter()
-        .filter(|(key, (app_id, _, _))| *live_epoch == epoch && still_current(&table, key, app_id))
+        .filter(|(key, approval)| {
+            *live_epoch == epoch
+                && approval
+                    .binding
+                    .app_id
+                    .as_deref()
+                    .is_some_and(|app| still_current(&table, key, app, &approval.binding.scope))
+        })
         .collect();
     let ticket = token(purpose.ticket_prefix()).map_err(|_| UNAVAILABLE)?;
     match purpose {
@@ -2288,14 +2680,15 @@ async fn claim_recovery(state: &AppState, purpose: Purpose) -> Result<serde_json
 /// Take one row out of the claim. Revalidates the ticket, the MEM epoch, the
 /// saved binding (same profile, same App ID) and returns the identity the
 /// user approved (App ID and owner scope) for `activate` to re-check.
-fn take_recovery(
+fn take_scoped_recovery(
     state: &AppState,
     id: &str,
     profile: &str,
     epoch: u64,
     ticket: &str,
     purpose: Purpose,
-) -> Result<(String, String, Option<String>), Failure> {
+    confirmed_scope: Option<&FeishuScope>,
+) -> Result<(FeishuBinding, Option<String>), Failure> {
     let live = state.mem_epoch.read().map_err(|_| UNAVAILABLE)?;
     if *live != epoch {
         return Err(CONFLICT);
@@ -2330,19 +2723,28 @@ fn take_recovery(
         return Err(CONFLICT);
     }
     let key = Key::new(id, profile);
-    let (app_id, _, owner_scope) = plan.pending.get(&key).ok_or(CONFLICT)?;
-    let app_id = app_id.clone().ok_or(CONFLICT)?;
-    let owner_scope = owner_scope.clone();
-    if session
-        .external_access
-        .feishu_binding(profile)
-        .and_then(|b| b.app_id)
-        .as_deref()
-        != Some(app_id.as_str())
+    let approval = plan.pending.get(&key).ok_or(CONFLICT)?;
+    let app_id = approval.binding.app_id.as_deref().ok_or(CONFLICT)?;
+    let actual = &approval.binding.scope;
+    if confirmed_scope.unwrap_or(&FeishuScope::PrivateOnly) != actual
+        || !saved_binding_matches(session, profile, app_id, actual)
     {
         return Err(CONFLICT);
     }
-    Ok((profile.to_owned(), app_id, owner_scope))
+    Ok((approval.binding.clone(), approval.owner_scope.clone()))
+}
+
+#[cfg(test)]
+fn take_recovery(
+    state: &AppState,
+    id: &str,
+    profile: &str,
+    epoch: u64,
+    ticket: &str,
+    purpose: Purpose,
+) -> Result<(String, String, Option<String>), Failure> {
+    let (binding, owner) = take_scoped_recovery(state, id, profile, epoch, ticket, purpose, None)?;
+    Ok((binding.profile, binding.app_id.ok_or(CONFLICT)?, owner))
 }
 
 /// Consume one row after its start succeeded: the approval the user gave
@@ -2392,6 +2794,7 @@ pub(super) async fn recover(
         mem_epoch,
         session_id,
         profile,
+        feishu_scope,
     } = request
     else {
         let RecoveryRequest::Claim { purpose } = request else {
@@ -2446,28 +2849,39 @@ pub(super) async fn recover(
     } else {
         Purpose::Manual
     };
-    let (profile, app_id, owner_scope) =
-        match take_recovery(&state, &session_id, &profile, mem_epoch, &ticket, purpose) {
-            Ok(triple) => triple,
-            Err(e) => {
-                note(
-                    &state,
-                    route,
-                    known_session(&state, &session_id),
-                    Outcome::Code(e.1),
-                    started,
-                    None,
-                );
-                return error(e);
-            }
-        };
+    let (approved, owner_scope) = match take_scoped_recovery(
+        &state,
+        &session_id,
+        &profile,
+        mem_epoch,
+        &ticket,
+        purpose,
+        feishu_scope.as_ref(),
+    ) {
+        Ok(triple) => triple,
+        Err(e) => {
+            note(
+                &state,
+                route,
+                known_session(&state, &session_id),
+                Outcome::Code(e.1),
+                started,
+                None,
+            );
+            return error(e);
+        }
+    };
+    let Some(app_id) = approved.app_id.as_deref() else {
+        return error(CONFLICT);
+    };
     let outcome = match activate(
         &state,
         &session_id,
         mem_epoch,
         &profile,
-        &app_id,
+        app_id,
         owner_scope.as_deref(),
+        &approved.scope,
     )
     .await
     {
@@ -2547,6 +2961,13 @@ pub(super) mod test_api {
         app_id: &str,
         epoch: u64,
     ) -> feishu_link::Link {
+        let binding = state
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|s| s.external_access.feishu_binding(profile))
+            .unwrap_or_else(|| FeishuBinding::private(profile.to_owned(), Some(app_id.to_owned())));
         let identity = feishu_process::resolve(profile).await.unwrap();
         assert_eq!(identity.app_id, app_id);
         let scope = result_scope(app_id, &identity.user_open_id);
@@ -2554,7 +2975,7 @@ pub(super) mod test_api {
             state,
             &identity,
             id,
-            app_id,
+            binding,
             &scope,
             epoch,
             |command: &mut tokio::process::Command| {
@@ -2725,6 +3146,17 @@ pub(super) mod test_api {
         }
     }
 
+    pub(in crate::server) fn binding_link_id(state: &AppState, key: &Key) -> Option<u64> {
+        state
+            .external_access
+            .locked()?
+            .bindings
+            .get(key)?
+            .link
+            .as_ref()
+            .map(feishu_link::Link::id)
+    }
+
     /// The consumer pid of the live link under `key`.
     pub(in crate::server) fn binding_pid(state: &AppState, key: &Key) -> Option<u32> {
         state
@@ -2800,6 +3232,39 @@ pub(super) mod test_api {
             .test_hooks
             .lock()
             .is_ok_and(|hooks| hooks.before_restore.is_none())
+    }
+
+    pub(in crate::server) fn pause_before_reaction_spawn(
+        state: &AppState,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .unwrap()
+            .before_reaction_spawn = Some(receive);
+        send
+    }
+
+    pub(in crate::server) fn reaction_spawn_is_paused(state: &AppState) -> bool {
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .unwrap()
+            .before_reaction_spawn
+            .is_none()
+    }
+
+    pub(in crate::server) fn outbound_waiters(state: &AppState) -> usize {
+        state
+            .external_access
+            .test_hooks
+            .lock()
+            .unwrap()
+            .outbound_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// How many connection tasks have waited at their registration gate so

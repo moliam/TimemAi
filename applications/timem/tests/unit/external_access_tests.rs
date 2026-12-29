@@ -153,7 +153,14 @@ case "$1" in
       status) if [ -f "$FAKE_DIR/no_consumer" ]; then echo "{\"apps\":[{\"app_id\":\"$(app_id "$P")\",\"active_consumers\":1}]}" ; else echo "{\"apps\":[{\"app_id\":\"$(app_id "$P")\",\"active_consumers\":0}]}" ; fi ;;
       *) exit 1 ;;
     esac ;;
-  api) echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"open_id\":\"ou_bota\",\"app_name\":\"Bot A\"}}" ;;
+  api)
+    case "$3" in
+      */chats/oc_alpha/members/is_in_chat|*/chats/oc_beta/members/is_in_chat)
+        echo '{"ok":true,"identity":"bot","data":{"is_in_chat":true}}' ;;
+      */members/is_in_chat)
+        echo '{"ok":true,"identity":"bot","data":{"is_in_chat":false}}' ;;
+      *) echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"open_id\":\"ou_bota\",\"app_name\":\"Bot A\"}}" ;;
+    esac ;;
   im)
     # The connection's short-lived calls. +messages-reply appends its
     # arguments and the stdin text to replies.log; mget prints mget.json
@@ -161,6 +168,17 @@ case "$1" in
     # download writes payload.bin to --output (or 2 MiB + 1 bytes when
     # `oversize` exists) and answers with data.saved_path like the CLI.
     case "$2" in
+      +chat-list)
+        case "$*" in
+          *--page-token=cursor2*) echo '{"ok":true,"identity":"bot","data":{"chats":[{"chat_id":"oc_beta","name":"Group B","ignored":"never project"}],"has_more":false,"page_token":""}}' ;;
+          *) echo '{"ok":true,"identity":"bot","data":{"chats":[{"chat_id":"oc_alpha","name":"Group A","ignored":"never project"}],"has_more":true,"page_token":"cursor2"}}' ;;
+        esac ;;
+      chats)
+        case "$*" in
+          *oc_alpha*) echo '{"ok":true,"identity":"bot","data":{"chat_mode":"group","name":"Group A"}}' ;;
+          *oc_beta*) echo '{"ok":true,"identity":"bot","data":{"chat_mode":"topic","name":"Group B"}}' ;;
+          *) exit 1 ;;
+        esac ;;
       +messages-reply)
         printf -- '--- reply\n' >> "$FAKE_DIR/replies.log"
         printf '%s\n' "$P $*" >> "$FAKE_DIR/replies.log"
@@ -390,6 +408,8 @@ fn saved_feishu(profile: &str, app_id: &str) -> ExternalAccessSettings {
     ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
         profile: profile.to_string(),
         app_id: Some(app_id.to_string()),
+        scope: Default::default(),
+        group_name: None,
     }])
     .unwrap()
 }
@@ -399,6 +419,8 @@ fn saved_feishu_many(bindings: &[(&str, &str)]) -> ExternalAccessSettings {
         FeishuBinding {
             profile: profile.to_string(),
             app_id: Some(app_id.to_string()),
+            scope: Default::default(),
+            group_name: None,
         }
     }))
     .unwrap()
@@ -719,6 +741,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
         general_enabled: None,
         feishu_profile: Some("team-a".into()),
         feishu_profiles: None,
+        feishu_scopes: None,
     };
     let next = saved_feishu("team-a", "cli_a");
     assert!(matches!(
@@ -732,6 +755,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
         general_enabled: None,
         feishu_profile: None,
         feishu_profiles: Some(vec!["team-a".into(), "team-b".into()]),
+        feishu_scopes: None,
     };
     let next = saved_feishu("team-a", "cli_a");
     assert!(persist(&state, "session-0", epoch, &seen, &next).is_ok());
@@ -742,7 +766,9 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
         saved.feishu_bindings(),
         vec![FeishuBinding {
             profile: "team-a".into(),
-            app_id: Some("cli_a".into())
+            app_id: Some("cli_a".into()),
+            scope: Default::default(),
+            group_name: None,
         }]
     );
     // A list the client misremembers is a conflict, never a silent rewrite.
@@ -751,6 +777,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
         general_enabled: None,
         feishu_profile: None,
         feishu_profiles: Some(vec!["team-x".into(), "team-a".into()]),
+        feishu_scopes: None,
     };
     let next = ExternalAccessSettings::default();
     assert!(matches!(
@@ -1106,6 +1133,7 @@ async fn a_kept_binding_without_a_verified_app_id_is_refused_not_rediscovered() 
         general_enabled: Some(false),
         feishu_profiles: Some(vec!["team-a".into(), "team-old".into()]),
         feishu_profile: None,
+        feishu_scopes: None,
     };
     let mut saved_app_ids: HashMap<String, String> = HashMap::new();
     saved_app_ids.insert("team-a".into(), "cli_a".into());
@@ -1297,6 +1325,8 @@ async fn a_frozen_team_member_keeps_its_bindings_but_cannot_change_or_start_them
         feishu_bindings: vec![FeishuBinding {
             profile: "team-a".to_string(),
             app_id: Some("cli_a".to_string()),
+            scope: Default::default(),
+            group_name: None,
         }],
         ..ExternalAccessSettings::default()
     };
@@ -1324,7 +1354,7 @@ async fn a_frozen_team_member_keeps_its_bindings_but_cannot_change_or_start_them
         Path("session-0".to_owned()),
         Query(AuthQuery { token: None }),
         web_headers(),
-        Json(update),
+        Ok(Json(update)),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1362,7 +1392,7 @@ async fn a_frozen_team_member_keeps_its_bindings_but_cannot_change_or_start_them
         Path("session-1".to_owned()),
         Query(AuthQuery { token: None }),
         web_headers(),
-        Json(update),
+        Ok(Json(update)),
     )
     .await;
     assert_eq!(
@@ -1392,7 +1422,7 @@ async fn saving_a_binding_never_starts_a_connection() {
         Path("session-0".to_owned()),
         Query(AuthQuery { token: None }),
         web_headers(),
-        Json(update),
+        Ok(Json(update)),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK, "the binding is saved");
@@ -1442,6 +1472,7 @@ async fn start_refuses_a_row_whose_sign_in_changed_after_the_list() {
             mem_epoch: epoch,
             session_id: "session-0".into(),
             profile: "team-a".into(),
+            feishu_scope: None,
         }),
     )
     .await;
@@ -1470,7 +1501,16 @@ async fn a_deleted_agent_cannot_have_a_connection_land_for_it() {
     // Deletion begins: the gate closes before any irreversible step.
     state.external_access.remove("session-0");
     // A landing that was already in flight is refused and its child killed.
-    let result = activate(&state, "session-0", epoch, "team-a", "cli_a", None).await;
+    let result = activate(
+        &state,
+        "session-0",
+        epoch,
+        "team-a",
+        "cli_a",
+        None,
+        &FeishuScope::PrivateOnly,
+    )
+    .await;
     assert_eq!(result, Err("external_access_conflict"));
     assert!(
         state.external_access.locked().unwrap().bindings.is_empty(),
@@ -1535,6 +1575,7 @@ fn start_request(ticket: &str, epoch: u64, id: &str, profile: &str) -> RecoveryR
         mem_epoch: epoch,
         session_id: id.to_owned(),
         profile: profile.to_owned(),
+        feishu_scope: None,
     }
 }
 
@@ -1963,7 +2004,7 @@ async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies
                     .next()
                     .is_some_and(|rest| rest.trim_start().starts_with('Z')) =>
             {
-                break
+                break;
             }
             Ok(_) => {}
             Err(err) => panic!("cannot read the refused child's status: {err}"),
@@ -2770,7 +2811,16 @@ async fn a_frozen_row_refuses_the_start_the_spawn_and_the_adoption_before_its_ga
     );
     // A start of team-b through the real start path is refused before any
     // child is spawned.
-    let started = activate(&state, "session-0", epoch, "team-b", "cli_b", None).await;
+    let started = activate(
+        &state,
+        "session-0",
+        epoch,
+        "team-b",
+        "cli_b",
+        None,
+        &FeishuScope::PrivateOnly,
+    )
+    .await;
     // The start's own first check names the frozen reason; either way no
     // child is spawned for a frozen row.
     assert!(
@@ -2798,7 +2848,18 @@ async fn a_frozen_row_refuses_the_start_the_spawn_and_the_adoption_before_its_ga
     let release = test_api::pause_before_spawn(&state);
     let start = tokio::spawn({
         let state = state.clone();
-        async move { activate(&state, "session-0", epoch, "team-b", "cli_b", None).await }
+        async move {
+            activate(
+                &state,
+                "session-0",
+                epoch,
+                "team-b",
+                "cli_b",
+                None,
+                &FeishuScope::PrivateOnly,
+            )
+            .await
+        }
     });
     let held = Instant::now() + std::time::Duration::from_secs(10);
     while !test_api::start_is_paused(&state) && Instant::now() < held {
@@ -2978,4 +3039,337 @@ fn consume_children_alive(cli: &FakeCli) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+#[cfg(unix)]
+async fn scope_put(state: &AppState, id: &str, value: Value) -> (StatusCode, Value) {
+    let response = put(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path(id.to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+        Ok(Json(serde_json::from_value(value).unwrap())),
+    )
+    .await;
+    json_response(response).await
+}
+
+#[cfg(unix)]
+async fn json_response(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feishu_scope_group_discovery_is_authenticated_paged_and_metadata_only() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let list = |headers, token: Option<&str>| {
+        feishu_groups(
+            State((state.clone(), 0)),
+            ConnectInfo(loopback()),
+            Path("session-0".into()),
+            headers,
+            Ok(Json(GroupsRequest {
+                profile: "team-a".into(),
+                page_token: token.map(str::to_owned),
+            })),
+        )
+    };
+    let mut headers = web_headers();
+    headers.remove("origin");
+    assert_eq!(list(headers, None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        list(web_headers(), Some("bad token")).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(!std::fs::read_to_string(cli.root.join("log"))
+        .unwrap_or_default()
+        .contains("+chat-list"));
+    assert_eq!(
+        json_response(list(web_headers(), None).await).await,
+        (
+            StatusCode::OK,
+            json!({"groups":[{"chat_id":"oc_alpha","name":"Group A"}],"next_page_token":"cursor2"})
+        )
+    );
+    assert_eq!(
+        json_response(list(web_headers(), Some("cursor2")).await).await,
+        (
+            StatusCode::OK,
+            json!({"groups":[{"chat_id":"oc_beta","name":"Group B"}]})
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(cli.root.join("log"))
+            .unwrap()
+            .lines()
+            .filter(|line| line
+                .contains("im +chat-list --as bot --types group --page-size 20 --format json"))
+            .count(),
+        2
+    );
+    assert_eq!(cli.calls("--page-all"), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feishu_scope_edits_live_revoke_old_link_reply_permit_and_confirmation() {
+    use crate::server::agent_api;
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    let id = crate::server::tests::register_real_worker(&state, "FEISHU_SCOPE_RUNTIME");
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .external_access = saved_feishu("team-a", "cli_a");
+    let epoch = *state.mem_epoch.read().unwrap();
+    let profile = "team-a";
+    let key = Key::new(&id, profile);
+    let private = FeishuScope::PrivateOnly;
+    let group_a = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    };
+    let group_b = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_beta".into(),
+    };
+    let group_missing = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_missing".into(),
+    };
+    let payload = |prior: &FeishuScope, next: &FeishuScope, confirm: bool| {
+        json!({
+            "mem_epoch":epoch, "feishu_profiles":[profile],
+            "previous":{"feishu_profiles":[profile],"feishu_scopes":[{"profile":profile,"scope":prior}]},
+            "feishu_scopes":[{"profile":profile,"scope":next,"confirm_group":confirm}],
+        })
+    };
+    let connect = |scope: FeishuScope| {
+        let state = state.clone();
+        let id = id.clone();
+        async move {
+            let claim = claim_recovery(&state, Purpose::Manual).await.unwrap();
+            let ticket = claim["ticket"].as_str().unwrap();
+            let row = claimed_items(&claim)
+                .into_iter()
+                .find(|r| r["session_id"] == id && r["profile"] == profile)
+                .unwrap();
+            assert_eq!(projected_scope(&row["scope"]), Some(scope.clone()));
+            if scope != FeishuScope::PrivateOnly {
+                let missing = take_scoped_recovery(
+                    &state,
+                    &id,
+                    profile,
+                    epoch,
+                    ticket,
+                    Purpose::Manual,
+                    None,
+                );
+                assert!(matches!(missing, Err(CONFLICT)));
+            }
+            let response = recover(
+                State((state, 0)),
+                ConnectInfo(loopback()),
+                web_headers(),
+                Json(RecoveryRequest::Start {
+                    ticket: ticket.to_owned(),
+                    mem_epoch: epoch,
+                    session_id: id,
+                    profile: profile.into(),
+                    feishu_scope: Some(scope),
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{:?}",
+                json_response(response).await
+            );
+        }
+    };
+    let link_id = || {
+        state
+            .external_access
+            .locked()
+            .unwrap()
+            .bindings
+            .get(&key)
+            .and_then(|b| b.link.as_ref())
+            .map(feishu_link::Link::id)
+    };
+    connect(private.clone()).await;
+    let first = link_id().unwrap();
+    for (body, expected) in [
+        (
+            payload(&private, &group_a, false),
+            "feishu_group_confirm_required",
+        ),
+        (payload(&group_a, &group_b, true), "external_access_stale"),
+        (
+            payload(&private, &group_missing, true),
+            "feishu_bot_not_in_group",
+        ),
+    ] {
+        let (status, result) = scope_put(&state, &id, body).await;
+        assert!(!status.is_success());
+        assert_eq!(result["error"], expected);
+        assert_eq!(
+            link_id(),
+            Some(first),
+            "rejected save left original authority alone"
+        );
+    }
+    let (status, result) = scope_put(&state, &id, payload(&private, &group_a, true)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["feishu_bindings"][0]["scope"],
+        json!({"mode":"private_and_group","chat_id":"oc_alpha","group_name":"Group A"})
+    );
+    assert_eq!(link_id(), None);
+    connect(group_a.clone()).await;
+    let old_link = link_id().unwrap();
+    // The real scoped admission is the barrier, not a timing guess.
+    cli.push_event(
+        &json!({"type":feishu_process::EVENT,"message_type":"text","message_id":"om_live_alpha",
+        "sender_id":"ou_usera","sender_type":"user","chat_type":"group","chat_id":"oc_alpha",
+        "content":"@Bot A question","mentions":[{"id":"ou_bota","key":"@_user_1","name":"Bot A"}]}),
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let (request, text, _) = loop {
+        if let Some(admitted) = agent_api::test_api::admitted(&state, &id)
+            .into_iter()
+            .next()
+        {
+            break admitted;
+        }
+        assert!(Instant::now() < deadline, "group request was not admitted");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(
+        text.contains("\"type\":\"group\"") && text.ends_with("question"),
+        "{text}"
+    );
+    let (context, worker) = agent_api::test_api::request_scope(&state, &request);
+    let late = agent_api::test_api::reply_event(
+        &state,
+        &id,
+        &request,
+        "old audience must not receive this",
+        true,
+    );
+    // Legacy list saves keep group scope, name, and the live link.
+    let (status, _) = scope_put(&state, &id, json!({"mem_epoch":epoch,"previous":{"feishu_profiles":[profile]},"feishu_profiles":[profile]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(link_id(), Some(old_link));
+    let before = state.sessions.lock().unwrap()[&id]
+        .turns
+        .last()
+        .unwrap()
+        .turn_id
+        .clone();
+    let (status, result) = scope_put(&state, &id, payload(&group_a, &group_b, true)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["feishu_bindings"][0]["scope"]["chat_id"], "oc_beta");
+    assert_eq!(result["feishu_running"], false);
+    assert_eq!(
+        state.sessions.lock().unwrap()[&id]
+            .turns
+            .last()
+            .unwrap()
+            .turn_id,
+        before
+    );
+    assert!(!state.external_access.holds_link(&key, epoch, old_link));
+    assert!(!state
+        .external_access
+        .restart_allowed(&state, &key, epoch, old_link, "cli_a"));
+    assert!(!state.sessions.lock().unwrap()[&id]
+        .external_access
+        .reconnect_requested(profile));
+    agent_api::record_topic(&state, &id, &context, &worker, late);
+    assert!(agent_api::test_api::admitted(&state, &id).is_empty());
+    let mut command = tokio::process::Command::new("/definitely-not-started");
+    assert!(matches!(
+        state
+            .external_access
+            .spawn_outbound(&key, epoch, old_link, &mut command),
+        Err("external_access_disabled")
+    ));
+    assert!(cli.replies().is_empty());
+    // A live B narrows to private, without deleting/recreating this Agent.
+    connect(group_b.clone()).await;
+    assert!(link_id().is_some());
+    let (status, result) = scope_put(&state, &id, payload(&group_b, &private, false)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(link_id(), None);
+    connect(private).await;
+    assert!(link_id().is_some());
+    assert_eq!(*state.mem_epoch.read().unwrap(), epoch);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn feishu_scope_changes_invalidate_an_unconsumed_confirmation() {
+    let _cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    let a = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    };
+    let b = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_beta".into(),
+    };
+    sessions_with(
+        &state,
+        |_| {
+            let mut binding = FeishuBinding::private("team-a".into(), Some("cli_a".into()));
+            binding.scope = a.clone();
+            ExternalAccessSettings::from_feishu_bindings([binding]).unwrap()
+        },
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    let claim = claim_recovery(&state, Purpose::Manual).await.unwrap();
+    let ticket = claim["ticket"].as_str().unwrap();
+    let take = |scope| {
+        take_scoped_recovery(
+            &state,
+            "session-0",
+            "team-a",
+            epoch,
+            ticket,
+            Purpose::Manual,
+            scope,
+        )
+    };
+    assert!(take(Some(&a)).is_ok());
+    assert!(matches!(take(Some(&b)), Err(CONFLICT)));
+    assert!(matches!(take(None), Err(CONFLICT)));
+    let (status, result) = scope_put(&state, "session-0", json!({
+        "mem_epoch":epoch, "previous":{"feishu_profiles":["team-a"],"feishu_scopes":[{"profile":"team-a","scope":a}]},
+        "feishu_scopes":[{"profile":"team-a","scope":b,"confirm_group":true}],
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        state
+            .external_access
+            .locked()
+            .unwrap()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .ticket
+            .as_deref(),
+        Some(ticket)
+    );
+    assert!(matches!(take(Some(&a)), Err(CONFLICT)));
+    assert!(matches!(take(Some(&b)), Err(CONFLICT)));
 }

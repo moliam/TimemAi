@@ -128,6 +128,10 @@ async fn refresh_user_token(name: &str) -> bool {
 }
 
 pub(super) async fn profiles() -> Result<Vec<Profile>, &'static str> {
+    profiles_with_refresh(None).await
+}
+
+async fn profiles_with_refresh(only: Option<&str>) -> Result<Vec<Profile>, &'static str> {
     let mut entries: Vec<Profile> =
         serde_json::from_value(probe(None, &["profile", "list"]).await?)
             .map_err(|_| "feishu_cli_incompatible")?;
@@ -146,7 +150,10 @@ pub(super) async fn profiles() -> Result<Vec<Profile>, &'static str> {
         // lark-cli refreshes a lapsed user token only on a real user call, so
         // a profile that merely sat unused for a while reports `needs_refresh`
         // while its sign-in is still recoverable; try that once here.
-        if entry.token_status.as_deref() == Some("needs_refresh") && budget > 0 {
+        if entry.token_status.as_deref() == Some("needs_refresh")
+            && budget > 0
+            && only.is_none_or(|name| entry.name == name)
+        {
             budget -= 1;
             if refresh_user_token(&entry.name).await {
                 entry.token_status = Some("valid".to_owned());
@@ -158,7 +165,23 @@ pub(super) async fn profiles() -> Result<Vec<Profile>, &'static str> {
 }
 
 pub(super) async fn resolve(name: &str) -> Result<Identity, &'static str> {
-    let mut matches = profiles().await?.into_iter().filter(|x| x.name == name);
+    resolve_from(name, profiles().await?).await
+}
+
+/// Targeted metadata discovery never refreshes unrelated profiles.
+pub(super) async fn resolve_group_profile(name: &str) -> Result<Identity, &'static str> {
+    let entries = profiles_with_refresh(Some(name)).await?;
+    if entries
+        .iter()
+        .any(|entry| entry.name == name && !entry.ready)
+    {
+        return Err("feishu_profile_not_authenticated");
+    }
+    resolve_from(name, entries).await
+}
+
+async fn resolve_from(name: &str, entries: Vec<Profile>) -> Result<Identity, &'static str> {
+    let mut matches = entries.into_iter().filter(|x| x.name == name);
     let found = matches.next().ok_or("feishu_profile_not_found")?;
     if matches.next().is_some() {
         return Err("feishu_cli_incompatible");
@@ -233,6 +256,153 @@ fn display_name(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty() && value.chars().count() <= 128 && !value.chars().any(char::is_control))
         .then_some(value)
+}
+
+const GROUP_PAGE_SIZE: usize = 20;
+
+#[derive(Serialize)]
+pub(super) struct GroupPage {
+    groups: Vec<Group>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Group {
+    chat_id: String,
+    name: String,
+}
+
+pub(super) fn valid_page_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 1024 && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn group_read_error(error: &'static str) -> &'static str {
+    match error {
+        "feishu_cli_unavailable" => error,
+        _ => "feishu_group_list_unavailable",
+    }
+}
+
+fn bot_data(response: &Value) -> Result<&Value, &'static str> {
+    if response["ok"] == true && response["identity"] == "bot" && response["data"].is_object() {
+        Ok(&response["data"])
+    } else {
+        Err("feishu_group_list_unavailable")
+    }
+}
+
+fn parse_group_page(response: &Value, cursor: Option<&str>) -> Result<GroupPage, &'static str> {
+    let data = bot_data(response)?;
+    let invalid = "feishu_group_list_unavailable";
+    let chats = data["chats"]
+        .as_array()
+        .filter(|chats| chats.len() <= GROUP_PAGE_SIZE)
+        .ok_or(invalid)?;
+    let mut groups: Vec<Group> = Vec::with_capacity(chats.len());
+    for row in chats {
+        let chat_id = row["chat_id"]
+            .as_str()
+            .filter(|id| agent_core::session_store::FeishuScope::valid_group_id(id))
+            .ok_or(invalid)?;
+        if row["chat_mode"] == "p2p" || groups.iter().any(|g| g.chat_id == chat_id) {
+            return Err(invalid);
+        }
+        groups.push(Group {
+            chat_id: chat_id.to_owned(),
+            name: row["name"]
+                .as_str()
+                .and_then(display_name)
+                .unwrap_or(chat_id)
+                .to_owned(),
+        });
+    }
+    let next_page_token = if data["has_more"].as_bool().ok_or(invalid)? {
+        Some(
+            data["page_token"]
+                .as_str()
+                .filter(|token| valid_page_token(token) && Some(*token) != cursor)
+                .ok_or(invalid)?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    Ok(GroupPage {
+        groups,
+        next_page_token,
+    })
+}
+
+pub(super) async fn group_page(
+    identity: &Identity,
+    cursor: Option<&str>,
+) -> Result<GroupPage, &'static str> {
+    let size = GROUP_PAGE_SIZE.to_string();
+    let mut args = vec![
+        "im",
+        "+chat-list",
+        "--as",
+        "bot",
+        "--types",
+        "group",
+        "--page-size",
+        &size,
+        "--format",
+        "json",
+    ];
+    let cursor_arg = cursor.map(|token| format!("--page-token={token}"));
+    if let Some(token) = &cursor_arg {
+        args.push(token);
+    }
+    let response = probe(Some(&identity.profile), &args)
+        .await
+        .map_err(group_read_error)?;
+    parse_group_page(&response, cursor)
+}
+
+/// A positive membership result is required; generic CLI/API errors do not
+/// prove that the bot isn't in the selected group. No roster is read.
+pub(super) async fn group_membership(
+    identity: &Identity,
+    chat_id: &str,
+) -> Result<(), &'static str> {
+    if !agent_core::session_store::FeishuScope::valid_group_id(chat_id) {
+        return Err("feishu_group_invalid");
+    }
+    let endpoint = format!("/open-apis/im/v1/chats/{chat_id}/members/is_in_chat");
+    let response = probe(
+        Some(&identity.profile),
+        &["api", "GET", &endpoint, "--as", "bot", "--json"],
+    )
+    .await
+    .map_err(group_read_error)?;
+    match bot_data(&response)?["is_in_chat"].as_bool() {
+        Some(true) => Ok(()),
+        Some(false) => Err("feishu_bot_not_in_group"),
+        None => Err("feishu_group_list_unavailable"),
+    }
+}
+
+pub(super) async fn verified_group_name(
+    identity: &Identity,
+    chat_id: &str,
+) -> Result<Option<String>, &'static str> {
+    group_membership(identity, chat_id).await?;
+    let response = probe(
+        Some(&identity.profile),
+        &["im", "chats", "get", "--as", "bot", "--chat-id", chat_id],
+    )
+    .await
+    .map_err(group_read_error)?;
+    let data = bot_data(&response)?;
+    if !matches!(data["chat_mode"].as_str(), Some("group" | "topic")) {
+        return Err("feishu_group_invalid");
+    }
+    Ok(data["name"]
+        .as_str()
+        .and_then(display_name)
+        .map(str::to_owned))
 }
 
 pub(super) async fn require_no_consumer(identity: &Identity) -> Result<(), &'static str> {

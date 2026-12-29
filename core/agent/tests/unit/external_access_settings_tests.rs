@@ -1,12 +1,14 @@
 //! External access settings of a Session: the single-binding fields every
 //! Host knows, the multi-binding list, and the structural bounds a corrupt or
 //! hostile record must not escape.
-use crate::session_store::{ExternalAccessSettings, FeishuBinding};
+use crate::session_store::{ExternalAccessSettings, FeishuBinding, FeishuScope};
 
 fn binding(profile: &str, app_id: &str) -> FeishuBinding {
     FeishuBinding {
         profile: profile.to_owned(),
         app_id: Some(app_id.to_owned()),
+        scope: Default::default(),
+        group_name: None,
     }
 }
 
@@ -162,4 +164,43 @@ fn general_files_default_off_in_old_snapshots_and_round_trip_only_when_enabled()
     );
     settings.general_attachments_enabled = false;
     assert_eq!(serde_json::to_value(settings).unwrap(), old);
+}
+
+#[test]
+fn feishu_scope_serialization_defaults_to_private_and_audience_controls_reconnect() {
+    let old: ExternalAccessSettings = serde_json::from_value(serde_json::json!({
+        "feishu_profile":"team-a", "feishu_app_id":"cli_a", "feishu_reconnect":["team-a"]
+    }))
+    .unwrap();
+    assert_eq!(
+        old.feishu_binding("team-a").unwrap().scope,
+        FeishuScope::PrivateOnly
+    );
+    let mut first = binding("team-a", "cli_a");
+    first.scope = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_a".into(),
+    };
+    first.group_name = Some("Group A".into());
+    let mut second = binding("team-b", "cli_b");
+    second.scope = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_b".into(),
+    };
+    let mut both = ExternalAccessSettings::from_feishu_bindings([first.clone(), second]).unwrap();
+    assert!(ExternalAccessSettings::retain_reconnect(&old, &both).is_empty());
+    both.feishu_reconnect.push("team-a".into());
+    let restored: ExternalAccessSettings =
+        serde_json::from_value(serde_json::to_value(&both).unwrap()).unwrap();
+    assert_eq!(restored, both);
+    first.group_name = Some("Updated label".into());
+    let rename = ExternalAccessSettings::from_feishu_bindings([first.clone()]).unwrap();
+    assert_eq!(
+        ExternalAccessSettings::retain_reconnect(&both, &rename),
+        ["team-a"]
+    );
+    first.scope = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_new".into(),
+    };
+    let moved = ExternalAccessSettings::from_feishu_bindings([first]).unwrap();
+    assert!(ExternalAccessSettings::retain_reconnect(&both, &moved).is_empty());
+    assert!(ExternalAccessSettings::retain_reconnect(&both, &old).is_empty());
 }

@@ -100,6 +100,44 @@ pub struct StoredSession {
     pub work_instruction_selected_files: Option<Vec<String>>,
 }
 
+/// Saved Feishu audience. Absence in pre-scope records means private only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FeishuScope {
+    #[default]
+    PrivateOnly,
+    PrivateAndGroup {
+        chat_id: String,
+    },
+}
+
+impl FeishuScope {
+    fn is_private(&self) -> bool {
+        *self == Self::PrivateOnly
+    }
+
+    pub fn group_id(&self) -> Option<&str> {
+        match self {
+            Self::PrivateOnly => None,
+            Self::PrivateAndGroup { chat_id } => Some(chat_id),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.group_id().is_none_or(Self::valid_group_id)
+    }
+
+    pub fn valid_group_id(id: &str) -> bool {
+        id.strip_prefix("oc_").is_some_and(|tail| {
+            !tail.is_empty()
+                && tail.len() <= 128
+                && tail
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+    }
+}
+
 /// One managed Feishu binding of an Agent: a local `lark-cli` profile and the
 /// App ID it was verified to be. A profile names the binding; the App ID is
 /// what `feishu_app_in_use` compares across Agents.
@@ -108,9 +146,27 @@ pub struct FeishuBinding {
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "FeishuScope::is_private")]
+    pub scope: FeishuScope,
+    /// Host-verified presentation metadata, never used to grant access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 impl FeishuBinding {
+    pub fn private(profile: String, app_id: Option<String>) -> Self {
+        Self {
+            profile,
+            app_id,
+            scope: FeishuScope::PrivateOnly,
+            group_name: None,
+        }
+    }
+
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.app_id == other.app_id && self.scope == other.scope
+    }
+
     pub fn profile_valid(&self) -> bool {
         !self.profile.is_empty()
             && self.profile.len() <= 128
@@ -134,6 +190,10 @@ pub struct ExternalAccessSettings {
     pub feishu_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feishu_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "FeishuScope::is_private")]
+    pub feishu_scope: FeishuScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_group_name: Option<String>,
     /// Additional bindings; empty or absent means single-binding data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feishu_bindings: Vec<FeishuBinding>,
@@ -154,7 +214,7 @@ pub struct ExternalAccessSettings {
 
 impl ExternalAccessSettings {
     /// The reconnect intent this Agent keeps when its bindings become
-    /// `next`: every profile that still exists with the same App ID. A
+    /// `next`: every profile that still exists with the same App ID and audience. A
     /// removed or re-identified binding loses the intent (the user chose
     /// that); a binding kept as it was keeps it. Bounded by the binding
     /// count and free of duplicates, like the binding list itself.
@@ -166,7 +226,7 @@ impl ExternalAccessSettings {
                 saved
                     .feishu_binding(profile)
                     .zip(next.feishu_binding(profile))
-                    .is_some_and(|(old, new)| old == new)
+                    .is_some_and(|(old, new)| old.same_authority(&new))
             })
             .cloned()
             .collect()
@@ -190,6 +250,8 @@ impl ExternalAccessSettings {
             all.push(FeishuBinding {
                 profile: self.feishu_profile.clone().unwrap_or_default(),
                 app_id: self.feishu_app_id.clone(),
+                scope: self.feishu_scope.clone(),
+                group_name: self.feishu_group_name.clone(),
             });
         }
         for binding in &self.feishu_bindings {
@@ -215,6 +277,11 @@ impl ExternalAccessSettings {
             if !binding.profile_valid() {
                 return Err("feishu_profile_invalid");
             }
+            if !binding.scope.valid()
+                || (binding.scope.is_private() && binding.group_name.is_some())
+            {
+                return Err("feishu_group_invalid");
+            }
             if settings.feishu_binding(&binding.profile).is_some() {
                 return Err("feishu_duplicate_binding");
             }
@@ -226,6 +293,8 @@ impl ExternalAccessSettings {
             if settings.feishu_profile.is_none() {
                 settings.feishu_profile = Some(binding.profile);
                 settings.feishu_app_id = binding.app_id;
+                settings.feishu_scope = binding.scope;
+                settings.feishu_group_name = binding.group_name;
             } else {
                 settings.feishu_bindings.push(binding);
             }
@@ -257,6 +326,8 @@ impl ExternalAccessSettings {
             return Some(FeishuBinding {
                 profile: profile.to_owned(),
                 app_id: self.feishu_app_id.clone(),
+                scope: self.feishu_scope.clone(),
+                group_name: self.feishu_group_name.clone(),
             });
         }
         self.feishu_bindings

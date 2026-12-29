@@ -22,6 +22,7 @@ use super::{
     AppState,
 };
 use crate::server::feishu_process::{self, Identity};
+use agent_core::session_store::{FeishuBinding, FeishuScope};
 use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
 use std::{
@@ -39,7 +40,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
-    sync::mpsc,
+    sync::{mpsc, Notify},
     task::JoinHandle,
     time::timeout,
 };
@@ -63,11 +64,13 @@ const RECONNECT_BACKOFF: [Duration; 8] = [
 /// Why a restore must not be retried: the identity or the authorization the
 /// user approved no longer holds, or another consumer took the event
 /// stream. Only the user can settle any of these, so the task ends.
-const FINAL: [&str; 8] = [
+const FINAL: [&str; 10] = [
     "feishu_profile_not_found",
     "feishu_profile_mismatch",
     "feishu_profile_not_authenticated",
     "feishu_profile_unverified",
+    "feishu_bot_not_in_group",
+    "feishu_group_invalid",
     "feishu_consumer_conflict",
     "feishu_subscription_unavailable",
     "feishu_cli_incompatible",
@@ -174,6 +177,7 @@ pub(super) struct Link {
     /// Identifies this connection among the ones that held the same key, so
     /// a late exit never retires a newer connection's row.
     id: u64,
+    audience: FeishuScope,
     /// The registration gate, as one atomic the task and the adoption both
     /// arbitrate on: `WAITING` until the adoption opens it or the task
     /// observes the child's stream ended, whichever comes first.
@@ -192,7 +196,9 @@ pub(super) struct Link {
     /// dropped link does; no event is consumed while the binding cannot
     /// admit it, and none is lost to a dedup mark made before the gate.
     gate: Arc<AtomicU64>,
-    /// Wakes the task once the gate is open.
+    /// Once serving, the same gate closes during an in-place restore and
+    /// opens only when the verified replacement is installed.
+    /// Wakes the task once the initial gate is open.
     registered: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -200,6 +206,7 @@ pub(super) struct Link {
 const GATE_WAITING: u64 = 0;
 const GATE_ENDED: u64 = 1;
 const GATE_OPENED: u64 = 2;
+const GATE_DOWN: u64 = 3;
 
 impl Link {
     /// Claim the registration gate from the adoption, which holds the
@@ -237,12 +244,23 @@ impl Link {
     /// exited, and its stream is not one the task saw ended before the gate.
     pub(super) fn is_running(&self) -> bool {
         !self.handle.is_finished()
-            && self.gate.load(Ordering::Acquire) != GATE_ENDED
+            && matches!(
+                self.gate.load(Ordering::Acquire),
+                GATE_WAITING | GATE_OPENED
+            )
             && self
                 .child
                 .lock()
                 .map(|mut child| child.is_running())
                 .unwrap_or(false)
+    }
+
+    pub(super) fn mark_down(&self) {
+        self.gate.store(GATE_DOWN, Ordering::Release);
+    }
+
+    pub(super) fn audience(&self) -> &FeishuScope {
+        &self.audience
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -272,6 +290,7 @@ impl Link {
             child: Arc::new(Mutex::new(child)),
             handle,
             id: NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed),
+            audience: FeishuScope::PrivateOnly,
             gate: Arc::new(AtomicU64::new(GATE_OPENED)),
             registered: None,
         }
@@ -328,6 +347,7 @@ struct Started {
 /// is what spawns it, under the caller's locks.
 async fn spawn_ready(
     identity: &Identity,
+    audience: &FeishuScope,
     spawn_guarded: impl FnOnce(&mut Command) -> Result<Child, &'static str>,
 ) -> Result<Started, &'static str> {
     if !cfg!(unix) {
@@ -339,6 +359,9 @@ async fn spawn_ready(
         || verified.bot_open_id != identity.bot_open_id
     {
         return Err("feishu_profile_mismatch");
+    }
+    if let Some(chat_id) = audience.group_id() {
+        feishu_process::group_membership(&verified, chat_id).await?;
     }
     feishu_process::require_no_consumer(&verified).await?;
     // The command is built here, after this function's last await, and the
@@ -430,18 +453,20 @@ pub(super) async fn start(
     state: &AppState,
     identity: &Identity,
     session: &str,
-    app_id: &str,
+    binding: FeishuBinding,
     scope: &str,
     epoch: u64,
     spawn_guarded: impl FnOnce(&mut Command) -> Result<Child, &'static str>,
 ) -> Result<Link, &'static str> {
+    let app_id = binding.app_id.clone().ok_or("feishu_profile_unverified")?;
+    let audience = binding.scope.clone();
     let Started {
         verified,
         child,
         stdin,
         stdout,
         stderr,
-    } = spawn_ready(identity, spawn_guarded).await?;
+    } = spawn_ready(identity, &audience, spawn_guarded).await?;
     let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
     let child = Arc::new(Mutex::new(child));
     let (replies, queue) = mpsc::channel(REPLY_QUEUE);
@@ -458,7 +483,8 @@ pub(super) async fn start(
         gate: Arc::clone(&gate),
         state: state.clone(),
         key: Key::new(session, &verified.profile),
-        app_id: app_id.to_owned(),
+        app_id,
+        binding,
         scope: scope.to_owned(),
         allow: verified.user_open_id.clone(),
         allow_name: verified.user_name.clone(),
@@ -482,6 +508,7 @@ pub(super) async fn start(
         child,
         handle,
         id,
+        audience,
         gate,
         registered: Some(registered),
     })
@@ -490,7 +517,6 @@ pub(super) async fn start(
 /// One short-lived reply: the Feishu message it answers, the stable
 /// idempotency key, the body, and whether it is markdown or goes to a thread.
 struct ReplyJob {
-    profile: String,
     message_id: String,
     key: String,
     text: String,
@@ -554,8 +580,7 @@ impl Job {
 /// binding starts none afterwards. A failed or timed-out call is recorded
 /// by reason class and changes nothing else.
 async fn reaction_worker(
-    state: AppState,
-    profile: String,
+    outbound: Outbound,
     mut queue: mpsc::Receiver<(String, tokio::sync::OwnedSemaphorePermit)>,
 ) {
     let mut in_flight = tokio::task::JoinSet::new();
@@ -563,10 +588,13 @@ async fn reaction_worker(
         tokio::select! {
             ready = queue.recv() => {
                 let Some((message_id, permit)) = ready else { break };
-                let state = state.clone();
-                let profile = profile.clone();
+                let outbound = outbound.clone();
                 in_flight.spawn(async move {
                     let _permit = permit;
+                    #[cfg(test)]
+                    if let Some(release) = outbound.state.external_access.take_reaction_pause() {
+                        let _ = release.await;
+                    }
                     let data = json!({"reaction_type": {"emoji_type": pick_reaction()}});
                     let args = [
                         "im",
@@ -579,8 +607,10 @@ async fn reaction_worker(
                         "--data",
                         &data.to_string(),
                     ];
-                    if let Err(reason) = lark(&state, &profile, &args, None, REACTION_TIMEOUT).await {
-                        state.runtime_log.record(
+                    if let Err(reason) = lark(&outbound.state, &outbound.key.profile, &args,
+                        None, REACTION_TIMEOUT, Some(&outbound)).await {
+                        if reason == "external_access_disabled" { return; }
+                        outbound.state.runtime_log.record(
                             "feishu_reaction_failed",
                             json!({"reason": reason, "message_id": message_id}),
                         );
@@ -631,18 +661,53 @@ fn reaction_for_unit(unit: u32) -> &'static str {
     REACTION_EMOJIS[0]
 }
 
-/// Send the queued replies one at a time. A reply that fails is not retried
-/// (every reply carries a stable idempotency key, and the model's voice is
-/// not repeated), but the failure is recorded with its reason class, never
-/// the text. Runs inside the link's own task: aborting that task stops the
-/// next reply from being started; a CLI already started is killed on drop.
-async fn reply_worker(
+/// Shared wake-up for the existing bounded reply and receipt lanes.
+#[derive(Clone)]
+struct Outbound {
     state: AppState,
+    key: Key,
+    epoch: u64,
+    link_id: u64,
+    restored: Arc<Notify>,
+}
+
+impl Outbound {
+    async fn spawn(&self, command: &mut Command) -> Result<Child, &'static str> {
+        loop {
+            // Register before checking the row so a replacement that lands
+            // during the check cannot leave this job asleep. The wake is
+            // not authorization: spawn rechecks the exact row on each wake.
+            let restored = self.restored.notified();
+            tokio::pin!(restored);
+            restored.as_mut().enable();
+            match self.state.external_access.spawn_outbound(
+                &self.key,
+                self.epoch,
+                self.link_id,
+                command,
+            ) {
+                Err("feishu_gateway_restoring") => {
+                    #[cfg(test)]
+                    self.state.external_access.note_outbound_wait();
+                    restored.await;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+/// Send replies one at a time. Temporary downtime waits before launching;
+/// actual send failures are recorded, never retried. Revocation drops the
+/// worker and any outstanding CLI (a send already made cannot be recalled).
+async fn reply_worker(
+    outbound: Outbound,
     mut queue: mpsc::Receiver<ReplyJob>,
     _replies: mpsc::Sender<ReplyJob>,
 ) {
     // Holding the sender too, so the queue closes only when this future
     // (and the Job that shares the sender) are both gone.
+    let state = &outbound.state;
     while let Some(job) = queue.recv().await {
         let mut args = vec![
             "im",
@@ -660,14 +725,18 @@ async fn reply_worker(
             args.push("--reply-in-thread");
         }
         if let Err(reason) = lark(
-            &state,
-            &job.profile,
+            state,
+            &outbound.key.profile,
             &args,
             Some(job.text.as_bytes()),
             REPLY_TIMEOUT,
+            Some(&outbound),
         )
         .await
         {
+            if reason == "external_access_disabled" {
+                break;
+            }
             state.runtime_log.record(
                 "feishu_reply_failed",
                 json!({"reason": reason, "message_id": job.message_id}),
@@ -694,6 +763,7 @@ struct Job {
     gate: Arc<AtomicU64>,
     key: Key,
     app_id: String,
+    binding: FeishuBinding,
     scope: String,
     allow: String,
     /// The name the Host verified for `allow` at connect time (`api auth`
@@ -781,7 +851,6 @@ impl Job {
 
     fn send(&self, message_id: &str, suffix: &str, text: String, markdown: bool, in_thread: bool) {
         let job = ReplyJob {
-            profile: self.key.profile.clone(),
             message_id: message_id.to_owned(),
             key: idempotency_key(message_id, suffix),
             text,
@@ -864,11 +933,19 @@ impl Job {
         // afterwards, and a loop that ended on its own stops the worker
         // before the row is retired.
         let replies = self.replies.clone();
+        let restored = Arc::new(Notify::new());
+        let outbound = Outbound {
+            state: self.state.clone(),
+            key: self.key.clone(),
+            epoch: self.epoch,
+            link_id: self.link_id,
+            restored: restored.clone(),
+        };
         let mut reason = "feishu_gateway_exited";
         tokio::select! {
-            _ = reply_worker(self.state.clone(), queue, replies) => {}
-            _ = reaction_worker(self.state.clone(), self.key.profile.clone(), reaction_queue) => {}
-            r = self.serve() => reason = r,
+            _ = reply_worker(outbound.clone(), queue, replies) => {}
+            _ = reaction_worker(outbound, reaction_queue) => {}
+            r = self.serve(&restored) => reason = r,
         }
         drop(self.replies);
         drop(self.reaction_queue);
@@ -886,7 +963,7 @@ impl Job {
     /// delivers again after it reconnects is answered once, and a request
     /// admitted before the drop keeps being followed to its end. Returns
     /// why the connection is finally down.
-    async fn serve(&mut self) -> &'static str {
+    async fn serve(&mut self, restored: &Notify) -> &'static str {
         let mut seen: HashMap<String, Instant> = HashMap::new();
         let mut waiting: Vec<Waiter> = Vec::new();
         // Each failure (an exit, a refused restore) spends one entry. The
@@ -895,6 +972,9 @@ impl Job {
         let mut attempt = 0usize;
         loop {
             let served = self.run_loop(&mut seen, &mut waiting).await;
+            self.state
+                .external_access
+                .mark_link_down(&self.key, self.epoch, self.link_id);
             if served >= STABLE_AFTER {
                 attempt = 0;
             }
@@ -948,7 +1028,9 @@ impl Job {
                         self.state
                             .runtime_log
                             .record("feishu_gateway_restored", json!({ "attempt": attempt }));
+                        self.gate.store(GATE_OPENED, Ordering::Release);
                         self.publish();
+                        restored.notify_waiters();
                         break "";
                     }
                     Err(reason) => {
@@ -1071,7 +1153,7 @@ impl Job {
             stdout,
             stderr,
             ..
-        } = spawn_ready(&approved, spawn_guarded).await?;
+        } = spawn_ready(&approved, &self.binding.scope, spawn_guarded).await?;
         let landed = state
             .external_access
             .restart_allowed(&state, &key, epoch, link_id, &app_id);
@@ -1176,7 +1258,9 @@ impl Job {
                 .saturating_duration_since(now);
             let read = {
                 let Some((fresh, finished)) =
-                    self.state.agent_api.follow(&waiter.command, waiter.cursor)
+                    self.state
+                        .agent_api
+                        .follow(&waiter.command, waiter.cursor, self.link_id)
                 else {
                     done.push(index);
                     continue;
@@ -1206,7 +1290,7 @@ impl Job {
             return;
         }
         // Managed: the user who approved the connection, in a private chat.
-        if event["sender_type"] != "user" || event["chat_type"] != "p2p" {
+        if event["sender_type"] != "user" {
             return;
         }
         // lark-cli names the message `message_id`; a raw Feishu frame may
@@ -1231,7 +1315,28 @@ impl Job {
         // as the raw resource descriptor (a JSON object naming the
         // `image_key` / `file_key`) or carries nothing; only real words are a
         // caption. The descriptor is machine data, never the user's text.
-        let raw_caption = event["content"].as_str().unwrap_or_default().trim();
+        let group = match event["chat_type"].as_str() {
+            Some("p2p") => None,
+            Some("group") if message_type == "text" => {
+                let Some(approved) = self.binding.scope.group_id() else {
+                    return;
+                };
+                if event["chat_id"].as_str() != Some(approved) {
+                    return;
+                }
+                let Some(text) =
+                    group_words(&event, self.bot["open_id"].as_str().unwrap_or_default())
+                else {
+                    return;
+                };
+                Some((approved, text))
+            }
+            _ => return,
+        };
+        let raw_caption = group.map_or_else(
+            || event["content"].as_str().unwrap_or_default().trim(),
+            |(_, text)| text,
+        );
         if message_type == "text" && (event["content"].as_str().is_none() || raw_caption.is_empty())
         {
             return;
@@ -1274,7 +1379,8 @@ impl Job {
                 "platform": "feishu",
                 "bot": self.bot,
                 "sender": {"open_id": sender, "name": self.allow_name.as_deref(), "type": "user"},
-                "conversation": {"type": "p2p", "id": event["chat_id"].as_str().filter(|c| id_ok(c, "oc_")), "group_id": null, "group_name": null},
+                "conversation": {"type": if group.is_some() { "group" } else { "p2p" }, "id": event["chat_id"].as_str().filter(|c| id_ok(c, "oc_")),
+                    "group_id": group.map(|(id, _)| id), "group_name": group.and(self.binding.group_name.as_deref())},
                 "message": {"id": message_id, "thread_id": thread, "root_id": root, "parent_id": event["reply_to"].as_str().filter(|p| id_ok(p, "om_"))},
             })
         );
@@ -1309,14 +1415,18 @@ impl Job {
         // the original message before any decision below, like the manual
         // gateway, and a full slot set or a failed call never holds the
         // request up. The dedup table already covers redelivery.
-        self.acknowledge(message_id);
+        if group.is_none() {
+            self.acknowledge(message_id);
+        }
         // Backpressure is decided before admission: the bounded follow set is
         // the only queue, and a message that finds it full is refused here.
         if waiting.len() >= MAX_WAITING_REPLIES {
             self.state
                 .runtime_log
                 .record("feishu_message_refused", json!({"reason": "wait_capacity"}));
-            self.send(message_id, "busy", BUSY_REPLY.to_owned(), false, in_thread);
+            if group.is_none() {
+                self.send(message_id, "busy", BUSY_REPLY.to_owned(), false, in_thread);
+            }
             return;
         }
         let request_id = format!("feishu_{}", &message_id[3..]);
@@ -1382,14 +1492,23 @@ impl Job {
         let submitted =
             agent_api::submit_scoped(&self.state, &self.key.session, &command, text, &permit);
         match submitted.as_ref().map_err(String::as_str) {
-            Ok(_) => waiting.push(Waiter {
-                message_id: message_id.to_owned(),
-                command,
-                in_thread,
-                cursor: 0,
-                deadline: now + WAIT_TIMEOUT,
-                admitted_at: now,
-            }),
+            Ok(_) => {
+                if group.is_some() {
+                    self.acknowledge(message_id);
+                }
+                waiting.push(Waiter {
+                    message_id: message_id.to_owned(),
+                    command,
+                    in_thread,
+                    cursor: 0,
+                    deadline: now + WAIT_TIMEOUT,
+                    admitted_at: now,
+                });
+            }
+            Err(_) if group.is_some() => self.state.runtime_log.record(
+                "feishu_request_refused",
+                json!({"reason": "group_admission_refused"}),
+            ),
             Err("session_busy") => {
                 self.send(
                     message_id,
@@ -1425,7 +1544,12 @@ impl Job {
     /// `None` when the binding or the Agent is gone (404 there, "未知" here).
     fn status_busy(&self) -> Option<bool> {
         let epoch = *self.state.mem_epoch.read().ok()?;
-        if epoch != self.epoch || !self.state.external_access.allows_key(&self.key, epoch) {
+        if epoch != self.epoch
+            || !self
+                .state
+                .external_access
+                .allows_link(&self.key, epoch, self.link_id)
+        {
             return None;
         }
         let sessions = self.state.sessions.lock().ok()?;
@@ -1446,10 +1570,8 @@ impl Job {
             .unwrap_or_default();
         Access::for_binding(
             self.key.clone(),
-            agent_core::session_store::FeishuBinding {
-                profile: self.key.profile.clone(),
-                app_id: Some(self.app_id.clone()),
-            },
+            self.binding.clone(),
+            self.link_id,
             self.scope.clone(),
             self.epoch,
             file_generation,
@@ -1488,6 +1610,7 @@ impl Job {
                 ],
                 None,
                 MGET_TIMEOUT,
+                None,
             )
             .await
             {
@@ -1581,6 +1704,7 @@ impl Job {
                 CLI_OUTPUT_LIMIT,
                 DOWNLOAD_TIMEOUT,
                 Some(cap as u64),
+                None,
             )
             .await;
             let finished = match download {
@@ -2222,6 +2346,7 @@ async fn run_cli(
     limit: usize,
     budget: Duration,
     rlimit_fsize: Option<u64>,
+    outbound: Option<&Outbound>,
 ) -> Result<Finished, &'static str> {
     let mut command = Command::new(feishu_process::cli_path());
     command.arg("--profile").arg(profile).args(args);
@@ -2255,7 +2380,10 @@ async fn run_cli(
     }
     #[cfg(not(unix))]
     let _ = rlimit_fsize;
-    let mut child = command.spawn().map_err(|_| "feishu_cli_unavailable")?;
+    let mut child = match outbound {
+        Some(outbound) => outbound.spawn(&mut command).await?,
+        None => command.spawn().map_err(|_| "feishu_cli_unavailable")?,
+    };
     // The stdin write, the stdout read and the wait share one budget: a
     // child that never reads its stdin, never exits, or writes forever is
     // killed by the same timeout, not only the reader.
@@ -2314,8 +2442,19 @@ async fn lark(
     args: &[&str],
     stdin: Option<&[u8]>,
     budget: Duration,
+    outbound: Option<&Outbound>,
 ) -> Result<Value, &'static str> {
-    let finished = match run_cli(profile, args, stdin, CLI_OUTPUT_LIMIT, budget, None).await {
+    let finished = match run_cli(
+        profile,
+        args,
+        stdin,
+        CLI_OUTPUT_LIMIT,
+        budget,
+        None,
+        outbound,
+    )
+    .await
+    {
         Ok(finished) => finished,
         Err(reason) => {
             state.runtime_log.record(
@@ -2334,6 +2473,65 @@ async fn lark(
         return Err("feishu_cli_incompatible");
     }
     Ok(value)
+}
+
+/// The structured open ID grants access; rendered names and placeholder
+/// keys only trim leading mentions for reading text and recognizing commands.
+fn group_words<'a>(event: &'a Value, bot_open_id: &str) -> Option<&'a str> {
+    if !id_ok(bot_open_id, "ou_") {
+        return None;
+    }
+    let mentions = event["mentions"].as_array()?;
+    if !mentions
+        .iter()
+        .any(|mention| mention["id"].as_str() == Some(bot_open_id))
+    {
+        return None;
+    }
+    let mut words = event["content"].as_str()?.trim();
+    // The CLI converts @_user_N to @<name>. Do not use either as authority.
+    // At most one removal per structured item; every removal shortens text.
+    if mentions.len() > 100 {
+        return None;
+    }
+    for _ in mentions {
+        let mut remaining: Option<&str> = None;
+        for mention in mentions {
+            let by_key = mention["key"]
+                .as_str()
+                .filter(|k| {
+                    k.starts_with("@_user_")
+                        && k.len() > 7
+                        && k[7..].bytes().all(|c| c.is_ascii_digit())
+                })
+                .and_then(|key| words.strip_prefix(key));
+            let by_name = mention["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .and_then(|name| words.strip_prefix('@')?.strip_prefix(name));
+            for rest in [by_key, by_name].into_iter().flatten() {
+                if (rest.is_empty()
+                    || rest.starts_with(|c: char| {
+                        c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | '/')
+                    }))
+                    && remaining.is_none_or(|current| rest.len() < current.len())
+                {
+                    remaining = Some(rest);
+                }
+            }
+        }
+        let Some(rest) = remaining else {
+            break;
+        };
+        words = rest.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，')
+        });
+    }
+    let command = words.split_whitespace().next()?;
+    if matches!(command, "/status" | "/outputs") {
+        return None;
+    }
+    Some(words)
 }
 
 fn clip(text: &str, limit: usize) -> String {

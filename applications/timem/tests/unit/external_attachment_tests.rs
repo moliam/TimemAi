@@ -82,6 +82,7 @@ fn ask_failure(fault: &str) {
         epoch: *state.mem_epoch.read().unwrap(),
         binding: None,
         key: None,
+        link_id: None,
         file_generation: state.sessions.lock().unwrap()[&id].file_generation.clone(),
         result_scope: None,
         requires_files: true,
@@ -214,6 +215,8 @@ fn files_follow_the_authority_that_admits_the_text() {
     let saved = agent_core::session_store::FeishuBinding {
         profile: "team-a".into(),
         app_id: Some("cli_a".into()),
+        scope: Default::default(),
+        group_name: None,
     };
     session.external_access =
         ExternalAccessSettings::from_feishu_bindings([saved.clone()]).unwrap();
@@ -223,6 +226,7 @@ fn files_follow_the_authority_that_admits_the_text() {
     let permit = |managed: bool, binding: Option<FeishuBinding>| Access {
         epoch: 1,
         key: managed.then(|| Key::new("s", "team-a")),
+        link_id: managed.then_some(1),
         binding,
         file_generation: generation.clone(),
         result_scope: None,
@@ -242,6 +246,8 @@ fn files_follow_the_authority_that_admits_the_text() {
     let removed = ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
         profile: "team-a".into(),
         app_id: Some("cli_other".into()),
+        scope: Default::default(),
+        group_name: None,
     }])
     .unwrap();
     assert!(
@@ -522,6 +528,7 @@ async fn a_staged_row_keeps_its_bytes_when_a_closed_busy_turn_falls_back() {
     let permit = Access {
         epoch: *state.mem_epoch.read().unwrap(),
         key: None,
+        link_id: None,
         binding: None,
         file_generation: state.sessions.lock().unwrap()[&id].file_generation.clone(),
         result_scope: None,
@@ -590,6 +597,7 @@ fn session_wide_close_refuses_staging_install_and_never_revives_the_row() {
     let permit = Access {
         epoch: *state.mem_epoch.read().unwrap(),
         key: None,
+        link_id: None,
         binding: None,
         file_generation: Default::default(),
         result_scope: None,

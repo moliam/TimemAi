@@ -40,6 +40,8 @@ async fn connected_with(
             ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
                 profile: "team-a".into(),
                 app_id: Some("cli_a".into()),
+                scope: Default::default(),
+                group_name: None,
             }])
             .unwrap();
     }
@@ -136,6 +138,8 @@ async fn an_event_delivered_before_the_adoption_waits_and_is_then_served_once() 
             ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
                 profile: "team-a".into(),
                 app_id: Some("cli_a".into()),
+                scope: Default::default(),
+                group_name: None,
             }])
             .unwrap();
     }
@@ -689,6 +693,8 @@ async fn an_overlong_line_without_a_newline_ends_the_connection_at_the_bound() {
                 ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
                     profile: "team-a".into(),
                     app_id: Some("cli_a".into()),
+                    scope: Default::default(),
+                    group_name: None,
                 }])
                 .unwrap();
         }
@@ -745,6 +751,8 @@ async fn a_flood_of_stderr_diagnostics_is_drained_and_events_still_flow() {
                 ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
                     profile: "team-a".into(),
                     app_id: Some("cli_a".into()),
+                    scope: Default::default(),
+                    group_name: None,
                 }])
                 .unwrap();
         }
@@ -844,6 +852,8 @@ async fn a_line_split_across_a_follow_tick_is_admitted_exactly_once() {
                 ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
                     profile: "team-a".into(),
                     app_id: Some("cli_a".into()),
+                    scope: Default::default(),
+                    group_name: None,
                 }])
                 .unwrap();
         }
@@ -1746,6 +1756,14 @@ async fn approved_connected_with(
     name: &'static str,
     before_link: impl FnOnce(&FakeCli),
 ) -> (FakeCli, AppState, String, u64, std::path::PathBuf) {
+    approved_connected_in_scope(name, FeishuScope::PrivateOnly, before_link).await
+}
+
+async fn approved_connected_in_scope(
+    name: &'static str,
+    scope: FeishuScope,
+    before_link: impl FnOnce(&FakeCli),
+) -> (FakeCli, AppState, String, u64, std::path::PathBuf) {
     let (cli, state, id, epoch, log) = {
         let cli = FakeCli::install();
         before_link(&cli);
@@ -1760,6 +1778,8 @@ async fn approved_connected_with(
                 ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
                     profile: "team-a".into(),
                     app_id: Some("cli_a".into()),
+                    scope,
+                    group_name: None,
                 }])
                 .unwrap();
             sessions
@@ -1989,4 +2009,96 @@ async fn a_binding_removed_during_a_restore_is_not_restored() {
     assert!(!state.external_access.running_binding(&id, "team-a", epoch));
     assert!(test_api::bindings_empty(&state));
     assert_eq!(consume_children(&cli), before, "no child was spawned");
+}
+
+#[tokio::test]
+async fn feishu_scope_pending_outbound_waits_for_verified_restore_or_revocation() {
+    for revoke in [false, true] {
+        let (cli, state, id, epoch, _) = approved_connected_in_scope(
+            "LINK_GROUP_OUTBOUND_DURING_RESTORE",
+            FeishuScope::PrivateAndGroup {
+                chat_id: "oc_alpha".into(),
+            },
+            |cli| std::fs::write(cli.root.join("reply_hold"), "").unwrap(),
+        )
+        .await;
+        let key = Key::new(&id, "team-a");
+        let link_id = test_api::binding_link_id(&state, &key).unwrap();
+        let consume_count = consume_children(&cli);
+        let verification_count =
+            cli.calls("api GET /open-apis/im/v1/chats/oc_alpha/members/is_in_chat --as bot --json");
+        let reaction_gate = test_api::pause_before_reaction_spawn(&state);
+        let restore_gate = test_api::pause_before_restore(&state);
+        let mut group = question("om_outbound", "@Bot A question");
+        group["chat_type"] = json!("group");
+        group["chat_id"] = json!("oc_alpha");
+        group["mentions"] = json!([{"id":"ou_bota","key":"@_user_1","name":"Bot A"}]);
+        cli.push_event(&group);
+        let (request, _, _) = first_admission(&state, &id).await;
+        until(|| test_api::reaction_spawn_is_paused(&state)).await;
+        let (context, worker) = api::request_scope(&state, &request);
+        for (text, final_reply) in [("first reply", false), ("queued reply", true)] {
+            agent_api::record_topic(
+                &state,
+                &id,
+                &context,
+                &worker,
+                api::reply_event(&state, &id, &request, text, final_reply),
+            );
+        }
+        until(|| cli.replies().len() == 1).await;
+        assert_eq!(
+            cli.replies()[0].1,
+            "",
+            "the first send has started and is held"
+        );
+        test_api::kill_binding(&state, &key);
+        until(|| test_api::restore_is_paused(&state)).await;
+        assert!(!accepts_external_input(&state, &id));
+        assert!(state.external_access.holds_link(&key, epoch, link_id));
+        // Release both delivery lanes while recovery is held. Each must
+        // actually reach the down verdict before we decide what happens next.
+        reaction_gate.send(()).unwrap();
+        std::fs::write(cli.root.join("reply_release"), "").unwrap();
+        until(|| test_api::outbound_waiters(&state) == 2).await;
+        assert_eq!(cli.replies().len(), 1);
+        assert_eq!(cli.replies()[0].1, "first reply");
+        assert!(cli.reactions().is_empty());
+        assert_eq!(consume_children(&cli), consume_count);
+        if revoke {
+            assert!(test_api::take_binding(&state, &key));
+            let mut child = Command::new("/definitely-not-started");
+            assert!(matches!(
+                state
+                    .external_access
+                    .spawn_outbound(&key, epoch, link_id, &mut child),
+                Err("external_access_disabled")
+            ));
+            // The restoration task either sees the removed row or is already
+            // cancelled. The passed down barrier cannot authorize later sends.
+            let _ = restore_gate.send(()).await;
+            assert!(!state.external_access.holds_link(&key, epoch, link_id));
+            assert_eq!(cli.replies().len(), 1);
+            assert!(cli.reactions().is_empty());
+        } else {
+            restore_gate.send(()).await.unwrap();
+            until(|| {
+                cli.replies().iter().any(|(_, text)| text == "queued reply")
+                    && cli.reactions().len() == 1
+            })
+            .await;
+            assert_eq!(cli.replies().len(), 2);
+            assert!(cli.replies()[1].0.contains("--message-id om_outbound"));
+            assert_eq!(cli.reactions(), ["om_outbound"]);
+            assert_eq!(test_api::binding_link_id(&state, &key), Some(link_id));
+            assert_eq!(consume_children(&cli), consume_count + 1);
+            assert_eq!(
+                cli.calls(
+                    "api GET /open-apis/im/v1/chats/oc_alpha/members/is_in_chat --as bot --json"
+                ),
+                verification_count + 1
+            );
+            assert!(test_api::take_binding(&state, &key));
+        }
+    }
 }

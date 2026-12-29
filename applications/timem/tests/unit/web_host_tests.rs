@@ -37762,6 +37762,8 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
             agent_core::session_store::FeishuBinding {
                 profile: "team-a".into(),
                 app_id: Some("cli_a".into()),
+                scope: Default::default(),
+                group_name: None,
             },
         ])
         .unwrap();
@@ -37837,6 +37839,7 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
             mem_epoch: epoch,
             session_id: id.clone(),
             profile: "team-a".into(),
+            feishu_scope: None,
         },
     )
     .await;
@@ -37975,6 +37978,8 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
                 agent_core::session_store::FeishuBinding {
                     profile: "team-a".into(),
                     app_id: Some("cli_a".into()),
+                    scope: Default::default(),
+                    group_name: None,
                 },
             ])
             .unwrap();
@@ -40471,7 +40476,7 @@ async fn external_access_settings_put_is_refused_after_the_peer_won_the_mem_leas
         axum::extract::Path(id),
         Query(AuthQuery { token: None }),
         headers,
-        Json(payload),
+        Ok(Json(payload)),
     )
     .await;
     assert!(
