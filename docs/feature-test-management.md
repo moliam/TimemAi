@@ -75,6 +75,7 @@ that is corrected from the runtime's next-round feedback.
 | CI stage timing logic | `scripts/ci_stage_timing_logic_test.sh` (controlled clock, extracts the real helper block) | Prove each stage's seconds are attributed to that stage (not the next), the last stage is reported before `ci: ok`, and a failing first/later stage is reported with `status=failed exit=<code>` with the exit status unchanged. | Must pass (runs in `scripts/ci.sh`, ~0.03 s). |
 | Contract check | `scripts/test_contract_check.sh` | Ensure repository invariants, CI gates, protocol examples, and this feature ledger remain present; executable tests—not name searches—prove behavior. | Must pass. |
 | Rust workspace tests | `cargo test --workspace` | Unit, integration, parser, protocol, storage, UI-render, and runtime tests. | Must pass; ignored live-network tests are not release blockers. |
+| Shell background completion order | `shell_exec::tests::one_refresh_orders_multiple_exits_by_completion_publication` | The first-started job is held until the second publishes its result; one refresh must then deliver both results in completion order, once, with neither job still running. | Must pass in workspace tests and the Linux supervision gate. |
 | Repeated edge regression | `scripts/edge_regression.sh` | Re-run high-risk state machines: shrink, session runtime, memory concurrency, shell jobs, realistic story. | Must pass at default iteration; increase `TIMEM_EDGE_ITERATIONS` for risky releases. |
 | Release build | `cargo build --locked --release --bin timem` | Prove the unified distributable executable compiles with the embedded Web bundle and Shell mode. | Must pass. |
 | Real TTY smoke | `scripts/real_tty_smoke.expect` | Drive the release binary through a pseudo terminal for prompt, paste, config, workspace, Ctrl+C, and multiline behaviors. | Must pass. |
@@ -82,6 +83,7 @@ that is corrected from the runtime's next-round feedback.
 | Whitespace/diff check | `git diff --check` | Prevent whitespace errors. | Must pass. |
 | GitHub Actions CI | `.github/workflows/ci.yml` | Run the same production CI gate on pushes and pull requests for Linux and macOS. | Must exist and call `scripts/ci.sh`. |
 | Web UI and host | `applications/timem/tests/unit/web_host_tests.rs`, `interfaces/web/tests/*.test.ts`, production Vite build, `scripts/web_license_check.sh`, real-browser smoke | Prove tokenless loopback-local hosting, authenticated public hosting, session/request isolation, assistant-ui rendering, responsive layout, theme persistence, bounded history, and embedded asset reproducibility. | Must pass for every Web host or browser UI change. |
+| Browser fixture exit and recovery | `interfaces/web/tests/browser_process_exit.test.ts` and the real Chrome stream-preview suite | An exited child must not leave a deadline holding the test process open; a live child at the deadline must still permit the caller to escalate. | Must pass; real browser behavior assertions and shutdown policy are unchanged. |
 
 ## Per-Feature Coverage Floor
 

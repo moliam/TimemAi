@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { networkInterfaces, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { waitForProcessExit } from "./process-exit.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const chromeCandidates = [
@@ -248,14 +249,6 @@ async function startHost() {
     setSession(session) { authoritativeSession = session; },
     close() { return new Promise((resolve) => server.close(resolve)); },
   };
-}
-
-async function waitForProcessExit(child, timeoutMs) {
-  if (child.exitCode !== null) return true;
-  return Promise.race([
-    new Promise((resolve) => child.once("exit", () => resolve(true))),
-    sleep(timeoutMs).then(() => false),
-  ]);
 }
 
 async function removeBrowserProfile(profile) {

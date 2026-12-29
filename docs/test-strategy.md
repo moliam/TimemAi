@@ -56,6 +56,13 @@ checks. If a dimension is not applicable, record that residual decision in
    concurrent state, pseudo-TTY smoke/stress, per-session worker paths, or
    race-prone paths stay stable.
 
+A regression assertion should name the observable behavior or invariant that
+needs fixing when it fails. If an equivalent implementation breaks it, repair
+the assertion rather than changing production to satisfy incidental structure.
+For an order guarantee, arrange the competing orders differently in the fixture
+so a wrong order can actually fail. Prefer a bounded wait for proof that an event
+occurred over a fixed delay used as evidence that it must have occurred.
+
 ## Required Layers
 
 - Function tests: pure parsing, formatting, prompt cache planning, model service

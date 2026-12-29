@@ -440,42 +440,96 @@ fn background_exit_elapsed_reflects_finish_time_not_delivery_time() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Test-owned cleanup for the gated job: on every exit path (assert failure,
+/// panic, early return) release the gate, stop whatever is still running and
+/// remove the temp dir, so an aborted test leaves neither a blocked child
+/// nor a stray directory. Declared after the manager, so it drops first.
+struct GatedJobCleanup<'a> {
+    gate: PathBuf,
+    dir: PathBuf,
+    store: &'a ShellJobManager,
+    session: &'static str,
+}
+
+impl Drop for GatedJobCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.gate, b"released");
+        let _ = self.store.cancel_unfinished_for_session(self.session);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[test]
 fn one_refresh_orders_multiple_exits_by_completion_publication() {
+    // Terminal updates are ordered by completion, not by start. The fixture
+    // makes the two orders differ by construction: the job started FIRST (A)
+    // cannot finish until a gate file appears in its own working directory,
+    // and the test creates that file only after it has observed the terminal
+    // publication of the job started SECOND (B). So the only possible
+    // completion order is B, then A; no clock, sleep or scheduling assumption
+    // is involved. (Relative path in the child's cwd: nothing to escape.)
     let dir = tmp_memory_dir("ordered_background_results");
+    let gate = dir.join("release-first-started");
     let store = ShellJobManager::new(&dir);
+    let _cleanup = GatedJobCleanup {
+        gate: gate.clone(),
+        dir: dir.clone(),
+        store: &store,
+        session: "ordered-session",
+    };
+
+    // The listener is invoked exactly once per managed background job, from
+    // the job's supervisor, immediately after the job's terminal record is
+    // stored (so it is already consumable). The channel turns "the terminal
+    // publication of X happened" into a waitable event; the timeout is a hang
+    // bound, not part of the proof.
+    let (published, publications) = std::sync::mpsc::channel::<String>();
+    store.set_exit_listener(move |update| {
+        let _ = published.send(update.stdout.clone());
+    });
+    // Bounded gate: if the test dies before releasing, A gives up on its own
+    // after ~30 s instead of waiting forever (well after B's publication bound).
+    let first_started = "i=0; until [ -f ./release-first-started ]; do sleep 0.02; i=$((i+1)); \
+        [ $i -lt 1500 ] || { printf gate-timeout; exit 1; }; done; printf first-started-finished";
+    let _ = store.spawn_background(first_started, &dir, "ordered-session", "ordered-turn");
     let _ = store.spawn_background(
-        "sleep 0.05; printf first-finished",
-        &dir,
-        "ordered-session",
-        "ordered-turn",
-    );
-    let _ = store.spawn_background(
-        // Far apart: completion publication is sequenced after each job's
-        // output drains join, and a loaded runner (macOS) can delay that by
-        // hundreds of milliseconds. The ordering under test is by completion,
-        // so the completions themselves must not be within scheduling jitter
-        // of each other.
-        "sleep 1.2; printf second-finished",
+        "printf second-started-finished",
         &dir,
         "ordered-session",
         "ordered-turn",
     );
 
-    // Delay observation until both terminal states can be collected together
-    // (consuming is destructive, so this must not poll).
-    thread::sleep(Duration::from_millis(2000));
+    // A is still blocked (the gate file does not exist yet), so the first
+    // publication can only be B's.
+    let first = publications
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the job started second must publish its exit");
+    assert_eq!(
+        first, "second-started-finished",
+        "the gated job started first must not finish before the gate is released"
+    );
+    fs::write(&gate, b"released").unwrap();
+    let second = publications
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the released job must publish its exit");
+    assert_eq!(second, "first-started-finished");
+
+    // One destructive refresh hands back both terminal updates in completion
+    // order, nothing still running, and nothing left for a second refresh.
     let (running, updates) = store.consume_completed_for_session("ordered-session");
-
-    assert!(running.is_empty());
-    assert_eq!(updates.len(), 2);
-    assert_eq!(updates[0].stdout, "first-finished");
-    assert_eq!(updates[1].stdout, "second-finished");
+    assert!(running.is_empty(), "both jobs finished: {running:?}");
+    assert_eq!(
+        updates
+            .iter()
+            .map(|u| u.stdout.as_str())
+            .collect::<Vec<_>>(),
+        ["second-started-finished", "first-started-finished"],
+        "terminal updates must be ordered by completion, not by start"
+    );
     assert!(store
         .consume_completed_for_session("ordered-session")
         .1
         .is_empty());
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
