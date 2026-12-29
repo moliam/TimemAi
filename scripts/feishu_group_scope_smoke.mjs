@@ -289,7 +289,8 @@ try {
     assert.equal(shown?.scope?.chat_id, "oc_group_a", `binding scope chat_id: ${JSON.stringify(shown?.scope)}`);
     if (shown?.scope?.group_name !== undefined) assert.equal(shown.scope.group_name, "A", "optional Host-owned group_name matches the listed name");
     // On-demand listing route (not a CLI counter on save): POST .../feishu/groups
-    const listed = await api(`${settingsPath(id)}/feishu/groups`, { method: "POST", body: JSON.stringify({ profile: "smoke-profile" }) });
+    // The frozen handler fails closed without an Origin whose authority == Host.
+    const listed = await api(`${settingsPath(id)}/feishu/groups`, { method: "POST", headers: { origin: base }, body: JSON.stringify({ profile: "smoke-profile" }) });
     record("groups_route", { status: listed.status, body: listed.body });
     assert.equal(listed.status, 200, `groups route: ${JSON.stringify(listed.body).slice(0, 300)}`);
     assert(Array.isArray(listed.body.groups) && listed.body.groups.some((g) => g.chat_id === "oc_group_a" && g.name === "A"), `groups route lists A: ${JSON.stringify(listed.body)}`);
