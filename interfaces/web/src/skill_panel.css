@@ -75,6 +75,11 @@
 .skill-panel .skill-source { margin: 0; background: var(--sk-card); border-radius: 10px; padding: 14px; white-space: pre-wrap; font: 12px/1.7 ui-monospace, monospace; }
 .skill-target { padding: 12px 8px; cursor: pointer; border-bottom: 1px solid var(--sk-line); }
 .skill-target input { accent-color: #128470; flex: none; }
+/* Repair option: same row rhythm as the target rows; the explanation below
+   it is the existing muted paragraph style, tied by aria-describedby. */
+.skill-repair { display: flex; align-items: center; gap: 9px; padding: 4px 4px 0; cursor: pointer; color: var(--sk-ink); }
+.skill-repair input[type=checkbox] { accent-color: #128470; flex: none; width: auto; padding: 0; margin: 0; }
+.skill-repair + .skill-explain { padding: 0 4px; overflow-wrap: anywhere; }
 .skill-target code { color: var(--sk-accent); }
 .skill-target small { display: block; margin-top: 3px; }
 .skill-panel footer { flex-wrap: wrap; }

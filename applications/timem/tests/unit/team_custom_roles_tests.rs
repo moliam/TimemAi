@@ -169,7 +169,7 @@ fn member_named(
         .clone()
 }
 
-fn roster_for(state: &AppState, session_id: &str) -> (String, Option<TeamRole>) {
+fn roster_for(state: &AppState, session_id: &str) -> (String, Option<TeamMembership>) {
     resident_team_for(state, session_id)
         .unwrap()
         .expect("the member has a roster")
@@ -321,12 +321,10 @@ fn the_roster_shows_team_defined_roles_and_never_a_guidance() {
     assert!(plain.contains("(you)\n"), "{plain}");
 }
 
-/// A member of a team-defined role is an ordinary member: no built-in role
-/// reaches Core for it (`session_team_role` is absent) and no runtime role
-/// prompt is given to its worker, whatever was stored on the row. A member
-/// of a built-in role is unaffected.
+/// Confirmed self membership controls common guidance; stored role text
+/// remains limited to built-in roles, even if a custom member has row text.
 #[test]
-fn a_team_defined_role_member_gets_no_runtime_role_prompt() {
+fn the_host_projects_only_confirmed_self_membership_for_role_guidance() {
     let scratch = scratch_host("role_prompt");
     let state = &scratch.state;
     let roles = json!([{"name": "设计师", "duty": "负责视觉设计与实现", "count": 1}]);
@@ -344,16 +342,70 @@ fn a_team_defined_role_member_gets_no_runtime_role_prompt() {
     assert_eq!(
         role_system_prompt_for(state, &designer_id),
         "",
-        "a team-defined role carries no runtime role prompt"
+        "a team-defined role carries no stored built-in role text"
     );
     assert_eq!(role_system_prompt_for(state, &worker_id), "WORKER_ROLE");
     assert_eq!(role_system_prompt_for(state, &admin), "ADMIN_ROLE");
-    assert_eq!(roster_for(state, &designer_id).1, None);
+    assert_eq!(
+        roster_for(state, &designer_id).1,
+        Some(TeamMembership::Custom)
+    );
     assert_eq!(
         roster_for(state, &worker_id).1,
-        Some(TeamRole::Worker),
-        "the role a built-in member carries to Core is unchanged"
+        Some(TeamMembership::BuiltIn(TeamRole::Worker))
     );
+    assert_eq!(
+        roster_for(state, &admin).1,
+        Some(TeamMembership::BuiltIn(TeamRole::Admin))
+    );
+
+    let edit_group = |edit: &dyn Fn(&mut crate::session_groups::SessionGroup)| {
+        let mut mem = state.mem.lock().unwrap();
+        edit(
+            mem.session_groups
+                .iter_mut()
+                .find(|g| g.id == group_id)
+                .unwrap(),
+        );
+    };
+    edit_group(&|group| group.draft = true);
+    assert_eq!(roster_for(state, &designer_id).1, None);
+    assert_eq!(roster_for(state, &admin).1, None);
+    edit_group(&|group| {
+        group.draft = false;
+        group.members_unverified = true;
+    });
+    assert_eq!(roster_for(state, &designer_id).1, None);
+    edit_group(&|group| {
+        group.members_unverified = false;
+        let worker = group
+            .members
+            .iter_mut()
+            .find(|m| m.session_id == worker_id)
+            .unwrap();
+        worker.index = None;
+        // A role-like display label is not proof of membership.
+        group
+            .members
+            .iter_mut()
+            .find(|m| m.session_id == designer_id)
+            .unwrap()
+            .display_name = Some("管理员-1".into());
+        group.roles.clear();
+    });
+    assert_eq!(roster_for(state, &designer_id).1, None);
+    assert_eq!(roster_for(state, &worker_id).1, None);
+    edit_group(&|group| {
+        group
+            .members
+            .iter_mut()
+            .find(|m| m.session_id == designer_id)
+            .unwrap()
+            .archived = true
+    });
+    assert_eq!(resident_team_for(state, &designer_id).unwrap(), None);
+    edit_group(&|group| group.members.retain(|m| m.session_id != designer_id));
+    assert_eq!(resident_team_for(state, &designer_id).unwrap(), None);
 }
 
 /// The roles' own rules are judged by the Host before anything exists: a
@@ -743,7 +795,7 @@ fn adding_members_of_a_team_defined_role_continues_numbering_without_guidance() 
         );
         assert_eq!(
             added_row.role_system_prompt, "",
-            "a team-defined role carries no runtime role prompt"
+            "a team-defined role carries no stored built-in role text"
         );
     }
     assert!(

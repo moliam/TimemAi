@@ -487,8 +487,6 @@ fn diagram_skill_upgrade_keeps_native_tools_and_cannot_be_switched_off() {
 // one-off workflow is represented by a pointer line (team block / runtime
 // guidance / memo), and the model decides whether to open the guide.
 
-const ABOUTME_LEAD_GUIDE: &str = "timem://skills/timem-aboutme/guides/team-lead.md";
-const ABOUTME_MEMBER_GUIDE: &str = "timem://skills/timem-aboutme/guides/team-member.md";
 const ABOUTME_RECEPTION_GUIDE: &str = "timem://skills/timem-aboutme/guides/external-reception.md";
 const ABOUTME_WORKFLOW_GUIDE: &str = "timem://skills/timem-aboutme/guides/local-proxy-workflow.md";
 
@@ -569,14 +567,15 @@ fn aboutme_guides_open_only_with_the_host_authoring_path_and_reading_grants_noth
     );
     assert!(!closed.contains("timem-aboutme/guides/"), "{closed}");
     assert!(!core.capability_contains_tool("endpoint"));
-    let text = diagram_read(&mut core, &mut runtime, ABOUTME_LEAD_GUIDE);
-    assert!(!text.contains("## Splitting work"), "{text}");
+    let text = diagram_read(&mut core, &mut runtime, ABOUTME_RECEPTION_GUIDE);
+    assert!(
+        text.contains("Unknown or disabled built-in resource."),
+        "{text}"
+    );
 
     // The Host opens the path: every bundled guide opens through readfile.
     bind_aboutme_library(&mut core, true);
     for (uri, marker) in [
-        (ABOUTME_LEAD_GUIDE, "## Splitting work"),
-        (ABOUTME_MEMBER_GUIDE, "## Taking an assignment"),
         (ABOUTME_RECEPTION_GUIDE, "## Keeping sources apart"),
         (
             ABOUTME_WORKFLOW_GUIDE,
@@ -606,7 +605,21 @@ fn aboutme_guides_open_only_with_the_host_authoring_path_and_reading_grants_noth
         index.contains("timem://skills/timem-aboutme/SKILL.md"),
         "{index}"
     );
-    assert!(index.contains(ABOUTME_LEAD_GUIDE), "{index}");
+    assert!(index.contains(ABOUTME_RECEPTION_GUIDE), "{index}");
+    for uri in [
+        "timem://skills/timem-aboutme/guides/team-lead.md",
+        "timem://skills/timem-aboutme/guides/team-member.md",
+    ] {
+        assert!(
+            !index.contains(uri),
+            "retired guide still advertised: {uri}"
+        );
+        let text = diagram_read(&mut core, &mut runtime, uri);
+        assert!(
+            text.contains("Unknown or disabled built-in resource."),
+            "{uri}: {text}"
+        );
+    }
     let tools_before = core
         .model_interaction_request(core.render_prompt())
         .tools
@@ -625,7 +638,7 @@ fn aboutme_guides_open_only_with_the_host_authoring_path_and_reading_grants_noth
 }
 
 #[test]
-fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_role_prompt() {
+fn team_role_guidance_tracks_confirmed_membership_through_compaction() {
     let mut core = test_core("team_role_prompt_lifecycle");
     core.set_interaction_profile(&native_test_profile());
     core.begin_turn("team work", None);
@@ -650,27 +663,44 @@ fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_
         )
     };
 
+    const CUSTOMER_ACCEPTANCE: &str = "Review the result as if you were the customer paying for it. Would you be fully satisfied with what you received? If not, explain what falls short and what needs to improve before you would accept it.";
+    let quality_paragraphs: Vec<_> = TEAM_ROLE_PROMPT_QUALITY.split("\n\n").collect();
+    assert_eq!(quality_paragraphs.len(), 3);
+    assert_eq!(quality_paragraphs[2], CUSTOMER_ACCEPTANCE);
+    let member_guidance =
+        |specialization: &str| format!("{TEAM_ROLE_PROMPT_MEMBER}\n\n{specialization}");
+    let no_role_guidance = |prompt: &str| {
+        assert!(!prompt.contains(TEAM_ROLE_PROMPT_MEMBER), "{prompt}");
+        assert!(!prompt.contains(CUSTOMER_ACCEPTANCE), "{prompt}");
+        for role in TeamRole::LIST {
+            assert!(!prompt.contains(role.prompt()), "{prompt}");
+        }
+    };
+
     // An independent Agent in no team: no introduction, no role prompt.
     let solo = core.render_prompt();
     assert!(!solo.contains(TEAM_ROLE_INTRO), "{solo}");
-    for role in TeamRole::LIST {
-        assert!(!solo.contains(role.prompt()), "{solo}");
-    }
+    no_role_guidance(&solo);
 
     // A confirmed member as the admin, from the very first projection: the
     // team block is the four-role introduction then the roster exactly as the
     // Host projected it, with nothing appended; the runtime guidance opens
     // with the admin's role prompt, verbatim, and no other role's.
-    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Admin)));
+    assert!(core.update_session_team(
+        Some(roster.into()),
+        Some(TeamMembership::BuiltIn(TeamRole::Admin))
+    ));
     let as_admin = core.render_prompt();
     assert_eq!(
         team_block(&as_admin),
         format!("{TEAM_ROLE_INTRO}\n{roster}")
     );
     assert!(
-        guidance_block(&as_admin).starts_with(TEAM_ROLE_PROMPT_ADMIN),
+        guidance_block(&as_admin).starts_with(TEAM_ROLE_PROMPT_ADMIN)
+            && !as_admin.contains(TEAM_ROLE_PROMPT_MEMBER),
         "{as_admin}"
     );
+    assert!(!as_admin.contains(CUSTOMER_ACCEPTANCE), "{as_admin}");
     // The member reads its own address on its `(you)` line: no mailbox
     // reminder line is rendered for a team member, whatever the reminder
     // mechanism would add for an independent Agent.
@@ -696,19 +726,29 @@ fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_
         assert!(!as_admin.contains(other), "{as_admin}");
     }
 
-    // Every other role swaps in its own prompt and keeps the roster.
+    // Every built-in non-admin gets common guidance plus only its specialization.
     for (role, prompt) in [
         (TeamRole::Aesthetic, TEAM_ROLE_PROMPT_AESTHETIC),
         (TeamRole::Worker, TEAM_ROLE_PROMPT_WORKER),
         (TeamRole::Quality, TEAM_ROLE_PROMPT_QUALITY),
     ] {
-        assert!(core.update_session_team(Some(roster.into()), Some(role)));
+        assert!(core.update_session_team(Some(roster.into()), Some(TeamMembership::BuiltIn(role))));
         let rendered = core.render_prompt();
         assert_eq!(
             team_block(&rendered),
             format!("{TEAM_ROLE_INTRO}\n{roster}")
         );
-        assert!(guidance_block(&rendered).starts_with(prompt), "{rendered}");
+        assert!(
+            guidance_block(&rendered).starts_with(&member_guidance(prompt)),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches(TEAM_ROLE_PROMPT_MEMBER).count(), 1);
+        assert_eq!(rendered.matches(prompt).count(), 1);
+        assert_eq!(
+            rendered.matches(CUSTOMER_ACCEPTANCE).count(),
+            usize::from(role == TeamRole::Quality),
+            "{rendered}"
+        );
         for other in TeamRole::LIST.into_iter().filter(|o| *o != role) {
             assert!(!rendered.contains(other.prompt()), "{rendered}");
         }
@@ -721,22 +761,24 @@ fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_
         !independent_again.contains(TEAM_ROLE_INTRO),
         "{independent_again}"
     );
-    for role in TeamRole::LIST {
-        assert!(
-            !independent_again.contains(role.prompt()),
-            "{independent_again}"
-        );
-    }
+    no_role_guidance(&independent_again);
 
-    // Two real compactions: both the introduction with the roster and the
-    // role prompt are resident and rebuilt from the Host projection.
-    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Worker)));
-    for prompt in compress_twice(&mut core, "worker") {
-        assert_eq!(team_block(&prompt), format!("{TEAM_ROLE_INTRO}\n{roster}"));
-        assert!(
-            guidance_block(&prompt).starts_with(TEAM_ROLE_PROMPT_WORKER),
-            "{prompt}"
-        );
+    // Real compactions preserve the whole specialization for Quality and
+    // remove the customer-acceptance paragraph when projected as Worker.
+    for role in [TeamRole::Quality, TeamRole::Worker] {
+        assert!(core.update_session_team(Some(roster.into()), Some(TeamMembership::BuiltIn(role))));
+        for prompt in compress_twice(&mut core, role.display_name()) {
+            assert_eq!(team_block(&prompt), format!("{TEAM_ROLE_INTRO}\n{roster}"));
+            assert!(
+                guidance_block(&prompt).starts_with(&member_guidance(role.prompt())),
+                "{prompt}"
+            );
+            assert_eq!(
+                prompt.matches(CUSTOMER_ACCEPTANCE).count(),
+                usize::from(role == TeamRole::Quality),
+                "{prompt}"
+            );
+        }
     }
 
     // Compounding: external reception guidance follows the role prompt in
@@ -754,6 +796,24 @@ fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_
         "nothing appended after the roster: {both}"
     );
 
+    // A confirmed custom member keeps common guidance without specialization.
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamMembership::Custom)));
+    for prompt in compress_twice(&mut core, "custom") {
+        assert!(
+            guidance_block(&prompt).starts_with(TEAM_ROLE_PROMPT_MEMBER),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches(TEAM_ROLE_PROMPT_MEMBER).count(), 1);
+        assert!(!prompt.contains(CUSTOMER_ACCEPTANCE), "{prompt}");
+        for role in TeamRole::LIST {
+            assert!(!prompt.contains(role.prompt()), "{prompt}");
+        }
+        assert!(
+            prompt.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+            "{prompt}"
+        );
+    }
+
     // A member whose team has not confirmed its roles is projected with a
     // roster but no role: the introduction and the roster are shown, and
     // no role prompt is invented for it.
@@ -763,20 +823,21 @@ fn team_block_opens_with_the_role_intro_and_the_runtime_guidance_opens_with_the_
         team_block(&unconfirmed),
         format!("{TEAM_ROLE_INTRO}\n{roster}")
     );
-    for role in TeamRole::LIST {
-        assert!(!unconfirmed.contains(role.prompt()), "{unconfirmed}");
-    }
+    no_role_guidance(&unconfirmed);
     assert!(
         unconfirmed.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
         "{unconfirmed}"
     );
 
-    // Leaving the team withdraws both.
+    // Leaving removes team guidance without changing reception, even after compaction.
     assert!(core.update_session_team(None, None));
-    let retired = core.render_prompt();
-    assert!(!retired.contains(TEAM_ROLE_INTRO), "{retired}");
-    for role in TeamRole::LIST {
-        assert!(!retired.contains(role.prompt()), "{retired}");
+    for retired in compress_twice(&mut core, "retired") {
+        assert!(!retired.contains(TEAM_ROLE_INTRO), "{retired}");
+        no_role_guidance(&retired);
+        assert!(
+            retired.contains(EXTERNAL_RECEPTION_GUIDE_POINTER),
+            "{retired}"
+        );
     }
 }
 
@@ -820,10 +881,15 @@ fn role_system_prompt_renders_after_the_runtime_guidance_only_with_a_role() {
     // Joining with a role shows the given text under its own heading, right
     // after the guidance that still opens with the role's built-in prompt,
     // and before the project instructions.
-    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Worker)));
+    assert!(core.update_session_team(
+        Some(roster.into()),
+        Some(TeamMembership::BuiltIn(TeamRole::Worker))
+    ));
     let member = core.render_prompt();
     assert!(
-        guidance_block(&member).starts_with(TEAM_ROLE_PROMPT_WORKER),
+        guidance_block(&member).starts_with(&format!(
+            "{TEAM_ROLE_PROMPT_MEMBER}\n\n{TEAM_ROLE_PROMPT_WORKER}"
+        )),
         "{member}"
     );
     assert_eq!(role_block(&member), format!("{given}\n"));
@@ -844,15 +910,22 @@ fn role_system_prompt_renders_after_the_runtime_guidance_only_with_a_role() {
     // Two real compactions: the block is resident and survives both.
     for prompt in compress_twice(&mut core, "worker") {
         assert_eq!(role_block(&prompt), format!("{given}\n"), "{prompt}");
-        assert!(guidance_block(&prompt).starts_with(TEAM_ROLE_PROMPT_WORKER));
+        assert!(guidance_block(&prompt).starts_with(&format!(
+            "{TEAM_ROLE_PROMPT_MEMBER}\n\n{TEAM_ROLE_PROMPT_WORKER}"
+        )));
     }
 
     // Swapping the role keeps the given text (it is the member's, not the
     // role's) and the built-in prompt follows the new role.
-    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Quality)));
+    assert!(core.update_session_team(
+        Some(roster.into()),
+        Some(TeamMembership::BuiltIn(TeamRole::Quality))
+    ));
     let quality = core.render_prompt();
     assert!(
-        guidance_block(&quality).starts_with(TEAM_ROLE_PROMPT_QUALITY),
+        guidance_block(&quality).starts_with(&format!(
+            "{TEAM_ROLE_PROMPT_MEMBER}\n\n{TEAM_ROLE_PROMPT_QUALITY}"
+        )),
         "{quality}"
     );
     assert_eq!(role_block(&quality), format!("{given}\n"));
@@ -861,6 +934,11 @@ fn role_system_prompt_renders_after_the_runtime_guidance_only_with_a_role() {
     // renders no role block even if the text was projected after the fact;
     // and the text is dropped with the role so a later rejoin does not
     // resurrect a stale one.
+    assert!(core.update_session_team(Some(roster.into()), Some(TeamMembership::Custom)));
+    let custom = core.render_prompt();
+    assert!(guidance_block(&custom).starts_with(TEAM_ROLE_PROMPT_MEMBER));
+    assert!(!custom.contains(ROLE_SYSTEM_PROMPT_HEADING), "{custom}");
+    assert_eq!(core.role_system_prompt(), "");
     assert!(core.update_session_team(Some(roster.into()), None));
     core.set_role_system_prompt("迟到的投影".into()).unwrap();
     let unroled = core.render_prompt();
@@ -870,7 +948,10 @@ fn role_system_prompt_renders_after_the_runtime_guidance_only_with_a_role() {
     let left = core.render_prompt();
     assert!(!left.contains(ROLE_SYSTEM_PROMPT_HEADING), "{left}");
     assert_eq!(core.role_system_prompt(), "");
-    assert!(core.update_session_team(Some(roster.into()), Some(TeamRole::Admin)));
+    assert!(core.update_session_team(
+        Some(roster.into()),
+        Some(TeamMembership::BuiltIn(TeamRole::Admin))
+    ));
     let rejoined = core.render_prompt();
     assert!(!rejoined.contains("迟到的投影"), "{rejoined}");
     assert!(!rejoined.contains(ROLE_SYSTEM_PROMPT_HEADING), "{rejoined}");
@@ -881,7 +962,10 @@ fn role_system_prompt_renders_after_the_runtime_guidance_only_with_a_role() {
 #[test]
 fn role_system_prompt_validates_like_the_other_prompts() {
     let mut core = test_core("role_system_prompt_validation");
-    assert!(core.update_session_team(Some("roster".into()), Some(TeamRole::Worker)));
+    assert!(core.update_session_team(
+        Some("roster".into()),
+        Some(TeamMembership::BuiltIn(TeamRole::Worker))
+    ));
     assert_eq!(core.role_system_prompt(), "");
     assert!(!core.set_role_system_prompt(String::new()).unwrap());
     assert!(!core.set_role_system_prompt("  \n\t ".into()).unwrap());
@@ -904,65 +988,16 @@ fn role_system_prompt_validates_like_the_other_prompts() {
     assert_eq!(core.role_system_prompt(), "");
 }
 
-/// The role texts are the product wording, byte for byte: the double spaces
-/// and line breaks of the admin prompt and the curly quotes of the others
-/// are part of it and no trim, collapse or reflow touches them. The standing
-/// instruction about lessons closes the admin prompt only.
+/// The unchanged four-role introduction and public role identifiers are
+/// independent of the runtime guidance.
 #[test]
-fn team_role_texts_keep_their_verbatim_spacing() {
+fn team_role_intro_and_wire_vocabulary_remain_unchanged() {
     assert_eq!(TEAM_ROLE_INTRO.lines().count(), 4);
     assert!(
         TEAM_ROLE_INTRO.contains("worker:   负责进行具体的工作，Heavy work 设计和实现  \n"),
         "{TEAM_ROLE_INTRO:?}"
     );
     assert!(TEAM_ROLE_INTRO.ends_with("全面达标性验收。"));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("team.  Refer to team's info to know your members. \n"));
-    // Paragraph two: the analysis-and-ordering duty, then seeing the work
-    // through; paragraph three: not doing the heavy work oneself and the
-    // tracking table. The two double spaces and the curly `Don’t` are part
-    // of the wording, as is the straight `member's`.
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("order,  to make"));
-    // The two duties the user added sit between ordering the work and seeing
-    // it through: members must know their roles and tasks, and the admin owns
-    // the quality of the whole project/results/architecture.
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains(
-        "efficient manner, accompishing the task. You are responsible for making members well know their role and responsibilities, assigned tasks. You are responsible for the whole project/results/architecture's good quality. Oversee the work and see it through to QUALIFIED completion.  Don’t let minor issues stop you halfway and leave work unfinished.\nDon't dive into"
-    ));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table"));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("proper agent.\nUse multi-Agent"));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("Agent’s working context"));
-    assert!(TEAM_ROLE_PROMPT_ADMIN.contains("purposeful,  but clear and thorough.\n"));
-    // The admin prompt ends with the standing instruction about lessons; the
-    // three double spaces in it are part of the wording, and it comes last.
-    // The whole paragraph is what the admin alone carries: not its prefix.
-    const STANDING_LESSON: &str = "IMPORTANT:  Whenever the user corrects how you use multiple agents and team, distill the feedback into practical lessons and integrate them into your Timem.md,  directing your better future performance.  You should also occasionally teach your member how to efficiently cooperate.";
-    assert!(TEAM_ROLE_PROMPT_ADMIN.ends_with(&format!("\n{STANDING_LESSON}")));
-    assert_eq!(
-        TEAM_ROLE_PROMPT_ADMIN.split("\n").count(),
-        5,
-        "four paragraphs of leadership plus the standing instruction"
-    );
-    for other in [
-        TEAM_ROLE_PROMPT_AESTHETIC,
-        TEAM_ROLE_PROMPT_WORKER,
-        TEAM_ROLE_PROMPT_QUALITY,
-    ] {
-        assert!(!other.contains(STANDING_LESSON));
-    }
-    assert_eq!(TEAM_ROLE_PROMPT_AESTHETIC.lines().count(), 1);
-    assert!(TEAM_ROLE_PROMPT_AESTHETIC.starts_with("You’re the team’s go-to expert"));
-    assert!(TEAM_ROLE_PROMPT_AESTHETIC.ends_with("design and implementation."));
-    assert!(TEAM_ROLE_PROMPT_WORKER.starts_with("You’re a Worker on the team."));
-    assert!(TEAM_ROLE_PROMPT_WORKER.ends_with("other team members when needed."));
-    assert!(TEAM_ROLE_PROMPT_QUALITY
-        .starts_with("You’re the team’s Quality Assurance, Security, and Integration Specialist."));
-    assert!(TEAM_ROLE_PROMPT_QUALITY.ends_with("safety, and security."));
-    // `prompt()` hands out the constants themselves, so the rendered text is
-    // the wording above and nothing else.
-    for role in TeamRole::LIST {
-        let text = role.prompt();
-        assert!(text.ends_with('.'), "{text}");
-    }
     // Role ids and display names are the Host's wire vocabulary.
     assert_eq!(
         serde_json::to_string(&TeamRole::Admin).unwrap(),
@@ -7533,7 +7568,7 @@ fn bundled_language_policy_uses_existing_team_guidance_without_changing_the_stat
             if team {
                 core.update_session_team(
                     Some("You are currently in team \"Fixture\". Members:\n- Worker-1 (id_demo) (you)".into()),
-                    Some(TeamRole::Worker),
+                    Some(TeamMembership::BuiltIn(TeamRole::Worker)),
                 );
                 core.set_team_system_prompt(guidance.unwrap().into())
                     .unwrap();
@@ -7599,7 +7634,7 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
                     "You are currently in team \"Timem Dev\". Members:\n- 管理员-1 (id_admin1)\n- Worker-1 (id_demo) (you)"
                         .into(),
                 ),
-                Some(TeamRole::Worker),
+                Some(TeamMembership::BuiltIn(TeamRole::Worker)),
             );
             core.set_role_system_prompt("每次改动先跑窄测试。".into())
                 .unwrap();
@@ -7682,7 +7717,10 @@ fn resident_sections_read_in_order_with_one_heading_per_block() {
             assert!(blocks[4]
                 .text
                 .starts_with("RESIDENT DELTA: runtime's additional system prompt\n"));
-            assert!(blocks[4].text.contains(TEAM_ROLE_PROMPT_WORKER));
+            assert!(blocks[4].text.contains(&format!(
+                "{TEAM_ROLE_PROMPT_MEMBER}\n\n{TEAM_ROLE_PROMPT_WORKER}"
+            )));
+            assert_eq!(prompt.matches(TEAM_ROLE_PROMPT_MEMBER).count(), 1);
             assert!(blocks[5].text.starts_with(ROLE_SYSTEM_PROMPT_HEADING));
             assert!(blocks[5].text.contains("每次改动先跑窄测试。"));
             assert!(blocks[6].text.contains("Keep changes local."));

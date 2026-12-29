@@ -128,8 +128,6 @@ def violations(root: Path) -> list[str]:
         "resources/capabilities/tools/endpoint.rs",
         "resources/capabilities/skills/timem-aboutme/SKILL.md",
         "resources/capabilities/skills/timem-aboutme/cli.rs",
-        "resources/capabilities/skills/timem-aboutme/guides/team-lead.md",
-        "resources/capabilities/skills/timem-aboutme/guides/team-member.md",
         "resources/capabilities/skills/timem-aboutme/guides/external-reception.md",
         "resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md",
         "resources/capabilities/skills/timem-aboutme/guides/endpoint-authoring.md",

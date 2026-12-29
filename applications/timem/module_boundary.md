@@ -275,20 +275,18 @@ The roster block (`session_teams.rs::render_resident_team`) is the team name
 and every active member as `role-index (mailbox)`, the reading Session's own
 line marked `(you)` so each `Worker-N` knows which one it is, and nothing
 else: no lead mark, no collaboration sentence, no guide name. `resident_team_for`
-returns the roster together with the Host-projected `self_role`
-(`TeamRole`: `admin | aesthetic | worker | quality`), and `sync_team_rosters`
-hands both to Core (`SessionTeamUpdated { team, self_role }`). Core owns the
-wording: it opens the `resident_team` slot with the four-role introduction
-(`TEAM_ROLE_INTRO`, product text, verbatim) ahead of the roster, and renders the
-reader's own role prompt (`TeamRole::prompt`, verbatim) at the head of the
-runtime guidance slot from the member's first request. A member whose team
-has not confirmed its roles yet is projected without a roster and without a
-role (`None`, `None`), so nothing invents a role for it; an Agent outside
-every team has neither. A team member reads its own address on its `(you)`
-line, so the one-shot `Current session's mailbox is:` reminder is not
-repeated for it; an independent Agent keeps it. No `Role guide` pointer is
-appended any more: the About Me skill lists its role guides by occasion on
-its own.
+returns the roster with a separate, Host-validated self-membership: an active
+confirmed built-in role or a confirmed member of a team-defined role.
+`sync_team_rosters` sends both to Core via `SessionTeamUpdated { team, membership }`.
+Unknown, unconfirmed, or absent self membership gives no role guidance, even
+if an existing roster can still be shown. Core owns the wording: the unchanged
+four-role introduction precedes the roster; the runtime guidance slot begins
+with lead guidance, common member guidance plus a built-in specialization,
+or common guidance alone for a custom member. No private role or Agent
+records are retrieved for this guidance, and no permissions change. Custom
+duties are still roster data. The existing mailbox reminder policy and the
+separate stored built-in role prompt are unchanged. Team guidance does not
+use an About Me guide or require the skill's configuration path.
 The external-reception pointer is Core's as well
 (`EXTERNAL_RECEPTION_GUIDE_POINTER`), rendered from the Host's channel
 projection; the Host never edits resident slots from messages.

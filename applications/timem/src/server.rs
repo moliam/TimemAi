@@ -67,8 +67,8 @@ use agent_core::{
     work_instruction_mode_from_sources, AgentCore, BashApprovalMode, CoreSessionWorkerWorkspace,
     HostDecision, HostDecisionRequest, HttpModelClient, InterfacePreferences, ModelClient,
     ModelServiceConfig, ModelServiceConfigSource, ResponseProtocolKind, RuntimeDataLayout,
-    SessionToolRepo, TimerSpec, ToolDetail, ToolSummary, TopicReply, TurnProjection,
-    WorkInstructionLoadMode, WorkInstructionLoadStatus, CORE_TOPIC_ACTION,
+    SessionToolRepo, TeamMembership, TimerSpec, ToolDetail, ToolSummary, TopicReply,
+    TurnProjection, WorkInstructionLoadMode, WorkInstructionLoadStatus, CORE_TOPIC_ACTION,
     CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_MAILBOX, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE, CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP,
     CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN, CORE_TOPIC_USER_APPROVAL_REQUEST,
@@ -15845,7 +15845,7 @@ pub(crate) struct SessionRosterEntry {
 fn resident_team_for(
     state: &AppState,
     session_id: &str,
-) -> Result<Option<(String, Option<TeamRole>)>, String> {
+) -> Result<Option<(String, Option<TeamMembership>)>, String> {
     let Some(group_id) = state
         .sessions
         .lock()
@@ -15867,13 +15867,22 @@ fn resident_team_for(
     if self_member.archived {
         return Ok(None);
     }
-    // Only a built-in role reaches Core: a team-defined role carries no
-    // runtime role prompt and grants nothing (Core's `TeamRole` stays the
-    // four built-in roles).
-    let self_role = self_member
-        .role
-        .as_ref()
-        .and_then(TeamRoleKey::builtin_role);
+    // Guidance comes from the confirmed self record, not a display label or
+    // the existence of the roster. Unknown and unconfirmed roles grant none.
+    let membership = if group.draft || group.members_unverified {
+        None
+    } else {
+        self_member
+            .index
+            .filter(|index| *index > 0)
+            .and(self_member.role.as_ref())
+            .and_then(|key| {
+                group.role_label(key)?;
+                key.builtin_role()
+                    .map(TeamMembership::BuiltIn)
+                    .or_else(|| key.custom_role_id().map(|_| TeamMembership::Custom))
+            })
+    };
     let group_name = group.name.clone();
     let custom_roles: Vec<TeamCustomRole> = group.roles.clone();
     // Listed in the product's order: the built-in roles in their own order,
@@ -15936,7 +15945,7 @@ fn resident_team_for(
         .collect();
     Ok(Some((
         render_resident_team(&group_name, &roster, &custom_roles),
-        self_role,
+        membership,
     )))
 }
 
@@ -15982,8 +15991,8 @@ fn sync_team_rosters(state: &AppState, session_ids: &[String]) -> Result<(), Str
         // validity, or that the manifest no longer names, is cleared here.
         let role_prompt = role_system_prompt_for(state, session_id);
         match primary_worker_handle(state, session_id).and_then(|worker| {
-            let (team, self_role) = team.unzip();
-            worker.update_session_team(team, self_role.flatten())?;
+            let (team, membership) = team.unzip();
+            worker.update_session_team(team, membership.flatten())?;
             worker.update_role_system_prompt(role_prompt.clone())?;
             worker.update_team_system_prompt(team_prompt.unwrap_or_default())
         }) {
@@ -17798,9 +17807,9 @@ fn role_system_prompt_in_team(
     let Some(member) = group.member(session_id) else {
         return String::new();
     };
-    // Only a built-in role has a runtime role prompt; a member of a role the
-    // team defines itself is an ordinary member and gets nothing here (its
-    // duty travels in the team roster, its guidance in its own Agent prompt).
+    // Stored role-specific text remains built-in-only. A custom member gets
+    // common runtime guidance, its duty in the team roster, and independently
+    // any configured Agent prompt.
     if member.archived
         || member
             .role

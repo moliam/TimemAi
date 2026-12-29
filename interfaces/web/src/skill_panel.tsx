@@ -1,5 +1,5 @@
 import { ArrowLeft, Check, ChevronDown, Folder, FolderPlus, PackageOpen, RefreshCw, Search, Settings, Share2, Users, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useT, type StringKey } from "./i18n";
 import { clientId, type ClientCommand, type DefaultSkillAction, type SkillAction, type SkillCatalog, type SkillDirectory, type SkillEntry, type SkillInactive, type SkillResult, type WireEvent } from "./protocol";
@@ -296,12 +296,16 @@ export function shareAction(target: { kind: "one"; session_id: string } | { kind
     : { op: "share_group", ...opt };
 }
 
-function ShareTargets({ page, request, busy, supportsRepair = false }: {
+export function ShareTargets({ page, request, busy, supportsRepair = false }: {
   page: Extract<Detail, { kind: "targets" }>; request: (action: SkillAction) => void; busy: boolean; supportsRepair?: boolean;
 }) {
   const t = useT();
   const [selected, setSelected] = useState("");
   const [repair, setRepair] = useState(false);
+  // One rendered dialog at a time; the generated id keeps the native
+  // checkbox tied to its own explanation without colliding with any other
+  // panel instance a future layout might mount.
+  const repairHintId = useId();
   const end = page.offset + page.targets.length;
   return <>
     <p className="skill-explain">{t("skills.mergeHint")}</p>
@@ -325,10 +329,13 @@ function ShareTargets({ page, request, busy, supportsRepair = false }: {
         <Users size={15} />{t("skills.shareGroup")}
       </button>
     </footer>
-    {supportsRepair ? <label className="skill-repair">
-      <input type="checkbox" checked={repair} disabled={busy} onChange={e => setRepair(e.target.checked)} />
-      <span>{t("skills.repairStale")}</span>
-    </label> : null}
+    {supportsRepair ? <>
+      <label className="skill-repair">
+        <input type="checkbox" checked={repair} disabled={busy} aria-describedby={repairHintId} onChange={e => setRepair(e.target.checked)} />
+        <span>{t("skills.repairStale")}</span>
+      </label>
+      <p className="skill-explain" id={repairHintId}>{t("skills.repairHint")}</p>
+    </> : null}
   </>;
 }
 

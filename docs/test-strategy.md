@@ -203,11 +203,19 @@ Latency evidence follows the same rule as Web performance tracing: use monotonic
 
 ## CI Gates
 
+`scripts/ci.sh` reports one `ci-stage: <name> elapsed_s=<own seconds> total_s=<since the first stage started> status=ok`
+line per stage: a stage's seconds are attributed to that stage (reported when the next stage
+starts), the last stage is reported before `ci: ok`, and a failing stage is reported by the EXIT
+trap with `status=failed exit=<code>` while the exit status is unchanged. All values are integer
+seconds (`$SECONDS`). The helper block is covered by `scripts/ci_stage_timing_logic_test.sh`
+with a controlled clock (first, last and failing stages).
+
+
 `scripts/ci.sh` must run:
 
 1. shell script syntax checks
 2. module boundary check via `scripts/module_boundary_check.sh`
-3. install logic tests
+3. install logic tests and the CI stage-timing logic test
 4. contract checks and static prompt expansion snapshot checks
 5. sensitive scan over tracked files
 6. KVC replay script check

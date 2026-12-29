@@ -30,5 +30,5 @@ Read this only when the Host has told you, in `RESIDENT DELTA: runtime's additio
 
 ## Not this guide
 
-- Team lead and team member work is in `team-lead.md` and `team-member.md`, even when the request came from outside.
+- Follow your runtime team-role guidance for team coordination, even when the request came from outside.
 - Connecting a Feishu bot or changing external access settings is in the parent `SKILL.md` (`飞书连接引导`), and is done by the user in the panel, not from here.

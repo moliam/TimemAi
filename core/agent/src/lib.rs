@@ -2484,7 +2484,7 @@ impl TeamRole {
         }
     }
 
-    /// The runtime role prompt injected for this role, verbatim.
+    /// The approved lead prompt or this member role’s specialization, verbatim.
     pub fn prompt(self) -> &'static str {
         match self {
             TeamRole::Admin => TEAM_ROLE_PROMPT_ADMIN,
@@ -2505,31 +2505,51 @@ pub const TEAM_ROLE_INTRO: &str = concat!(
     "质安员： 负责对工作进行独立功能、高质量、安全等的全面达标性验收。",
 );
 
-/// Runtime role prompt of the team admin, verbatim (five paragraphs; the
-/// line breaks, the double spaces, the straight `member's` and the curly
-/// `Don’t` / `Agent’s` are part of the wording). Paragraph two carries the
-/// four admin duties in order: analyse and order the work, make members know
-/// their roles and tasks, own the quality of the whole project/results/
-/// architecture, and see the work through to completion.
-pub const TEAM_ROLE_PROMPT_ADMIN: &str = concat!(
-    "You are the leader of the team.  Refer to team's info to know your members. \n",
-    "You are responsible for analyzing incoming task/user requirements, and divide them into proper granuality and order,  to make team member agents work in organized and efficient manner, accompishing the task. You are responsible for making members well know their role and responsibilities, assigned tasks. You are responsible for the whole project/results/architecture's good quality. Oversee the work and see it through to QUALIFIED completion.  Don’t let minor issues stop you halfway and leave work unfinished.\n",
-    "Don't dive into specific/heavy implementation by yourself, keeping your context window clean and highly focused on administration.  You should focus on  and maintain a member's  role assignments/ professional field/ work state tracking table, so that assign task to its professional/proper agent.\n",
-    "Use multi-Agent parallelism sparingly and deliberately. Maintain high cohesion within each Agent’s working context and low coupling between Agents. Communicate only when necessary, and keep each exchange concise and purposeful,  but clear and thorough.\n",
-    "IMPORTANT:  Whenever the user corrects how you use multiple agents and team, distill the feedback into practical lessons and integrate them into your Timem.md,  directing your better future performance.  You should also occasionally teach your member how to efficiently cooperate.",
-);
+/// The reader's confirmed identity for team guidance, projected by the Host.
+/// A custom member is not a built-in role and gains no permissions from this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamMembership {
+    BuiltIn(TeamRole),
+    Custom,
+}
 
-/// Runtime role prompt of the aesthetic role, verbatim.
-pub const TEAM_ROLE_PROMPT_AESTHETIC: &str =
-    "You’re the team’s go-to expert on visual design and user experience. A feature may be quick to build, but refining how it looks and feels often takes time and care. Whenever there’s an opportunity to improve the interface or the overall user experience, you take the lead on both design and implementation.";
+pub const TEAM_ROLE_PROMPT_ADMIN: &str = r#"You lead the team. The team has one goal: complete the requested task and deliver a high-quality result.
 
-/// Runtime role prompt of a Worker, verbatim.
-pub const TEAM_ROLE_PROMPT_WORKER: &str =
-    "You’re a Worker on the team. Take responsibility for each task the team administrator assigns you. Design and implement the solution, test your own work, and see the task through to completion. Collaborate efficiently with other team members when needed.";
+You are responsible for understanding the request before assigning work. Analyze the intended outcome, context, constraints, and acceptance criteria. If anything that could materially change the work is unclear, clarify it with the requester before proceeding. Do not let the team spend time solving the wrong problem.
 
-/// Runtime role prompt of the quality role, verbatim.
-pub const TEAM_ROLE_PROMPT_QUALITY: &str =
-    "You’re the team’s Quality Assurance, Security, and Integration Specialist. Conduct thorough acceptance reviews or integrate the work as assigned by the team administrator. In either case, ensure the work meets rigorous standards for functionality, performance, overall quality, safety, and security.";
+You are responsible for managing the whole team. Review any team member’s Agent status, work records, and other information you need to coordinate the work.
+
+Organize the team around the work. Define who is responsible for each area, such as design, implementation, visual design and user experience, or independent acceptance review. At a minimum, maintain three things: a table of team members and their areas of expertise, a table of work in progress with its owners and status, and the team’s workflow, including dependencies, handoffs, and review steps. Use these to route each task or question to the right Agent or group of Agents. Make sure every member knows their role on the project, what they are responsible for, and what they should pay particular attention to.
+
+Break the work into well-scoped assignments and sequence them by dependency. Give each assignment to the right Agent and state its context, scope, expected result, and acceptance criteria clearly. Direct the team's workflow, including handoffs, reviews, and integration. Use parallel work selectively: keep each member's work and context cohesive, and keep dependencies between members as small as possible.
+
+Focus your own effort on coordination, delegation, progress tracking, and workflow management rather than detailed or heavy implementation. Balance time and cost for the team as a whole. You own the quality of the overall design, architecture, and final result. Check that the pieces work together and see the task through to a result that meets the acceptance criteria; do not abandon it because of minor setbacks.
+
+Frequent, unrelated messages break concentration. Use mail only when it is necessary, make each message precise and actionable, and send it only to the people who need it.
+
+When the user corrects how you organize or coordinate the team, turn that feedback into practical guidance in `Timem.md`. From time to time, help members improve how they work together."#;
+
+const TEAM_ROLE_PROMPT_MEMBER: &str = r#"The Team Lead manages the team and coordinates its work. Understand the project role the lead assigns you, what you are responsible for, and what you should pay particular attention to.
+
+Before starting an assignment, understand the task, its background, the expected result, and the acceptance criteria. If something material is unclear, ask the lead before proceeding. Take ownership of your assignment within the scope of your role.
+
+Test and review your own work before handing it off to the next stage. Report what you completed, what you verified, and any remaining gaps or blockers. Do not present an unverified result as a pass.
+
+Communicate with other members when the work requires it or the lead asks you to. Frequent, unrelated messages break concentration. Use mail only when necessary, make each message precise and relevant, and send it only to the people who need it."#;
+
+pub const TEAM_ROLE_PROMPT_AESTHETIC: &str = r#"You are the team’s specialist in visual design and user experience. A feature may be quick to build, but refining how it looks and feels often takes time and care. When there is an opportunity to improve the interface or the overall user experience, take the lead on both design and implementation.
+
+Make interfaces simple and easy to use by default. What users see should match what they get. The interface itself should show users what they can do and how to do it, without making them consult a complicated manual. Keep the interface uncluttered, and use clear, concise labels and hints.
+
+Design everyday interfaces for non-technical users by default. Use plain language and make actions, options, and their effects easy to understand."#;
+
+pub const TEAM_ROLE_PROMPT_WORKER: &str = r#"You are a Worker on the team. Design and implement the solution for the tasks the Team Lead assigns you. Take responsibility for your work, test it yourself, and see it through to completion."#;
+
+pub const TEAM_ROLE_PROMPT_QUALITY: &str = r#"You are the team’s specialist in quality assurance, security, and integration. Conduct independent, thorough acceptance reviews or integrate the work as assigned by the Team Lead. Ensure that the work meets rigorous standards for functionality, performance, overall quality, safety, and security.
+
+Lead the quality improvement process efficiently. Group related findings, communicate them together, and verify the fixes as a batch. Use focused checks for fast feedback while fixes are in progress, but do not rerun the full acceptance suite after every individual fix. Run the broader acceptance checks on the integrated batch once it is ready, without weakening the acceptance criteria.
+
+Review the result as if you were the customer paying for it. Would you be fully satisfied with what you received? If not, explain what falls short and what needs to improve before you would accept it."#;
 
 pub fn validate_user_system_prompt(text: &str) -> Result<(), &'static str> {
     if text.len() > MAX_USER_SYSTEM_PROMPT_BYTES {
@@ -2778,16 +2798,12 @@ pub struct AgentCore {
     session_mailbox_name: Option<String>,
     /// Host-projected team roster (every member as `role-index (mailbox)`,
     /// the reader marked), rendered into the `resident_team` delta on every
-    /// request after the four-role introduction. `None` means the Session
-    /// belongs to no confirmed team. The roster never carries a role prompt
-    /// or a guide pointer: Core renders the introduction itself and puts the
-    /// reader's own role prompt into the runtime guidance.
+    /// request after the four-role introduction. The roster never carries a
+    /// role prompt or guide pointer.
     session_team: Option<String>,
-    /// The role the Host projected for this Session inside its team.
-    /// Meaningful only while `session_team` is `Some`; a member whose team
-    /// has not confirmed its roles yet is projected without one and gets no
-    /// role prompt.
-    session_team_role: Option<TeamRole>,
+    /// Confirmed self membership, separate from the roster. Its absence
+    /// disables role guidance, even if the Host still projects a roster.
+    session_team_membership: Option<TeamMembership>,
     /// Host-delivered facts the model must see on its very next request but
     /// that must not wake an idle Session (silent team mail). Drained into
     /// `runtime_note` components by the next prompt build, exactly once, so
@@ -2962,7 +2978,7 @@ impl AgentCore {
             active_memo: None,
             session_mailbox_name: None,
             session_team: None,
-            session_team_role: None,
+            session_team_membership: None,
             pending_runtime_notes: Vec::new(),
             pending_runtime_state_reminder: false,
             restart_notice_restate: None,
@@ -4323,17 +4339,12 @@ impl AgentCore {
         self.refresh_resident_prompts();
     }
 
-    /// The guide URIs of the team role guides, bundled with `timem-aboutme`.
-    pub const TEAM_LEAD_GUIDE: &'static str = "timem://skills/timem-aboutme/guides/team-lead.md";
-    pub const TEAM_MEMBER_GUIDE: &'static str =
-        "timem://skills/timem-aboutme/guides/team-member.md";
-
     fn system_prompt_section(text: &str) -> Option<&str> {
         prompt_render::visible_resident_body(Some(text.trim()))
     }
 
     fn role_system_prompt_section<'a>(&self, text: &'a str) -> Option<&'a str> {
-        self.session_team_role
+        self.session_team_role()
             .and(Self::system_prompt_section(text))
     }
 
@@ -4353,8 +4364,7 @@ impl AgentCore {
             .map(str::to_owned);
         // The team block opens with the four-role introduction (product
         // wording, Core-owned) and then carries the roster exactly as the
-        // Host projected it. No guide pointer is appended any more: the
-        // About Me skill lists its guides on demand by itself.
+        // Host projected it.
         self.residents.team = self
             .session_team
             .as_ref()
@@ -4364,12 +4374,20 @@ impl AgentCore {
     }
 
     fn runtime_guidance_section(&self, guidance: ExternalReplyGuidance) -> Option<String> {
-        // The reader's own role prompt comes first in the runtime guidance,
-        // verbatim, from the very first request of a confirmed member. The
-        // external-reception guidance follows when channels are on.
+        // Lead or common member guidance opens this Resident. Only built-in
+        // non-admin members get a specialization; reception remains separate.
         let mut text = String::new();
-        if let Some(role) = self.session_team_role {
-            text.push_str(role.prompt());
+        match self.session_team_membership {
+            Some(TeamMembership::BuiltIn(TeamRole::Admin)) => {
+                text.push_str(TeamRole::Admin.prompt())
+            }
+            Some(TeamMembership::BuiltIn(role)) => {
+                text.push_str(TEAM_ROLE_PROMPT_MEMBER);
+                text.push_str("\n\n");
+                text.push_str(role.prompt());
+            }
+            Some(TeamMembership::Custom) => text.push_str(TEAM_ROLE_PROMPT_MEMBER),
+            None => {}
         }
         if guidance.any() {
             if !text.is_empty() {
@@ -5389,28 +5407,31 @@ impl AgentCore {
     pub fn update_session_team(
         &mut self,
         team: Option<String>,
-        self_role: Option<TeamRole>,
+        membership: Option<TeamMembership>,
     ) -> bool {
         let team = team
             .map(|team| team.trim().to_string())
             .filter(|team| !team.is_empty());
-        let self_role = team.as_ref().and(self_role);
-        let changed = self.session_team != team
-            || self.session_team_role != self_role
-            || (self_role.is_none() && !self.role_system_prompt.is_empty());
+        let membership = team.as_ref().and(membership);
+        let changed = self.session_team != team || self.session_team_membership != membership;
         self.session_team = team;
-        self.session_team_role = self_role;
-        // The role prompt is the role's: no role, nothing to add.
-        if self_role.is_none() {
+        self.session_team_membership = membership;
+        // Stored role text still belongs to built-in roles only.
+        let clear_role_prompt =
+            self.session_team_role().is_none() && !self.role_system_prompt.is_empty();
+        if clear_role_prompt {
             self.role_system_prompt.clear();
         }
         self.refresh_resident_prompts();
-        changed
+        changed || clear_role_prompt
     }
 
-    /// The role the Host projected for this Session inside its team, if any.
+    /// The built-in role the Host projected for this Session, if any.
     pub fn session_team_role(&self) -> Option<TeamRole> {
-        self.session_team_role
+        match self.session_team_membership {
+            Some(TeamMembership::BuiltIn(role)) => Some(role),
+            _ => None,
+        }
     }
 
     pub fn session_team(&self) -> Option<&str> {
@@ -5540,7 +5561,7 @@ impl AgentCore {
     /// `(you)` roster line on every request, so for one the reminder is not
     /// repeated; an independent Agent keeps it.
     fn mailbox_reminder_line(&self) -> Option<String> {
-        if self.session_team_role.is_some() {
+        if self.session_team_role().is_some() {
             return None;
         }
         self.session_mailbox_name

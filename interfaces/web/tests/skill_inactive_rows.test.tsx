@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { setLocale } from "../src/i18n";
-import { armedReviewAfterReply, InactiveRow, shareAction, SkillHeaderRefresh } from "../src/skill_panel";
+import { armedReviewAfterReply, InactiveRow, shareAction, ShareTargets, SkillHeaderRefresh } from "../src/skill_panel";
 import type { SkillInactive } from "../src/protocol";
 
 const detail = (status: SkillInactive["status"], provenance: SkillInactive["provenance"] = "proven"): SkillInactive =>
@@ -125,5 +125,46 @@ describe("inactive skill rows", () => {
     expect(shareAction({ kind: "one", session_id: "s2" }, true, true)).toEqual({ op: "share", target_session_id: "s2", repair_stale: true });
     expect(shareAction({ kind: "group" }, true, false)).toEqual({ op: "share_group" });
     expect(shareAction({ kind: "group" }, true, true)).toEqual({ op: "share_group", repair_stale: true });
+  });
+});
+
+describe("skill share repair option", () => {
+  const page = { kind: "targets", offset: 0, total: 1, targets: [{ session_id: "id_a", display_name: "A", question: "" }] } as const;
+  const render = (locale: "zh" | "en", supportsRepair = true) => {
+    setLocale(locale);
+    return renderToStaticMarkup(<ShareTargets page={page as never} request={() => {}} busy={false} supportsRepair={supportsRepair} />);
+  };
+
+  it("names the narrowed behaviour and ties the native checkbox to its explanation", () => {
+    const zh = render("zh");
+    expect(zh).toContain("同时修复符合条件的同名 Skill");
+    expect(zh).toContain("可以更新同一来源的旧版本。原文件的来源能确认但格式有误时，也可以换成对方已能访问的版本。当前版本仍可用、已关闭、找不到文件、无法访问或无法确认来源的 Skill 不会被替换。");
+    // The lead explanation qualifies "keeps settings" as the default so it no longer contradicts the opt-in below.
+    expect(zh).toContain("分享目录和开关设置，不复制文件。默认保留接收方已有的同名 Skill 设置。");
+    expect(zh).not.toContain("同名 Skill 保留目标 Agent 的设置。");
+    const en = render("en");
+    expect(en).toContain("Also repair eligible Skills with the same name");
+    expect(en).toContain("This can update an older version from the same source. If the original file can be verified but is malformed, it can switch to a version the recipient can already access. Skills already using a current version, disabled Skills, and selections with missing, inaccessible, or unverified files are left unchanged.");
+    expect(en).toContain("Share folders and on/off settings without copying files. By default, the recipient keeps their existing settings for Skills with the same name.");
+    expect(en).not.toContain("The other Agent keeps its existing settings.");
+    for (const html of [zh, en]) {
+      const checkbox = html.match(/<input[^>]*type="checkbox"[^>]*>/)?.[0] ?? "";
+      const described = checkbox.match(/aria-describedby="([^"]+)"/)?.[1];
+      expect(described).toBeTruthy();
+      expect(html).toContain(`<p class="skill-explain" id="${described}">`);
+      expect(checkbox).not.toMatch(/checked/);
+    }
+  });
+
+  it("keeps the option and its explanation off hosts without repair support", () => {
+    expect(render("zh", false)).not.toContain("skill-repair");
+    expect(render("zh", false)).not.toContain("skill-explain\" id=");
+  });
+
+  it("sends the repair flag only when the option is checked", () => {
+    expect(shareAction({ kind: "one", session_id: "id_a" }, false, true)).not.toHaveProperty("repair_stale");
+    expect(shareAction({ kind: "one", session_id: "id_a" }, true, true)).toMatchObject({ op: "share", target_session_id: "id_a", repair_stale: true });
+    expect(shareAction({ kind: "group" }, true, true)).toMatchObject({ op: "share_group", repair_stale: true });
+    expect(shareAction({ kind: "group" }, true, false)).not.toHaveProperty("repair_stale");
   });
 });

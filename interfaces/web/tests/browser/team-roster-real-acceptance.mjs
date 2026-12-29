@@ -55,6 +55,41 @@ const modelSystems = [];
 /** Shape of each model request (keys and roles only), for diagnostics. */
 const modelShapes = [];
 const promptsE2E = process.env.TIMEM_PROMPTS_E2E === "1";
+const runtimeHeading = "runtime's additional system prompt";
+const rolePromptHeading = "role's additional system prompt";
+const residentHead = (text, name) => text.indexOf(`\nRESIDENT DELTA: ${name}\n`);
+const residentBody = (text, name) => {
+  const at = residentHead(text, name);
+  if (at < 0) return "";
+  const tail = text.slice(at + `\nRESIDENT DELTA: ${name}\n`.length);
+  const next = tail.search(/\n(?:RESIDENT DELTA: |## RUNTIME\b|<RUNTIME>)/);
+  return (next < 0 ? tail : tail.slice(0, next)).trimEnd();
+};
+const commonStart = "The Team Lead manages the team and coordinates its work.";
+const leadStart = "You lead the team. The team has one goal:";
+const aestheticStart = "You are the team’s specialist in visual design and user experience.";
+const workerStart = "You are a Worker on the team.";
+const qualityStart = "You are the team’s specialist in quality assurance, security, and integration.";
+const qualityBatchStart = "Lead the quality improvement process efficiently.";
+const customerAcceptance = "Review the result as if you were the customer paying for it. Would you be fully satisfied with what you received? If not, explain what falls short and what needs to improve before you would accept it.";
+const roleStarts = { admin: leadStart, aesthetic: aestheticStart, worker: workerStart, quality: qualityStart };
+function checkRuntimeRole(prompt, role) {
+  const body = residentBody(prompt, runtimeHeading);
+  const paragraphs = body.split("\n\n");
+  const paragraphStarts = (start) => paragraphs.filter((paragraph) => paragraph.startsWith(start)).length;
+  const common = role !== "admin";
+  check((body.startsWith(common ? commonStart : leadStart)) && paragraphStarts(commonStart) === Number(common), `${role}: runtime guidance opens with the expected lead or common member guidance`);
+  for (const [other, marker] of Object.entries(roleStarts)) {
+    check(prompt.split(marker).length - 1 === Number(other === role), `${role}: runtime guidance contains only its own ${other} specialization when applicable`);
+  }
+  check(prompt.split(customerAcceptance).length - 1 === Number(role === "quality"), `${role}: customer acceptance paragraph is exclusive to Quality`);
+  if (role === "quality") {
+    const last = paragraphs.slice(-3);
+    check(last[0]?.startsWith(qualityStart) && last[1]?.startsWith(qualityBatchStart) && last[2] === customerAcceptance, "Quality runtime guidance ends with its three ordered specialization paragraphs");
+  } else if (role === "worker") {
+    check(paragraphs.at(-1)?.startsWith(workerStart), "Worker specialization follows common member guidance");
+  }
+}
 const model = createServer(async (req, res) => {
   let body = ""; for await (const chunk of req) body += chunk;
   // The capability probe is not a model turn: only turns are recorded.
@@ -410,9 +445,7 @@ async function main() {
       check((await userPromptOf(quality0)) === "QUALITY-U", "the quality member's slot holds its user system prompt");
       const teamPrompt = await command(client, "session_group_system_prompt_get", { session_id: admin0, group_id: g0.id });
       check((await teamPrompt((e) => e.type === "session_group_system_prompt_result" && e.group_id === g0.id))?.text === "TEAM-MARK", "the team prompt is the Host's team-wide source");
-      // Model-received: one request per member; the role prompt follows the
-      // runtime guidance under its own RESIDENT DELTA head. Markers and order
-      // only.
+      // Inspect the actual runtime and stored prompts as separate Resident sections.
       const ask = async (sessionId, label) => {
         const before = modelSystems.length;
         const r = await command(client, "turn_submit", { session_id: sessionId, text: `ping ${label}` });
@@ -422,34 +455,30 @@ async function main() {
         return mine.system;
       };
       const adminSystem = await ask(admin0, "admin");
-      // Diagnostic (structure only): which known heads/markers the admin's
-      // first system text contains, and its first 160 characters.
-      console.log("note: admin resident order", JSON.stringify([...adminSystem.matchAll(/RESIDENT DELTA: ([^\n]{0,40})/g)].map((m) => m[1]).slice(0, 10)));
-      const head = (text, name) => text.indexOf(`RESIDENT DELTA: ${name}`);
-      const headRuntime = head(adminSystem, "runtime's additional system prompt");
-      const headRole = head(adminSystem, "role's additional system prompt");
-      const adminDuty = adminSystem.indexOf("You are the leader of the team.");
-      check(headRuntime >= 0 && adminDuty > headRuntime && adminDuty < headRole, "the built-in duties sit in the runtime guidance", { headRuntime, adminDuty });
-      // Section heads start a line; the system prompt's own prose mentions the
-      // `RESIDENT DELTA:` syntax inline and is not a section.
-      const skillsHead = adminSystem.indexOf("\nRESIDENT DELTA: skills\n");
-      check(headRole > headRuntime && adminSystem.indexOf("ADMIN-R") > headRole && adminSystem.indexOf("ADMIN-R") < skillsHead, "the role system prompt is its own RESIDENT DELTA section right after the runtime guidance", { headRole, markerAt: adminSystem.indexOf("ADMIN-R"), skillsHead });
-      check(head(adminSystem, "user's additional system prompt") >= 0 && adminSystem.includes("ADMIN-U") && head(adminSystem, "team's additional system prompt") > head(adminSystem, "user's additional system prompt") && adminSystem.includes("TEAM-MARK"), "the user slot and then the team prompt reach the model too");
+      checkRuntimeRole(adminSystem, "admin");
+      const headRuntime = residentHead(adminSystem, runtimeHeading);
+      const headRole = residentHead(adminSystem, rolePromptHeading);
+      const skillsHead = residentHead(adminSystem, "skills");
+      check(headRole > headRuntime && headRole < skillsHead && residentBody(adminSystem, rolePromptHeading) === "ADMIN-R", "the stored role system prompt is its own Resident section after the runtime guidance", { headRole, skillsHead });
+      check(residentHead(adminSystem, "user's additional system prompt") >= 0 && adminSystem.includes("ADMIN-U") && residentHead(adminSystem, "team's additional system prompt") > residentHead(adminSystem, "user's additional system prompt") && adminSystem.includes("TEAM-MARK"), "the user slot and then the team prompt reach the model too");
       const workerSystem = await ask(worker0, "worker");
-      check(workerSystem.includes("WORKER-R") && !workerSystem.includes("ADMIN-R") && !workerSystem.includes("ADMIN-U") && !workerSystem.includes("QUALITY-U"), "a worker receives its own role prompt only, never another member's", { hasWorkerRole: workerSystem.includes("WORKER-R"), adminRoleLeak: workerSystem.includes("ADMIN-R"), adminUserLeak: workerSystem.includes("ADMIN-U") });
+      checkRuntimeRole(workerSystem, "worker");
+      check(residentBody(workerSystem, rolePromptHeading) === "WORKER-R" && !workerSystem.includes("ADMIN-R") && !workerSystem.includes("ADMIN-U") && !workerSystem.includes("QUALITY-U"), "a worker receives its own stored role prompt only, never another member's", { hasWorkerRole: workerSystem.includes("WORKER-R"), adminRoleLeak: workerSystem.includes("ADMIN-R"), adminUserLeak: workerSystem.includes("ADMIN-U") });
       const qualitySystem = await ask(quality0, "quality");
+      checkRuntimeRole(qualitySystem, "quality");
       check(qualitySystem.includes("QUALITY-U") && !qualitySystem.includes("WORKER-R") && !qualitySystem.includes("ADMIN-R"), "the quality member receives its user prompt and no other member's prompts");
       check(modelSystems.every((entry) => !entry.system.includes("AESTH-U-DRAFT") && !entry.user.includes("AESTH-U-DRAFT")), "a zero-count role's draft never reaches any model request");
       // Restart the Host on the same space: the prompts persist.
-      const restartSessions = [admin0, worker0, quality0];
       client.ws.close(); await stopHost(host); host = null;
       host = await startHost(binary, space); client = clientFor(host); await client.open(); await ownHost(client, space);
       await waitFor(() => hostRestored(client.inbox), "Host restore after restart did not finish", 90000);
       check((await userPromptOf(admin0)) === "ADMIN-U", "the admin's user system prompt survives a restart");
       const adminSystem2 = await ask(admin0, "admin-after-restart");
-      check(adminSystem2.includes("ADMIN-R") && adminSystem2.indexOf("RESIDENT DELTA: role's additional system prompt") > adminSystem2.indexOf("RESIDENT DELTA: runtime's additional system prompt"), "the role system prompt survives a restart, in the same place");
+      checkRuntimeRole(adminSystem2, "admin");
+      check(residentBody(adminSystem2, rolePromptHeading) === "ADMIN-R" && residentHead(adminSystem2, rolePromptHeading) > residentHead(adminSystem2, runtimeHeading), "the role system prompt survives a restart, in the same place");
       const workerSystem2 = await ask(worker0, "worker-after-restart");
-      check(workerSystem2.includes("WORKER-R") && !workerSystem2.includes("ADMIN-R"), "a worker's role prompt survives a restart without leaking the admin's");
+      checkRuntimeRole(workerSystem2, "worker");
+      check(residentBody(workerSystem2, rolePromptHeading) === "WORKER-R" && !workerSystem2.includes("ADMIN-R"), "a worker's role prompt survives a restart without leaking the admin's");
       // Re-enter the team's admin in the browser (the restart reloaded the page).
       await waitFor(async () => (await count(".session-team-block")) >= 1, "teams not listed after restart");
       continue;
@@ -891,6 +920,7 @@ async function main() {
         const entry = await waitFor(() => modelSystems.find((item) => item.user.includes(marker)), "model receives first turn");
         check(entry.system.includes("SHARED-DUTY-TEXT") && entry.system.includes('ResearchCoordinatorLong-1') && entry.system.includes('["ResearchCoordinatorLong"]'), "team prompt links the named member to the shared duty");
         check(entry.system.includes("PRIVATE-GUIDANCE-TEXT") === hasGuidance, "only the matching member receives personal guidance");
+        checkRuntimeRole(entry.system, hasGuidance ? "custom" : "admin");
       }
       const block = `.session-team-block[data-team-id="${team.id}"]`;
       await browser.hover(`${block} .session-group-heading`);

@@ -853,46 +853,25 @@ impl SkillLibrary {
         let target_roots = target.roots(target_cwd, &dest);
         for (name, choice) in source.choices {
             if let Some(existing) = dest.choices.get(&name) {
-                // Explicit opt-in only, and the ordinary target-wins path
-                // reads no document: the opt-in flag and the saved-record
-                // gates are decided first, so an absent or false flag never
-                // does repair-specific reads. Only then is the file system
-                // consulted. "Same source" is proven, not inferred from
-                // lexical equality: the target's saved provenance must be the
-                // physical file the source's current version resolves to
-                // right now (under both root sets), so a link retargeted to a
-                // different file is never repaired, even with identical bytes.
-                // A target without provenance is left unchanged for changed
-                // bytes. Explicit off, a current target, a different path, a
-                // builtin, and a non-current source are all left as they are,
-                // judged against the pre-import roots.
-                let repairable = repair_stale
-                    && existing.enabled
-                    && existing.root == choice.root
-                    && existing.path == choice.path
-                    && !builtin::is_reference(&existing.root, &existing.path)
-                    && existing.resolved.is_some()
-                    && choice.enabled
-                    && scan::selected(&roots_before_import, &name, existing).is_none()
-                    && match (
-                        scan::selected_resolved(&source_roots, &name, &choice),
-                        scan::selected_resolved(&roots_before_import, &name, &choice),
-                    ) {
-                        (Some((_, Some(there))), Some((_, Some(here)))) if there == here => {
-                            Some(here) == existing.resolved
-                        }
-                        _ => false,
-                    };
-                if !repairable {
+                // Unchecked share never reads a conflicting document. Checked
+                // repair can only replace a verified, enabled, ordinary pin.
+                let origin = if repair_stale {
+                    share_repair_origin(
+                        &source_roots,
+                        &roots_before_import,
+                        &name,
+                        &choice,
+                        existing,
+                    )
+                } else {
+                    None
+                };
+                let Some(physical) = origin else {
                     report.kept += 1;
                     continue;
-                }
-                // The repair proved this physical origin on both sides; the
-                // target keeps that proof even when the source record itself
-                // is a pre-provenance one, so a later same-source edit is
-                // still recoverable by the target's own refresh.
+                };
                 let mut repaired = choice;
-                repaired.resolved = existing.resolved.clone();
+                repaired.resolved = Some(physical);
                 dest.choices.insert(name, repaired);
                 report.repaired += 1;
                 continue;
@@ -956,6 +935,46 @@ impl SkillLibrary {
         }
         Ok(config.enabled_entries(&self.roots(cwd, &config)).count())
     }
+}
+
+/// Return the replacement's verified physical source, never one made visible
+/// only by importing a root in this share.
+fn share_repair_origin(
+    source_roots: &[scan::Root],
+    target_roots: &[scan::Root],
+    name: &str,
+    source: &Choice,
+    target: &Choice,
+) -> Option<PathBuf> {
+    if !source.enabled
+        || !target.enabled
+        || builtin::is_reference(&source.root, &source.path)
+        || builtin::is_reference(&target.root, &target.path)
+    {
+        return None;
+    }
+    let reviewed = target.resolved.as_deref()?;
+    let same_origin = target.root == source.root && target.path == source.path;
+    if same_origin {
+        if scan::selected(target_roots, name, target).is_some() {
+            return None;
+        }
+    } else if !scan::pinned_source_is_malformed(target_roots, target, reviewed) {
+        return None;
+    }
+    let (_, Some(from_sender)) = scan::selected_resolved(source_roots, name, source)? else {
+        return None;
+    };
+    let (_, Some(from_recipient)) = scan::selected_resolved(target_roots, name, source)? else {
+        return None;
+    };
+    if from_sender != from_recipient {
+        return None;
+    }
+    // Same-origin repair preserves the old proof. An independently malformed
+    // origin may be replaced only by a distinct, positively verified file.
+    let same_physical = from_recipient == reviewed;
+    (same_physical == same_origin).then_some(from_recipient)
 }
 
 fn prompt_row(entry: &SkillEntry) -> String {

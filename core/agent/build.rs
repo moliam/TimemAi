@@ -9,8 +9,6 @@ fn main() {
         "../../resources/capabilities/tools/memmgr.yaml",
         "../../resources/capabilities/skills/timem_diagram/SKILL.md",
         "../../resources/capabilities/skills/timem-aboutme/SKILL.md",
-        "../../resources/capabilities/skills/timem-aboutme/guides/team-lead.md",
-        "../../resources/capabilities/skills/timem-aboutme/guides/team-member.md",
         "../../resources/capabilities/skills/timem-aboutme/guides/external-reception.md",
         "../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md",
         "../../resources/capabilities/skills/timem-aboutme/guides/endpoint-authoring.md",

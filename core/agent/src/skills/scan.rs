@@ -99,7 +99,11 @@ impl Root {
         let Some(file) = self.locate(path) else {
             return ReadStatus::Unavailable;
         };
-        match read_regular(&file, MAX_DOCUMENT) {
+        Self::classify_located(&file)
+    }
+
+    fn classify_located(file: &Path) -> ReadStatus {
+        match read_regular(file, MAX_DOCUMENT) {
             Ok(text) => match document::header(&text) {
                 Some(_) => ReadStatus::Valid,
                 None => ReadStatus::Invalid,
@@ -113,6 +117,19 @@ pub(super) enum ReadStatus {
     Valid,
     Invalid,
     Unavailable,
+}
+
+/// Establish that the previously reviewed source is still present but cannot
+/// be a Skill. Missing roots/files, failed reads, and changed link targets do
+/// not authorize replacement. Check the recorded physical path before reading.
+pub(super) fn pinned_source_is_malformed(roots: &[Root], choice: &Choice, reviewed: &Path) -> bool {
+    roots
+        .iter()
+        .find(|root| root.path == choice.root && root.available())
+        .and_then(|root| root.locate(&choice.path))
+        .is_some_and(|file| {
+            file == reviewed && matches!(Root::classify_located(&file), ReadStatus::Invalid)
+        })
 }
 
 pub(super) fn selected(roots: &[Root], name: &str, choice: &Choice) -> Option<SkillEntry> {

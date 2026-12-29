@@ -9,18 +9,14 @@ pub(super) const TIMEM_ABOUTME: &str = "timem://skills/timem-aboutme/SKILL.md";
 /// On-demand guides shipped under the `timem-aboutme` skill. They are
 /// separate resources listed by the skill's index, readable only while the
 /// skill itself is enabled; reading one never enables, toggles or grants
-/// anything. The role guides (team admin, team member, external reception)
-/// match the role the Host has projected for the reading Session; the
-/// workflow guide is a one-off recipe that is read while a task of that
-/// shape is under way and is not kept afterwards.
-pub(super) const GUIDE_TEAM_LEAD: &str = "timem://skills/timem-aboutme/guides/team-lead.md";
-pub(super) const GUIDE_TEAM_MEMBER: &str = "timem://skills/timem-aboutme/guides/team-member.md";
+/// anything. External reception and one-off workflows are also read only
+/// when the current task calls for them.
 pub(super) const GUIDE_EXTERNAL_RECEPTION: &str =
     "timem://skills/timem-aboutme/guides/external-reception.md";
 pub(super) const GUIDE_LOCAL_PROXY_WORKFLOW: &str =
     "timem://skills/timem-aboutme/guides/local-proxy-workflow.md";
 /// The procedural sections of the skill that outgrew the entry document:
-/// read on demand, exactly like the role guides, so the entry document stays
+/// read on demand, so the entry document stays
 /// an index and summary that fits one read.
 pub(super) const GUIDE_ENDPOINT_AUTHORING: &str =
     "timem://skills/timem-aboutme/guides/endpoint-authoring.md";
@@ -33,8 +29,6 @@ pub(super) const ABOUTME_GUIDES: &[&str] = &[
     GUIDE_ENDPOINT_AUTHORING,
     GUIDE_ENDPOINT_SWITCHING,
     GUIDE_FEISHU_CONNECTION,
-    GUIDE_TEAM_LEAD,
-    GUIDE_TEAM_MEMBER,
     GUIDE_EXTERNAL_RECEPTION,
     GUIDE_LOCAL_PROXY_WORKFLOW,
 ];
@@ -51,8 +45,6 @@ pub(super) const REFERENCES: &[&str] = &[
     TIMEM_ABOUTME,
     SELF_MODIFY_LEGACY,
     MAKE_EP_LEGACY,
-    GUIDE_TEAM_LEAD,
-    GUIDE_TEAM_MEMBER,
     GUIDE_EXTERNAL_RECEPTION,
     GUIDE_LOCAL_PROXY_WORKFLOW,
     GUIDE_ENDPOINT_AUTHORING,
@@ -71,12 +63,6 @@ pub(crate) fn builtin_document(path: &str, diagram: bool, endpoint: bool) -> Opt
         // The guides ride the same switch as the skill that lists them: a user
         // who disabled `timem-aboutme` cannot read them either, and reading
         // never changes the switch or any tool's visibility.
-        GUIDE_TEAM_LEAD if endpoint => Some(include_str!(
-            "../../../../resources/capabilities/skills/timem-aboutme/guides/team-lead.md"
-        )),
-        GUIDE_TEAM_MEMBER if endpoint => Some(include_str!(
-            "../../../../resources/capabilities/skills/timem-aboutme/guides/team-member.md"
-        )),
         GUIDE_EXTERNAL_RECEPTION if endpoint => Some(include_str!(
             "../../../../resources/capabilities/skills/timem-aboutme/guides/external-reception.md"
         )),
@@ -106,12 +92,10 @@ pub(crate) fn aboutme_guide_index() -> impl Iterator<Item = (&'static str, &'sta
 /// What each guide is for, in `ABOUTME_GUIDES` order. The model matches the
 /// user's intent and the Host-projected role itself; nothing here is a
 /// keyword route.
-const GUIDE_OCCASIONS: [&str; 7] = [
+const GUIDE_OCCASIONS: [&str; 5] = [
     "creating, inspecting or editing a shared model endpoint (fields, examples, the input-object reference)",
     "switching the current Agent's endpoint or listing what it can use",
     "connecting Feishu or another external request source",
-    "team admin (管理员): splitting and dispatching work, collecting results, final reporting",
-    "team member (any member role other than the admin: 审美家, Worker, 质安员, or a role the team defines): taking an assignment, reporting back to the admin",
     "external reception (Feishu or other external channels): answering on the request's own channel, keeping sources apart",
     "one-off local proxy workflow (example: a local Codex CLI proxy): prepare, configure, start, verify, wrap up — a recipe, never run from the guide",
 ];

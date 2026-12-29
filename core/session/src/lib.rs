@@ -462,7 +462,7 @@ enum CoreSessionWorkerCommand {
     /// synthetic message and are not exported with the context.
     SessionTeamUpdated {
         team: Option<String>,
-        self_role: Option<agent_core::TeamRole>,
+        membership: Option<agent_core::TeamMembership>,
     },
     /// A Host-authored fact for the next model request that must not start a
     /// Turn by itself (silent team mail). Core presents it once.
@@ -1829,10 +1829,10 @@ impl CoreSessionWorkerHandle {
     pub fn update_session_team(
         &self,
         team: Option<String>,
-        self_role: Option<agent_core::TeamRole>,
+        membership: Option<agent_core::TeamMembership>,
     ) -> Result<(), String> {
         self.command_tx
-            .send(CoreSessionWorkerCommand::SessionTeamUpdated { team, self_role })
+            .send(CoreSessionWorkerCommand::SessionTeamUpdated { team, membership })
             .map_err(|_| "core_session_worker_stopped".to_string())
     }
 
@@ -3365,8 +3365,8 @@ impl CoreSessionWorker {
                     CoreSessionWorkerCommand::SessionWorkFileUpdated { path } => {
                         core.update_session_work_file(path);
                     }
-                    CoreSessionWorkerCommand::SessionTeamUpdated { team, self_role } => {
-                        core.update_session_team(team, self_role);
+                    CoreSessionWorkerCommand::SessionTeamUpdated { team, membership } => {
+                        core.update_session_team(team, membership);
                     }
                     CoreSessionWorkerCommand::RuntimeNoteQueued { note } => {
                         core.queue_runtime_note(note);

@@ -88,7 +88,6 @@ description: 按用户要求修改当前Agent 自身的持久配置。根据命�
 | 新建/检查/修改模型接入点（含自定义 Chat 映射） | `guides/endpoint-authoring.md`（字段、示例与输入对象说明） |
 | 切换当前 Agent 的接入点、看可选项 | `guides/endpoint-switching.md` |
 | 连接飞书机器人或其它外部请求 | `guides/feishu-connection.md` |
-| 作为团队管理员（管理员-1）分派/收齐/汇报，或作为成员（管理员-1 之外的任何成员，含团队自定义角色）接活/回报 | `guides/team-lead.md`、`guides/team-member.md`（名单中本行为管理员-1 读前者，其他角色读后者；需要时才读） |
 | 接待飞书或其他外部请求：判断是否答复、来源隔离、按原渠道回复 | `guides/external-reception.md`（只在 Host 写明可接待外部请求时读） |
 | 一次性成套工作流（例：本地 Codex CLI proxy） | `guides/local-proxy-workflow.md`（步骤骨架，不实际搭建；memo 记住指南 URI 与进度，完成删 memo；联网/计费先获同意） |
 

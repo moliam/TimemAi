@@ -439,11 +439,11 @@ fn mailbox_resident_team_delta_is_rendered_on_every_request_and_follows_the_host
     );
     assert!(core.update_session_team(
         Some("  You are in team Core. Others: id_a (A)  ".into()),
-        Some(crate::TeamRole::Admin)
+        Some(crate::TeamMembership::BuiltIn(crate::TeamRole::Admin))
     ));
     assert!(!core.update_session_team(
         Some("You are in team Core. Others: id_a (A)".into()),
-        Some(crate::TeamRole::Admin)
+        Some(crate::TeamMembership::BuiltIn(crate::TeamRole::Admin))
     ),);
     let prompt = render(&mut core);
     let at = prompt

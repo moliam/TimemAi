@@ -1583,17 +1583,6 @@ fn the_aboutme_index_lists_every_on_demand_guide_under_its_skill_row() {
             "timem://skills/timem-aboutme/guides/feishu-connection.md",
             "connecting Feishu",
         ),
-        // The guide keeps its id and URI; its occasion names the role
-        // ("team admin"), not the whole sentence (the role's display name
-        // in parentheses is wording, not contract).
-        (
-            "timem://skills/timem-aboutme/guides/team-lead.md",
-            "team admin",
-        ),
-        (
-            "timem://skills/timem-aboutme/guides/team-member.md",
-            "team member",
-        ),
         (
             "timem://skills/timem-aboutme/guides/external-reception.md",
             "external reception",
@@ -1613,26 +1602,7 @@ fn the_aboutme_index_lists_every_on_demand_guide_under_its_skill_row() {
             "{row}"
         );
     }
-    // A team-defined role is a member role too: the member guide's row names
-    // it, so a member whose roster line carries a role the team defines still
-    // matches the member guide, while the admin guide stays the admin's own
-    // (the Host's single admin) and is never claimed for another role.
-    let member_row = skills
-        .lines()
-        .find(|line| line.contains("timem-aboutme/guides/team-member.md"))
-        .unwrap_or_else(|| panic!("team member guide row missing\n{skills}"));
-    assert!(
-        member_row.contains("other than the admin")
-            && member_row.contains("a role the team defines"),
-        "{member_row}"
-    );
-    let admin_row = skills
-        .lines()
-        .find(|line| line.contains("timem-aboutme/guides/team-lead.md"))
-        .unwrap_or_else(|| panic!("team admin guide row missing\n{skills}"));
-    assert!(admin_row.contains("team admin (管理员)"), "{admin_row}");
-    assert!(!admin_row.contains("defines"), "{admin_row}");
-    // Only the aboutme skill carries guide rows, and exactly these seven.
+    // The skill lists exactly the five supported guide rows.
     let guide_rows = skills
         .lines()
         .filter(|line| line.contains("timem-aboutme/guides/"))
@@ -2669,4 +2639,188 @@ fn share_repair_is_judged_against_the_targets_roots_before_the_share_imports_a_d
         "repair eligibility is judged before the import"
     );
     assert_eq!(read_choice(&f.store(), "a", "demo").0, v1);
+}
+
+// Use the same public selection/catalog/merge boundary as a Session. Each case
+// starts with two independently reviewed, same-name documents.
+#[test]
+fn checked_share_repairs_only_proved_malformed_different_source() {
+    use timem_ui_contract::skills::SkillInactiveStatus;
+
+    for case in [
+        "malformed",
+        "legacy",
+        "missing",
+        "non_utf8",
+        "too_large",
+        "unavailable_old_root",
+        "import_only_new_root",
+        "changed",
+        "renamed",
+        "current",
+        "off",
+        "stale_sender",
+    ] {
+        let f = Fixture::new();
+        let sender_cwd = f.0.join("sender");
+        let recipient_cwd = f.0.join("recipient");
+        fs::create_dir_all(&sender_cwd).unwrap();
+        let source_dir = if case == "import_only_new_root" {
+            "sender/.agents/skills/new"
+        } else {
+            "home/.claude/skills/new"
+        };
+        let source = f.write(source_dir, "demo");
+        let original = f.write("recipient/.agents/skills/original", "demo");
+        let sender = f.library("sender");
+        let recipient = f.library("recipient");
+        let id_for = |library: &SkillLibrary, cwd: &Path, path: &Path| {
+            library
+                .catalog(cwd)
+                .unwrap()
+                .directories
+                .into_iter()
+                .flat_map(|d| d.entries)
+                .find(|e| canonical(Path::new(&e.path)) == canonical(path))
+                .unwrap()
+                .id
+        };
+        let source_id = id_for(&sender, &sender_cwd, &source);
+        let old_id = id_for(&recipient, &recipient_cwd, &original);
+        sender.toggle(&sender_cwd, &source_id, true).unwrap();
+        recipient.toggle(&recipient_cwd, &old_id, true).unwrap();
+        if case == "off" {
+            recipient.toggle(&recipient_cwd, &old_id, false).unwrap();
+        }
+        if case == "legacy" {
+            write_choices_without_provenance(&f.store(), "recipient", &["demo"]);
+        }
+        if case == "malformed" {
+            // The exact current ID proves the source even when its saved row
+            // predates provenance. The repaired target gets fresh proof.
+            write_choices_without_provenance(&f.store(), "sender", &["demo"]);
+        }
+        match case {
+            "missing" => fs::remove_file(&original).unwrap(),
+            "non_utf8" => fs::write(&original, b"\xff").unwrap(),
+            "too_large" => fs::write(&original, vec![b'x'; 128 * 1024 + 1]).unwrap(),
+            "changed" => {
+                fs::write(&original, "---\nname: demo\ndescription: valid edit\n---\n").unwrap()
+            }
+            "renamed" => fs::write(
+                &original,
+                "---\nname: renamed\ndescription: valid edit\n---\n",
+            )
+            .unwrap(),
+            "current" => (),
+            _ => fs::write(&original, "No Skill header.").unwrap(),
+        }
+        if case == "stale_sender" {
+            fs::write(
+                &source,
+                "---\nname: demo\ndescription: not yet reviewed\n---\n",
+            )
+            .unwrap();
+        }
+        let target_cwd = if case == "unavailable_old_root" {
+            &sender_cwd
+        } else {
+            &recipient_cwd
+        };
+        let before = read_choice(&f.store(), "recipient", "demo");
+        let sender_before = read_choice(&f.store(), "sender", "demo");
+
+        // Check that the primary red fixture really is a qualified malformed
+        // pin, rather than an absent skill or an unavailable original path.
+        if case == "malformed" {
+            let catalog = recipient.catalog(target_cwd).unwrap();
+            assert!(matches!(
+                &catalog.inactive_details.unwrap()[0].status,
+                SkillInactiveStatus::Invalid
+            ));
+            assert!(before.2.is_some());
+            let unchecked = sender
+                .merge_into(&sender_cwd, &recipient, target_cwd, false)
+                .unwrap();
+            assert_eq!((unchecked.repaired, unchecked.kept), (0, 1));
+            assert_eq!(read_choice(&f.store(), "recipient", "demo"), before);
+        }
+
+        let report = sender
+            .merge_into(&sender_cwd, &recipient, target_cwd, true)
+            .unwrap();
+        let after = read_choice(&f.store(), "recipient", "demo");
+        assert_eq!(report.choices_added, 0, "{case}");
+        assert_eq!(
+            read_choice(&f.store(), "sender", "demo"),
+            sender_before,
+            "{case}"
+        );
+        if case == "malformed" {
+            assert_eq!((report.repaired, report.kept), (1, 0));
+            assert_eq!(
+                after,
+                (source_id, true, Some(source.canonicalize().unwrap()))
+            );
+            assert_eq!(enabled(&recipient, target_cwd), ["demo"]);
+            assert_eq!(fs::read_to_string(&original).unwrap(), "No Skill header.");
+            // The new proof lets the recipient recover a later edit to the
+            // replacement's own path, rather than the old one.
+            fs::write(&source, "---\nname: demo\ndescription: later edit\n---\n").unwrap();
+            assert_eq!(recipient.refresh(target_cwd).unwrap().1, ["demo"]);
+        } else {
+            assert_eq!((report.repaired, report.kept), (0, 1), "{case}");
+            assert_eq!(after, before, "{case}");
+            if case == "import_only_new_root" {
+                assert_eq!(
+                    report.directories_added, 1,
+                    "root import alone is not replacement authority"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn checked_share_keeps_a_retargeted_malformed_pin() {
+    use std::os::unix::fs::symlink;
+    use timem_ui_contract::skills::SkillInactiveStatus;
+
+    let f = Fixture::new();
+    let cwd = f.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let sender_file = f.write("home/.claude/skills/reviewed", "demo");
+    let original = f.write("real/original", "demo");
+    let other = f.write("real/unreviewed", "demo");
+    let linked = f.0.join("home/.claude/skills/linked");
+    symlink(original.parent().unwrap(), &linked).unwrap();
+    let sender = f.library("sender");
+    let recipient = f.library("recipient");
+    for (library, path) in [
+        (&sender, sender_file),
+        (&recipient, linked.join("SKILL.md")),
+    ] {
+        let entry = library
+            .catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| Path::new(&e.path) == path)
+            .unwrap();
+        library.toggle(&cwd, &entry.id, true).unwrap();
+    }
+    let before = read_choice(&f.store(), "recipient", "demo");
+    fs::remove_file(&linked).unwrap();
+    symlink(other.parent().unwrap(), &linked).unwrap();
+    fs::write(&other, "No Skill header.").unwrap();
+    let catalog = recipient.catalog(&cwd).unwrap();
+    assert!(matches!(
+        &catalog.inactive_details.unwrap()[0].status,
+        SkillInactiveStatus::Invalid
+    ));
+    let report = sender.merge_into(&cwd, &recipient, &cwd, true).unwrap();
+    assert_eq!((report.repaired, report.kept), (0, 1));
+    assert_eq!(read_choice(&f.store(), "recipient", "demo"), before);
 }

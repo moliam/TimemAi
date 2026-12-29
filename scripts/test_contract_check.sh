@@ -61,6 +61,7 @@ ci_required=(
   "scripts/web_license_check.sh"
   "scripts/version_consistency_check.sh"
   "scripts/online_install_logic_test.sh"
+  "scripts/ci_stage_timing_logic_test.sh"
   "python3 scripts/architecture_guard.py --self-test"
   "scripts/module_boundary_check.sh"
   "scripts/self_capability_check.sh"
@@ -73,6 +74,14 @@ for pattern in "${ci_required[@]}"; do
     exit 1
   fi
 done
+
+# Require one executable line for this release smoke; a comment cannot
+# satisfy the requirement.
+skill_receipt_command='node applications/timem/tests/skill_reload_share_loopback.mjs "${CARGO_TARGET_DIR:-target}/release/timem" auto - group-conflicts'
+if [[ $(grep -Fxc -- "$skill_receipt_command" scripts/ci.sh || true) != 1 ]]; then
+  echo "missing or duplicate checked Team Skill share native receipt CI command" >&2
+  exit 1
+fi
 
 # This contract runs before any Rust compilation in scripts/ci.sh. Keep it
 # independent from generated Cargo output so a stale build-script artifact that
@@ -610,6 +619,22 @@ for pattern in "${release_assets_required[@]}"; do
   fi
 done
 
+for logic_test in ci_stage_timing_logic_test; do
+  # Execution: a standalone no-argument line. A fixed-string search would also
+  # be satisfied by the per-file syntax-list token, so an executable line is
+  # required separately (removal negatives are part of the logic-test review).
+  if ! search_lines_regex "^[[:space:]]*scripts/${logic_test}\.sh[[:space:]]*$" scripts/ci.sh | grep -q .; then
+    echo "ci.sh must execute scripts/$logic_test.sh as its own line" >&2
+    exit 1
+  fi
+  # Syntax coverage: the file must appear in the per-file `for script in …; do
+  # bash -n "$script"` list (space- or semicolon-terminated token), not in a
+  # multi-operand `bash -n` call that would parse only its first operand.
+  if ! search_lines_regex "(^|[[:space:]])scripts/${logic_test}\\.sh([[:space:];]|$)" scripts/ci.sh | grep -q "for script in"; then
+    echo "ci.sh must list scripts/$logic_test.sh in the per-file syntax-check loop" >&2
+    exit 1
+  fi
+done
 if ! search_fixed "scripts/package_release_assets.sh --self-test" scripts/ci.sh; then
   echo "release assets packaging self-test must remain wired into CI" >&2
   exit 1
