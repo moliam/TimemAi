@@ -2,7 +2,7 @@ import { ArrowLeft, Check, ChevronDown, Folder, FolderPlus, PackageOpen, Refresh
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useT, type StringKey } from "./i18n";
-import { clientId, type ClientCommand, type DefaultSkillAction, type SkillAction, type SkillCatalog, type SkillDirectory, type SkillEntry, type SkillResult, type WireEvent } from "./protocol";
+import { clientId, type ClientCommand, type DefaultSkillAction, type SkillAction, type SkillCatalog, type SkillDirectory, type SkillEntry, type SkillInactive, type SkillResult, type WireEvent } from "./protocol";
 import "./skill_panel.css";
 
 export type SkillListener = (event: Extract<WireEvent, { type: "skill_result" | "skills_changed" | "default_skill_result" | "default_skills_changed" | "command_ack" }>) => void;
@@ -12,7 +12,7 @@ export type SkillTransport = {
   send: (command: SkillCommand, id: string) => (() => void) | undefined;
 };
 type CatalogAction = SkillAction | DefaultSkillAction;
-type Props = SkillTransport & { sessionId: string; supportsCount: boolean; onOpen: () => void; onDefaults?: () => void };
+type Props = SkillTransport & { sessionId: string; supportsCount: boolean; supportsRefresh?: boolean; supportsRepair?: boolean; onOpen: () => void; onDefaults?: () => void };
 type Detail = Extract<SkillResult, { kind: "content" | "targets" }>;
 type ApplyReport = Extract<SkillResult, { kind: "applied_all" }>["report"];
 type ShareReport = Extract<SkillResult, { kind: "shared" | "shared_group" }>;
@@ -24,6 +24,19 @@ const errors = new Map<string, StringKey>([
   ["skill_settings_read", "skills.settingsError"], ["skill_settings_write", "skills.settingsError"],
 ]);
 
+// The review intent that stays armed after a request's own reply. The intent
+// is bound to exactly one content request: only that request's successful,
+// still-current reply may offer "enable this version" for the exact id it
+// previewed. A plain preview (no intent), a reply that arrived after the
+// catalog went stale, a rejection or a timeout authorises nothing.
+export function armedReviewAfterReply(
+  reply: { kind: "result" | "rejected"; op: CatalogAction["op"]; review?: string } | "timeout" | "stale" | "plain",
+): string | undefined {
+  if (reply === "timeout" || reply === "stale" || reply === "plain") return undefined;
+  if (reply.kind === "rejected") return undefined;
+  return reply.op === "content" ? reply.review : undefined;
+}
+
 // One request for the current session and working directory. The closed button
 // needs only the count; an open panel already gets it from the full catalog.
 function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sessionId: string | null, supportsCount = false) {
@@ -33,16 +46,27 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
   const [detail, setDetail] = useState<Detail>();
   const [report, setReport] = useState<ShareReport>();
   const [applied, setApplied] = useState<ApplyReport>();
+  const [recovered, setRecovered] = useState<string[]>();
+  // The exact current id an unproven inactive row asked the user to review;
+  // the preview offers "enable this version" for it and nothing else.
+  const [reviewId, setReviewId] = useState<string>();
   const [error, setError] = useState<StringKey>();
   const [operation, setOperation] = useState<CatalogAction["op"]>();
   const [applyReceived, setApplyReceived] = useState(false);
   const busy = operation !== undefined;
   const [directory, setDirectory] = useState("");
-  const pending = useRef<{ id: string; finish: () => void; op: CatalogAction["op"] } | null>(null);
+  // One request at a time. `review` is the exact current id an unproven
+  // inactive row asked the user to review, bound to this content request
+  // alone: only its own successful reply may offer "enable this version".
+  const pending = useRef<{ id: string; finish: () => void; op: CatalogAction["op"]; review?: string } | null>(null);
   const stale = useRef(true);
-  const request = useCallback((action: CatalogAction) => {
+  const request = useCallback((action: CatalogAction, review?: string) => {
     if (pending.current) return;
     const id = clientId("skills");
+    // The intent travels with the request, never as separate state set
+    // before it: a plain preview (no intent) authorises nothing.
+    const intent = action.op === "content" ? review : undefined;
+    if (action.op === "content" && !intent) setReviewId(undefined);
     setError(undefined);
     if (action.op !== "scan") {
       setReport(undefined);
@@ -52,6 +76,8 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
     const reading = action.op === "scan" || action.op === "enabled_count";
     let command: SkillCommand;
     if (defaults) {
+      // The defaults view has no refresh: its template is not an Agent's
+      // saved selection, and bulk reset is a separate revision-checked op.
       if (action.op !== "scan" && action.op !== "content" && action.op !== "toggle" && action.op !== "forget" && action.op !== "apply_all") return;
       command = { type: "default_skills", action };
     } else {
@@ -72,12 +98,16 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
       pending.current = null;
       if (reading || stale.current) setCount(0);
       setOperation(undefined);
+      setReviewId(undefined);
       setError(action.op === "apply_all" ? "skills.applyUnconfirmed" : "skills.timeout");
     }, action.op === "apply_all" ? 60000 : 15000);
-    pending.current = { id, op: action.op, finish: () => { window.clearTimeout(timer); release(); } };
+    pending.current = { id, op: action.op, review: intent, finish: () => { window.clearTimeout(timer); release(); } };
   }, [send, sessionId, defaults]);
   useEffect(() => {
     if (sessionId === "") return;
+    // A review belongs to one Agent's catalog: changing the selection
+    // drops the intent before the new catalog arrives.
+    setReviewId(undefined);
     const refresh = () => {
       if (open) request({ op: "scan" });
       else if (supportsCount) request({ op: "enabled_count" });
@@ -104,6 +134,7 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
       setOperation(undefined);
       if (event.type === "command_ack") {
         if (current.op === "scan" || current.op === "enabled_count" || stale.current) setCount(0);
+        setReviewId(undefined);
         setError(errors.get(event.error ?? "") ?? "skills.failed");
         return;
       }
@@ -120,9 +151,29 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
             setCount(enabledNames.size);
           }
           break;
-        case "content": case "targets": setDetail(result); break;
+        // Armed only by the reply of the very request that carried the
+        // intent, and only while the catalog it referred to is still current.
+        case "content": setDetail(result); setReviewId(armedReviewAfterReply(stale.current ? "stale" : { kind: "result", op: current.op, review: current.review })); break;
+        case "targets": setDetail(result); break;
         case "applied_all": setApplied(result.report); break;
         case "shared": case "shared_group": setReport(result); setDetail(undefined); break;
+        case "refreshed": {
+          // The mutation is accepted and its outcome stands as history: the
+          // recovered names are kept so the user sees what became usable.
+          // The catalog in this reply is authoritative only while nothing
+          // newer has invalidated it. Two tabs can have their mutations
+          // serialized in the Host lane yet receive both change broadcasts
+          // before this private result; then this catalog is already
+          // obsolete, and applying it would show a state older than the
+          // broadcasts. The matching follow-up Scan supplies catalog/count.
+          setRecovered(result.recovered);
+          if (stale.current) break;
+          const enabledNames = new Set(result.catalog.directories.flatMap(group =>
+            group.entries.filter(entry => entry.enabled).map(entry => entry.name)));
+          setCatalog({ ...result.catalog, enabledNames });
+          setCount(enabledNames.size);
+          break;
+        }
         case "changed":
           if (current.op === "add_directory") setDirectory("");
           stale.current = true;
@@ -136,6 +187,7 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
       setDetail(undefined);
       setReport(undefined);
       setDirectory("");
+      setReviewId(undefined);
     }
     return () => {
       listener.current = null;
@@ -147,8 +199,39 @@ function useSkillCatalog({ listener, send }: SkillTransport, open: boolean, sess
       }
     };
   }, [listener, sessionId, request, open, supportsCount, defaults]);
-  return { count, catalog, detail, report, applied, error, busy, operation, applyReceived, directory, setDirectory, request,
-    back: () => { setDetail(undefined); setError(undefined); } };
+  return { count, catalog, detail, report, applied, recovered, reviewId, setReviewId, error, busy, operation, applyReceived, directory, setDirectory, request,
+    back: () => { setDetail(undefined); setReviewId(undefined); setError(undefined); } };
+}
+
+// One intelligible result per inactive name. The action follows the typed
+// status from the Host; without a detail (older Host) only the legacy row is
+// shown. A reload re-pins the current exact id through the ordinary toggle
+// and never goes through the source-switch confirmation: it is the same Skill.
+export function InactiveRow({ name, detail, request, busy }: {
+  name: string; detail?: SkillInactive; request: (action: SkillAction, review?: string) => void; busy: boolean;
+}) {
+  const t = useT();
+  const forget = <button type="button" disabled={busy} onClick={() => request({ op: "forget", name })}>{t("skills.forget")}</button>;
+  if (!detail) return <div className="skill-inactive"><span>{t("skills.inactive", { name })}</span>{forget}</div>;
+  const status = detail.status;
+  if (status.kind === "changed") {
+    const proven = detail.provenance === "proven";
+    return <div className="skill-inactive" data-skill-state="changed" data-skill-provenance={proven ? "proven" : "unproven"}>
+      <span>{t(proven ? "skills.inactiveChanged" : "skills.inactiveUnproven", { name })}</span>
+      {proven
+        ? <button type="button" className="skill-primary" disabled={busy} title={t("skills.reloadHint")}
+            onClick={() => request({ op: "toggle", id: status.current_id, enabled: true })}>{t("skills.reload")}</button>
+        : <button type="button" className="skill-primary" disabled={busy} title={t("skills.reviewHint")}
+            onClick={() => request({ op: "content", id: status.current_id }, status.current_id)}>{t("skills.review")}</button>}
+      {forget}
+    </div>;
+  }
+  if (status.kind === "invalid") return <div className="skill-inactive" data-skill-state="invalid">
+    <span>{t("skills.inactiveInvalid", { name })}</span>
+    <button type="button" disabled={busy} onClick={() => request({ op: "scan" })}>{t("skills.rescan")}</button>
+    {forget}
+  </div>;
+  return <div className="skill-inactive" data-skill-state="unavailable"><span>{t("skills.inactive", { name })}</span>{forget}</div>;
 }
 
 function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults, onlyEnabled }: {
@@ -203,11 +286,22 @@ function DirectoryGroup({ root, enabledNames, request, busy, filter, defaults, o
   </section>;
 }
 
-function ShareTargets({ page, request, busy }: {
-  page: Extract<Detail, { kind: "targets" }>; request: (action: SkillAction) => void; busy: boolean;
+/// The exact wire action a share sends. The opt-in field is present only when
+/// the Host advertised the capability AND the user ticked it, so an older
+/// Host never receives a flag it would silently ignore.
+export function shareAction(target: { kind: "one"; session_id: string } | { kind: "group" }, repair: boolean, supportsRepair: boolean): SkillAction {
+  const opt = supportsRepair && repair ? { repair_stale: true } : {};
+  return target.kind === "one"
+    ? { op: "share", target_session_id: target.session_id, ...opt }
+    : { op: "share_group", ...opt };
+}
+
+function ShareTargets({ page, request, busy, supportsRepair = false }: {
+  page: Extract<Detail, { kind: "targets" }>; request: (action: SkillAction) => void; busy: boolean; supportsRepair?: boolean;
 }) {
   const t = useT();
   const [selected, setSelected] = useState("");
+  const [repair, setRepair] = useState(false);
   const end = page.offset + page.targets.length;
   return <>
     <p className="skill-explain">{t("skills.mergeHint")}</p>
@@ -222,16 +316,32 @@ function ShareTargets({ page, request, busy }: {
       {page.offset > 0 && <button type="button" disabled={busy} onClick={() => request({ op: "targets", offset: Math.max(0, page.offset - 50) })}>{t("skills.previous")}</button>}
       {page.targets.length > 0 && <span>{t("skills.page", { start: page.offset + 1, end, total: page.total })}</span>}
       {end < page.total && <button type="button" disabled={busy} onClick={() => request({ op: "targets", offset: end })}>{t("skills.next")}</button>}
-      <button type="button" className="skill-primary" disabled={busy || !selected} onClick={() => request({ op: "share", target_session_id: selected })}>
+      <button type="button" className="skill-primary" disabled={busy || !selected} onClick={() => request(shareAction({ kind: "one", session_id: selected }, repair, supportsRepair))}>
         <Share2 size={14} />{t("skills.merge")}
       </button>
     </footer>
     <footer>
-      <button type="button" disabled={busy} onClick={() => request({ op: "share_group" })}>
+      <button type="button" disabled={busy} onClick={() => request(shareAction({ kind: "group" }, repair, supportsRepair))}>
         <Users size={15} />{t("skills.shareGroup")}
       </button>
     </footer>
+    {supportsRepair ? <label className="skill-repair">
+      <input type="checkbox" checked={repair} disabled={busy} onChange={e => setRepair(e.target.checked)} />
+      <span>{t("skills.repairStale")}</span>
+    </label> : null}
   </>;
+}
+
+// The Agent-panel header refresh is the one deliberate recovery control: on a
+// Host that supports it, the click re-validates enabled choices and restores
+// the eligible ones; an older Host gets exactly the read-only scan. There is
+// no second refresh anywhere in the list, and every passive scan stays
+// read-only.
+export function SkillHeaderRefresh({ supportsRefresh, request, busy }: { supportsRefresh: boolean; request: (action: SkillAction) => void; busy: boolean }) {
+  const t = useT();
+  return supportsRefresh
+    ? <button type="button" className="skill-icon" disabled={busy} title={t("skills.refreshHint")} aria-label={t("skills.refresh")} onClick={() => request({ op: "refresh" })}><RefreshCw size={16} /></button>
+    : <button type="button" className="skill-icon" disabled={busy} title={t("skills.scan")} aria-label={t("skills.scan")} onClick={() => request({ op: "scan" })}><RefreshCw size={16} /></button>;
 }
 
 export function SkillButton(props: Props) {
@@ -247,11 +357,11 @@ export function SkillButton(props: Props) {
       <PackageOpen size={18} />
       {count > 0 && <span className="header-count-badge" aria-hidden="true">{count}</span>}
     </button>
-    {open && <SkillPanel state={state} onDefaults={props.onDefaults} onClose={() => setOpen(false)} />}
+    {open && <SkillPanel state={state} supportsRefresh={props.supportsRefresh === true} supportsRepair={props.supportsRepair === true} onDefaults={props.onDefaults} onClose={() => setOpen(false)} />}
   </>;
 }
 
-function SkillPanel(props: { state: ReturnType<typeof useSkillCatalog>; onClose: () => void; onDefaults?: () => void }) {
+function SkillPanel(props: { state: ReturnType<typeof useSkillCatalog>; supportsRefresh?: boolean; supportsRepair?: boolean; onClose: () => void; onDefaults?: () => void }) {
   const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
   const { catalog, detail, report, error, busy, directory, setDirectory, request, back } = props.state;
@@ -268,7 +378,7 @@ function SkillPanel(props: { state: ReturnType<typeof useSkillCatalog>; onClose:
         {detail ? <button type="button" className="skill-icon" disabled={busy} aria-label={t("skills.back")} onClick={back}><ArrowLeft size={18} /></button> : <PackageOpen size={20} />}
         <h2 id="skill-title">{t(detail?.kind === "content" ? "skills.preview" : detail ? "skills.choose" : "skills.catalog")}</h2>
         {!detail && <>
-          <button type="button" className="skill-icon" disabled={busy} title={t("skills.scan")} aria-label={t("skills.scan")} onClick={() => request({ op: "scan" })}><RefreshCw size={16} /></button>
+          <SkillHeaderRefresh supportsRefresh={props.supportsRefresh === true} request={request} busy={busy} />
           <button type="button" disabled={busy || !catalog} onClick={() => request({ op: "targets", offset: 0 })}><Share2 size={15} />{t("skills.share")}</button>
         </>}
         <button type="button" className="skill-icon" aria-label={t("common.close")} onClick={props.onClose}><X size={18} /></button>
@@ -276,11 +386,17 @@ function SkillPanel(props: { state: ReturnType<typeof useSkillCatalog>; onClose:
       {error && <p className="skill-error" role="alert">{t(error)}</p>}
       {report && <p className="skill-report" role="status"><Check size={16} />{report.kind === "shared_group"
         ? report.target_sessions > 0 ? t("skills.sharedGroup", { count: report.target_sessions, ...report.report }) : t("skills.sharedGroupNone")
-        : t("skills.shared", { id: report.target_session_id, ...report.report })}</p>}
+        : t("skills.shared", { id: report.target_session_id, ...report.report })}{' '}
+        {report.report.repaired ? t("skills.repaired", { count: report.report.repaired }) : null}</p>}
       {detail?.kind === "content" ? <>
         <code className="skill-path" dir="auto">{detail.path}</code>
         <pre className="skill-scroll skill-source" tabIndex={0}>{detail.text}</pre>
-      </> : detail ? <ShareTargets key={detail.offset} page={detail} request={request} busy={busy} /> : <>
+        {props.state.reviewId && <p className="skill-review-enable" role="group" aria-label={t("skills.reviewEnableHint")}>
+          <span>{t("skills.reviewEnableHint")}</span>
+          <button type="button" className="skill-primary" disabled={busy}
+            onClick={() => { request({ op: "toggle", id: props.state.reviewId ?? "", enabled: true }); props.state.setReviewId(undefined); }}>{t("skills.enableThisVersion")}</button>
+        </p>}
+      </> : detail ? <ShareTargets key={detail.offset} page={detail} request={request} busy={busy} supportsRepair={props.supportsRepair === true} /> : <>
         <form onSubmit={event => { event.preventDefault(); if (directory.trim()) request({ op: "add_directory", path: directory }); }}>
           <input value={directory} maxLength={2048} disabled={busy} onChange={e => setDirectory(e.target.value)} placeholder={t("skills.placeholder")} aria-label={t("skills.placeholder")} />
           <button className="skill-primary" type="submit" disabled={busy || !directory.trim()}><FolderPlus size={15} />{t("skills.add")}</button>
@@ -303,21 +419,24 @@ function SkillList({ state, defaults = false }: { state: ReturnType<typeof useSk
   const t = useT();
   const [filter, setFilter] = useState("");
   const [scope, setScope] = useState<SkillScope>("all");
-  const { catalog, busy, request } = state;
+  const { catalog, busy, request, recovered } = state;
+  const query = filter.toLowerCase().trim();
+  const details = new Map((catalog?.inactive_details ?? []).map(d => [d.name, d]));
+  const matchesName = (name: string) => !query || name.toLowerCase().includes(query);
+  const inactiveVisible = catalog?.inactive.filter(matchesName).length ?? 0;
   // "All" matches every row; "enabled" only the enabled ones. The search box
   // applies inside the chosen scope.
   const entries = catalog?.directories.flatMap(group => group.entries) ?? [];
   const scoped = scope === "enabled" ? entries.filter(e => e.enabled) : entries;
-  const query = filter.toLowerCase().trim();
   const matchesQuery = (item: SkillEntry) => `${item.name} ${item.description}`.toLowerCase().includes(query);
   return <>
     <div className="skill-tools">
       <label className="skill-search"><Search size={15} aria-hidden="true" />
         <input type="search" value={filter} placeholder={t("skills.filter")} aria-label={t("skills.filter")} onChange={e => setFilter(e.target.value)} />
       </label>
-      {defaults ? <button type="button" className="skill-icon" disabled={busy} onClick={() => request({ op: "scan" })}>
+      {defaults && <button type="button" className="skill-icon" disabled={busy} onClick={() => request({ op: "scan" })}>
         <RefreshCw size={15} />{t("skills.scan")}
-      </button> : null}
+      </button>}
       <fieldset className="skill-scope" onChange={e => setScope((e.target as unknown as HTMLInputElement).value === "enabled" ? "enabled" : "all")}>
         <legend className="sr-only">{t("skills.scopeLegend")}</legend>
         {(["all", "enabled"] as const).map(value => <label key={value} className="skill-scope-option">
@@ -328,15 +447,15 @@ function SkillList({ state, defaults = false }: { state: ReturnType<typeof useSk
     </div>
     <div className="skill-scroll" aria-busy={busy}>
       {defaults && busy && !catalog && <p role="status">{t("common.loading")}</p>}
-      {catalog?.inactive.map(name => <div key={name} className="skill-inactive"><span>{t("skills.inactive", { name })}</span>
-        <button type="button" disabled={busy} onClick={() => request({ op: "forget", name })}>{t("skills.forget")}</button></div>)}
+      {catalog?.inactive.filter(name => matchesName(name)).map(name => <InactiveRow key={name} name={name} detail={details.get(name)} request={request} busy={busy} />)}
+      {!!recovered?.length && <p className="skill-report" role="status"><Check size={16} />{t("skills.refreshed", { count: recovered.length, names: recovered.join(", ") })}</p>}
       {!!catalog?.disabled.length && <details className="skill-off">
         <summary>{t("skills.disabledChoices", { count: catalog.disabled.length })}</summary>
         {catalog.disabled.map(name => <div key={name} className="skill-inactive"><span>{name}</span>
           <button type="button" disabled={busy} onClick={() => request({ op: "forget", name })}>{t("skills.forget")}</button></div>)}
       </details>}
       {catalog?.directories.length === 0 && <p>{t(defaults ? "skills.defaultsEmpty" : "skills.empty")}</p>}
-      {catalog && query && !scoped.some(matchesQuery) && <p>{t("skills.noMatches")}</p>}
+      {catalog && query && !scoped.some(matchesQuery) && !inactiveVisible && <p>{t("skills.noMatches")}</p>}
       {catalog && !query && scope === "enabled" && !scoped.length && <p>{t("skills.noEnabled")}</p>}
       {catalog?.directories.map(root => <DirectoryGroup defaults={defaults} key={root.path} root={root} enabledNames={catalog.enabledNames} filter={query} request={request} busy={busy} onlyEnabled={scope === "enabled"} />)}
     </div>

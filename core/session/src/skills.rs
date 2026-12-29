@@ -74,16 +74,23 @@ pub fn execute(
                 total,
             });
         }
-        SkillAction::Share { target_session_id } => {
+        SkillAction::Refresh => {
+            let (catalog, recovered) = library.refresh(&cwd)?;
+            return Ok(SkillResult::Refreshed { catalog, recovered });
+        }
+        SkillAction::Share {
+            target_session_id,
+            repair_stale,
+        } => {
             let target_cwd = cwd_for(&target_session_id)?;
             let target = store.skill_library(&target_session_id, locations)?;
-            let report = library.merge_into(&cwd, &target, &target_cwd)?;
+            let report = library.merge_into(&cwd, &target, &target_cwd, repair_stale)?;
             return Ok(SkillResult::Shared {
                 report,
                 target_session_id,
             });
         }
-        SkillAction::ShareGroup => {
+        SkillAction::ShareGroup { repair_stale } => {
             // Resolve every member before the first write so a failed lookup cannot
             // leave a partially merged group.
             let targets = group_sessions()?
@@ -95,11 +102,12 @@ pub fn execute(
                 .collect::<Result<Vec<_>, String>>()?;
             let mut report = SkillMerge::default();
             for (target, target_cwd) in &targets {
-                let merged = library.merge_into(&cwd, target, target_cwd)?;
+                let merged = library.merge_into(&cwd, target, target_cwd, repair_stale)?;
                 report.directories_added += merged.directories_added;
                 report.choices_added += merged.choices_added;
                 report.kept += merged.kept;
                 report.skipped += merged.skipped;
+                report.repaired += merged.repaired;
             }
             return Ok(SkillResult::SharedGroup {
                 report,

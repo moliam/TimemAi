@@ -311,6 +311,7 @@ pub(super) fn execute_browser_command_checked(
         );
     }
     let sensitive_result = command.result_is_sensitive();
+    let retains_result_event = command.retains_result_event();
     let direct_result = command.result_is_direct();
     let waits_for_core_acceptance = command.waits_for_core_acceptance();
     let mutation_lane = command.mutation_lane();
@@ -432,8 +433,14 @@ pub(super) fn execute_browser_command_checked(
                     state,
                     command_id,
                     CommandDedupState::Committed {
-                        serialized_event: direct_event.as_ref().and_then(durable_command_result),
-                        event: direct_event.clone().map(Box::new),
+                        serialized_event: direct_event
+                            .as_ref()
+                            .filter(|_| retains_result_event)
+                            .and_then(durable_command_result),
+                        event: direct_event
+                            .clone()
+                            .filter(|_| retains_result_event)
+                            .map(Box::new),
                     },
                 ) {
                     Ok(()) => BrowserCommandCompletion {

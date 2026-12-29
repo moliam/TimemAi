@@ -155,19 +155,37 @@ pub(super) fn handle(
     action: SkillAction,
 ) -> Result<Option<WireEvent>, String> {
     let request_id = request_id.ok_or("skill_request_id_required")?.to_string();
+    // A share writes another Session's saved selection through this lookup.
+    // The sender passed the frozen-member gate; each share target is held to
+    // the same admission the group share applies, so an archived member, a
+    // team awaiting its mapping or an unsupported team never has its
+    // selection written by a share (legacy target-wins and the explicit
+    // repair alike). Reads and an Agent's own changes keep the plain cwd.
+    let admits_share_targets = matches!(
+        action,
+        SkillAction::Share { .. } | SkillAction::ShareGroup { .. }
+    );
     let result = execute(
         &current_session_store(state)?,
         SkillLocations::from_env(),
         &session_id,
         action,
         |id| {
-            state
-                .sessions
-                .lock()
-                .map_err(|_| "session_store_poisoned")?
-                .get(id)
-                .map(|s| PathBuf::from(&s.current_dir))
-                .ok_or_else(|| "skill_target_invalid".into())
+            let cwd = {
+                let sessions = state
+                    .sessions
+                    .lock()
+                    .map_err(|_| "session_store_poisoned")?;
+                sessions
+                    .get(id)
+                    .map(|s| PathBuf::from(&s.current_dir))
+                    .ok_or_else(|| "skill_target_invalid".to_string())?
+            };
+            // Admission takes locks, so the session snapshot is released first.
+            if admits_share_targets && id != session_id {
+                super::teams::admission(state, id)?;
+            }
+            Ok(cwd)
         },
         |offset| targets(state, &session_id, offset),
         || group_sessions(state, &session_id),
@@ -176,6 +194,11 @@ pub(super) fn handle(
     // requester additionally gets the private merge report below.
     match &result {
         SkillResult::Changed => vec![session_id.clone()],
+        // Only a refresh that actually recovered something wrote the file;
+        // an empty `recovered` changed nothing and invalidates nobody.
+        SkillResult::Refreshed { recovered, .. } if !recovered.is_empty() => {
+            vec![session_id.clone()]
+        }
         SkillResult::Shared {
             target_session_id, ..
         } => vec![target_session_id.clone()],

@@ -27,9 +27,22 @@ pub enum SkillAction {
     },
     Share {
         target_session_id: String,
+        /// Explicit opt-in: also replace a stale enabled choice of the *same*
+        /// Skill in the target with this session's current reviewed version.
+        /// Absent on older clients, which keep target-wins.
+        #[serde(default)]
+        repair_stale: bool,
     },
     /// Merge this session's selection into every other Session of its group.
-    ShareGroup,
+    ShareGroup {
+        /// See [`SkillAction::Share::repair_stale`].
+        #[serde(default)]
+        repair_stale: bool,
+    },
+    /// Deliberate user re-authorization: re-validate every saved enabled choice
+    /// and recover the ones whose exact reviewed version is available again.
+    /// Never triggered by a scan, a reconnect or a Turn.
+    Refresh,
 }
 
 /// MEM defaults have no session, cwd, arbitrary path or sharing operations.
@@ -90,9 +103,51 @@ pub struct SkillCatalog {
     pub default_revision: Option<String>,
     pub directories: Vec<SkillDirectory>,
     /// Previously enabled files that changed, moved or became unavailable in this cwd.
+    /// Legacy shape, kept for older clients and `timem self skills`.
     pub inactive: Vec<String>,
+    /// Typed detail for every `inactive` name, in the same order, derived in
+    /// the same Core pass. Absent (not empty) when nothing is inactive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_details: Option<Vec<SkillInactive>>,
     /// Explicit off choices block same-name imports until the user forgets them.
     pub disabled: Vec<String>,
+}
+
+/// What can be said truthfully about one inactive choice. `Changed` carries
+/// the id a deliberate reload would pin; it is offered only for the same name
+/// at the exact saved root and lexical path. Nothing here authorises content.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillInactive {
+    pub name: String,
+    pub root: String,
+    pub path: String,
+    pub status: SkillInactiveStatus,
+    pub provenance: SkillProvenance,
+}
+
+/// Whether the current version at the saved root and path is proven to be
+/// the same source the user reviewed. `Proven`: the exact old id is back, or
+/// the recorded physical file is the one that changed — a refresh recovers
+/// it and a one-click reload is the same Skill. `Unproven`: nothing proves
+/// the source (legacy choice without provenance, or a retargeted link), so
+/// it is kept out of automatic recovery and of the shortcut; the user
+/// previews the exact current version and enables it explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillProvenance {
+    Proven,
+    Unproven,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SkillInactiveStatus {
+    /// A valid document is at the saved root and path under a new id.
+    Changed { current_id: String },
+    /// The saved file was read but its frontmatter was rejected.
+    Invalid,
+    /// Missing, unreadable, renamed, an ineligible link, or a different name.
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +163,10 @@ pub struct SkillMerge {
     pub choices_added: usize,
     pub kept: usize,
     pub skipped: usize,
+    /// Stale enabled choices of the same Skill replaced by an explicitly
+    /// requested repair. Additive: older clients simply omit it.
+    #[serde(default)]
+    pub repaired: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -136,6 +195,12 @@ pub enum SkillResult {
         total: usize,
     },
     Changed,
+    /// A refresh re-validated the saved selection. `catalog` is authoritative
+    /// post-save state; `recovered` names the choices that became usable again.
+    Refreshed {
+        catalog: SkillCatalog,
+        recovered: Vec<String>,
+    },
     AppliedAll {
         report: SkillApplyReport,
     },

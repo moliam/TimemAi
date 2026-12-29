@@ -8,7 +8,7 @@ use crate::{atomic_write_file, session_store::SessionStore};
 use document::{read_regular, MAX_DOCUMENT};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -43,6 +43,12 @@ struct Choice {
     path: PathBuf,
     id: String,
     enabled: bool,
+    /// Provenance of the reviewed version: the physical `SKILL.md` that was
+    /// read when this choice was pinned (directory links resolved). Absent on
+    /// choices saved before it existed; such a choice proves nothing about
+    /// its physical source and only ever recovers on its exact old id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved: Option<PathBuf>,
 }
 
 /// Resolve roots from the Host account, never from a browser or a session's cwd.
@@ -349,7 +355,7 @@ impl Settings {
     }
 
     fn toggle(&mut self, roots: &[scan::Root], id: &str, enabled: bool) -> Result<(), String> {
-        let (catalog, _) = self.scan(roots, None);
+        let (catalog, _, resolved) = self.scan(roots, None);
         for directory in catalog.directories {
             if let Some(entry) = directory.entries.into_iter().find(|e| e.id == id) {
                 if !enabled && !entry.enabled {
@@ -358,11 +364,15 @@ impl Settings {
                 if directory.scope == SkillScope::Builtin {
                     return Err("skill_builtin_managed".into());
                 }
+                let resolved_now = resolved.get(entry.id.as_str()).cloned();
                 let choice = Choice {
                     root: directory.path.into(),
                     path: entry.path.into(),
                     id: entry.id,
                     enabled,
+                    // Provenance of the reviewed version; an explicit off keeps
+                    // none, since nothing is being authorised.
+                    resolved: if enabled { resolved_now } else { None },
                 };
                 self.choices.insert(entry.name, choice);
                 self.render(roots)?;
@@ -370,6 +380,88 @@ impl Settings {
             }
         }
         Err("skill_stale".into())
+    }
+
+    /// Deliberate user re-authorization (never called from a scan, a reconnect
+    /// or a Turn). Re-validates every enabled choice and recovers only the
+    /// ones whose *proven* same source is available again:
+    /// - the exact old id is current again (byte-for-byte restoration), or
+    /// - the choice carries provenance and the same physical file is current.
+    ///
+    /// A choice without provenance whose bytes changed stays inactive: a
+    /// lexical match proves nothing about the physical source. Returns the
+    /// names that became usable again; the caller saves only if it is non-empty.
+    fn refresh(&mut self, roots: &[scan::Root]) -> Result<(SkillCatalog, Vec<String>), String> {
+        let (catalog, _, resolved) = self.scan(roots, None);
+        // Only a choice that is inactive (enabled, but its reviewed version
+        // is not the one rendered) is a recovery candidate. An already active
+        // choice is left byte-for-byte alone: a refresh on an unchanged
+        // selection recovers nothing and writes nothing.
+        let active: BTreeSet<(String, String, String)> = catalog
+            .directories
+            .iter()
+            .flat_map(|d| {
+                d.entries
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .map(move |e| (d.path.clone(), e.path.clone(), e.name.clone()))
+            })
+            .collect();
+        // The only candidate a saved choice may be re-pinned to: the entry at
+        // its exact saved (root, lexical path, name). Same-name entries and
+        // lexical aliases in one root never stand in for each other.
+        let current: BTreeMap<(String, String, String), String> = catalog
+            .directories
+            .iter()
+            .flat_map(|d| {
+                d.entries
+                    .iter()
+                    .map(move |e| (d.path.clone(), e.path.clone(), e.name.clone(), e.id.clone()))
+            })
+            .filter(|(_, _, _, id)| resolved.contains_key(id))
+            .map(|(root, path, name, id)| ((root, path, name), id))
+            .collect();
+        let mut recovered = Vec::new();
+        for (name, choice) in self.choices.iter_mut() {
+            if !choice.enabled
+                || builtin::is_reference(&choice.root, &choice.path)
+                || active.contains(&(
+                    choice.root.to_string_lossy().into_owned(),
+                    choice.path.to_string_lossy().into_owned(),
+                    name.clone(),
+                ))
+            {
+                continue;
+            }
+            let Some(id) = current.get(&(
+                choice.root.to_string_lossy().into_owned(),
+                choice.path.to_string_lossy().into_owned(),
+                name.clone(),
+            )) else {
+                continue;
+            };
+            // Same source, proven: the exact reviewed bytes are back, or the
+            // physical file recorded at pin time is the one that changed.
+            let same_source = choice.id == *id
+                || matches!(
+                    (&choice.resolved, resolved.get(id)),
+                    (Some(before), Some(now)) if before == now
+                );
+            if !same_source {
+                continue;
+            }
+            choice.id = id.clone();
+            choice.resolved = resolved.get(id).cloned();
+            recovered.push(name.clone());
+        }
+        if recovered.is_empty() {
+            // Nothing written: the scan that judged the selection is the
+            // authoritative catalog; no second discovery.
+            return Ok((catalog, recovered));
+        }
+        self.render(roots)?;
+        // Something changed: report the state the next scan will see.
+        Ok((self.scan(roots, None).0, recovered))
     }
 
     fn enabled_entries<'a>(
@@ -503,7 +595,7 @@ impl DefaultSkills {
     pub fn catalog(&self) -> Result<SkillCatalog, String> {
         let config = self.load()?;
         let revision = self.revision(&config)?;
-        let (mut catalog, _) = config.scan(&self.locations.roots(None, &[]), None);
+        let (mut catalog, _, _) = config.scan(&self.locations.roots(None, &[]), None);
         catalog.default_revision = Some(revision);
         Ok(catalog)
     }
@@ -685,6 +777,36 @@ impl SkillLibrary {
         config.save(&self.file)
     }
 
+    /// Deliberate user re-authorization. Read-only unless at least one choice
+    /// is actually recovered; returns the authoritative post-save catalog and
+    /// the recovered names (empty ⇒ nothing was written).
+    pub fn refresh(&self, cwd: &Path) -> Result<(SkillCatalog, Vec<String>), String> {
+        // Re-validate the *effective* selection, exactly what `catalog` and
+        // the prompt show: built-ins are a product rule, so the returned
+        // catalog is equivalent to an ordinary `catalog` scan under both a
+        // no-op and a recover. Built-ins never take part in recovery (their
+        // reference is skipped by `Settings::refresh`).
+        //
+        // The effective view shadows an ordinary choice whose name equals a
+        // built-in's, so it must never be what gets saved: only the entries
+        // the refresh actually recovered are merged back into the raw saved
+        // settings, and only those are written. Every untouched choice (an
+        // explicit off, a legacy row, a same-named ordinary row), every root
+        // and the file's other content stay exactly as they were.
+        let mut config = self.load()?;
+        let mut effective = self.defaults.effective(config.clone())?;
+        let (catalog, recovered) = effective.refresh(&self.roots(cwd, &effective))?;
+        if !recovered.is_empty() {
+            for name in &recovered {
+                if let Some(choice) = effective.choices.get(name) {
+                    config.choices.insert(name.clone(), choice.clone());
+                }
+            }
+            config.save(&self.file)?;
+        }
+        Ok((catalog, recovered))
+    }
+
     /// Target choices (including explicit off) win. A source project directory is
     /// carried as a fixed extra root, never reinterpreted relative to a different cwd.
     pub fn merge_into(
@@ -692,6 +814,7 @@ impl SkillLibrary {
         cwd: &Path,
         target: &Self,
         target_cwd: &Path,
+        repair_stale: bool,
     ) -> Result<SkillMerge, String> {
         if self.file == target.file {
             return Err("skill_target_invalid".into());
@@ -700,10 +823,13 @@ impl SkillLibrary {
         let mut dest = target.load()?;
         let mut report = SkillMerge::default();
         let source_roots = self.roots(cwd, &source);
-        let mut known = target
-            .roots(target_cwd, &dest)
-            .into_iter()
-            .map(|r| r.path)
+        // Repair eligibility is judged against the target's roots as they
+        // were BEFORE this share imports any directory: a newly imported
+        // project root must not make an otherwise stale target look current.
+        let roots_before_import = target.roots(target_cwd, &dest);
+        let mut known = roots_before_import
+            .iter()
+            .map(|r| r.path.clone())
             .collect::<Vec<_>>();
         for root in &source_roots {
             if matches!(root.scope, SkillScope::User | SkillScope::Builtin)
@@ -726,8 +852,49 @@ impl SkillLibrary {
         }
         let target_roots = target.roots(target_cwd, &dest);
         for (name, choice) in source.choices {
-            if dest.choices.contains_key(&name) {
-                report.kept += 1;
+            if let Some(existing) = dest.choices.get(&name) {
+                // Explicit opt-in only, and the ordinary target-wins path
+                // reads no document: the opt-in flag and the saved-record
+                // gates are decided first, so an absent or false flag never
+                // does repair-specific reads. Only then is the file system
+                // consulted. "Same source" is proven, not inferred from
+                // lexical equality: the target's saved provenance must be the
+                // physical file the source's current version resolves to
+                // right now (under both root sets), so a link retargeted to a
+                // different file is never repaired, even with identical bytes.
+                // A target without provenance is left unchanged for changed
+                // bytes. Explicit off, a current target, a different path, a
+                // builtin, and a non-current source are all left as they are,
+                // judged against the pre-import roots.
+                let repairable = repair_stale
+                    && existing.enabled
+                    && existing.root == choice.root
+                    && existing.path == choice.path
+                    && !builtin::is_reference(&existing.root, &existing.path)
+                    && existing.resolved.is_some()
+                    && choice.enabled
+                    && scan::selected(&roots_before_import, &name, existing).is_none()
+                    && match (
+                        scan::selected_resolved(&source_roots, &name, &choice),
+                        scan::selected_resolved(&roots_before_import, &name, &choice),
+                    ) {
+                        (Some((_, Some(there))), Some((_, Some(here)))) if there == here => {
+                            Some(here) == existing.resolved
+                        }
+                        _ => false,
+                    };
+                if !repairable {
+                    report.kept += 1;
+                    continue;
+                }
+                // The repair proved this physical origin on both sides; the
+                // target keeps that proof even when the source record itself
+                // is a pre-provenance one, so a later same-source edit is
+                // still recoverable by the target's own refresh.
+                let mut repaired = choice;
+                repaired.resolved = existing.resolved.clone();
+                dest.choices.insert(name, repaired);
+                report.repaired += 1;
                 continue;
             }
             if scan::selected(&source_roots, &name, &choice).is_none()
@@ -739,7 +906,7 @@ impl SkillLibrary {
             dest.choices.insert(name, choice);
             report.choices_added += 1;
         }
-        if report.directories_added + report.choices_added > 0 {
+        if report.directories_added + report.choices_added + report.repaired > 0 {
             target.render(target_cwd, &dest)?;
             dest.save(&target.file)?;
         }
@@ -773,7 +940,7 @@ impl SkillLibrary {
     /// entries are hidden, never user/project choices.
     pub fn self_catalog(&self, cwd: &Path) -> Result<SkillCatalog, String> {
         let config = self.defaults.effective(self.load()?)?;
-        let (mut catalog, _) = config.scan(&self.roots(cwd, &config), None);
+        let (mut catalog, _, _) = config.scan(&self.roots(cwd, &config), None);
         catalog
             .directories
             .retain(|directory| directory.scope != SkillScope::Builtin);

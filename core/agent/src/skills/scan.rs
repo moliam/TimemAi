@@ -2,11 +2,14 @@ use super::{
     builtin, document, read_regular, valid_path, Choice, Settings, SkillLocations, MAX_DOCUMENT,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path, PathBuf},
 };
-use timem_ui_contract::skills::{SkillCatalog, SkillDirectory, SkillEntry, SkillScope};
+use timem_ui_contract::skills::{
+    SkillCatalog, SkillDirectory, SkillEntry, SkillInactive, SkillInactiveStatus, SkillProvenance,
+    SkillScope,
+};
 
 const MAX_CHILDREN: usize = 512;
 const MAX_FILES: usize = 512;
@@ -39,7 +42,10 @@ impl Root {
             })
     }
 
-    fn read(&self, path: &Path) -> Option<(SkillEntry, String)> {
+    /// Every eligibility rule for a candidate: lexical shape, depth, and the
+    /// scope's containment after resolving directory links. The only place
+    /// these rules live; `read` and `classify` both go through it.
+    fn locate(&self, path: &Path) -> Option<PathBuf> {
         let parts: Vec<Component> = path.strip_prefix(&self.path).ok()?.components().collect();
         if *parts.last()? != Component::Normal("SKILL.md".as_ref()) || !valid_path(path) {
             return None;
@@ -63,7 +69,11 @@ impl Root {
         if self.scope != SkillScope::User && !folder.starts_with(self.path.canonicalize().ok()?) {
             return None;
         }
-        let file = folder.join("SKILL.md");
+        Some(folder.join("SKILL.md"))
+    }
+
+    fn read(&self, path: &Path) -> Option<(SkillEntry, String, PathBuf)> {
+        let file = self.locate(path)?;
         let text = read_regular(&file, MAX_DOCUMENT).ok()?;
         let (name, description) = document::header(&text)?;
         let path = path.to_str()?.to_string();
@@ -77,22 +87,56 @@ impl Root {
                 enabled: false,
             },
             text,
+            file,
         ))
+    }
+
+    /// The same eligibility and the same checked read, classified instead of
+    /// elided. `Invalid` only when a located regular file was read and the
+    /// header parser rejected it; anything else stays `Unavailable` and makes
+    /// no claim. Never follows a link `locate` refuses.
+    fn classify(&self, path: &Path) -> ReadStatus {
+        let Some(file) = self.locate(path) else {
+            return ReadStatus::Unavailable;
+        };
+        match read_regular(&file, MAX_DOCUMENT) {
+            Ok(text) => match document::header(&text) {
+                Some(_) => ReadStatus::Valid,
+                None => ReadStatus::Invalid,
+            },
+            Err(_) => ReadStatus::Unavailable,
+        }
     }
 }
 
+pub(super) enum ReadStatus {
+    Valid,
+    Invalid,
+    Unavailable,
+}
+
 pub(super) fn selected(roots: &[Root], name: &str, choice: &Choice) -> Option<SkillEntry> {
+    selected_resolved(roots, name, choice).map(|(entry, _)| entry)
+}
+
+/// The current entry a choice still resolves to, with the physical file it
+/// was read from. Builtin references have no physical file and no provenance.
+pub(super) fn selected_resolved(
+    roots: &[Root],
+    name: &str,
+    choice: &Choice,
+) -> Option<(SkillEntry, Option<PathBuf>)> {
     if builtin::is_reference(&choice.root, &choice.path)
         && roots.iter().any(|r| r.scope == SkillScope::Builtin)
     {
         let entry = builtin::entry(choice.path.to_str()?);
-        return (entry.id == choice.id && entry.name == name).then_some(entry);
+        return (entry.id == choice.id && entry.name == name).then_some((entry, None));
     }
     let root = roots
         .iter()
         .find(|r| r.path == choice.root && r.available())?;
-    let (entry, _) = root.read(&choice.path)?;
-    (entry.id == choice.id && entry.name == name).then_some(entry)
+    let (entry, _, physical) = root.read(&choice.path)?;
+    (entry.id == choice.id && entry.name == name).then_some((entry, Some(physical)))
 }
 
 impl SkillLocations {
@@ -213,10 +257,17 @@ impl Settings {
         &self,
         roots: &[Root],
         preview_id: Option<&str>,
-    ) -> (SkillCatalog, Option<(String, String)>) {
+    ) -> (
+        SkillCatalog,
+        Option<(String, String)>,
+        BTreeMap<String, PathBuf>,
+    ) {
         let mut directories = Vec::new();
         let mut preview = None;
         let mut active = BTreeSet::new();
+        let mut resolved = BTreeMap::new();
+        let mut selected_status: BTreeMap<(PathBuf, PathBuf), ReadStatus> = BTreeMap::new();
+        let mut current_at: BTreeMap<(PathBuf, PathBuf), SkillEntry> = BTreeMap::new();
         let mut files = 0;
         let mut bytes = 0;
         for root in roots {
@@ -342,7 +393,15 @@ impl Settings {
                         continue;
                     }
                 }
-                let Some((mut entry, text)) = root.read(&path) else {
+                let Some((mut entry, text, physical)) = root.read(&path) else {
+                    // A selected path that no longer reads is classified once
+                    // here, from the same eligibility `locate` enforces, and
+                    // reused below for its inactive row: no second read.
+                    if let Some(status) =
+                        selected_paths.contains(&path).then(|| root.classify(&path))
+                    {
+                        selected_status.insert((root.path.clone(), path), status);
+                    }
                     directory.skipped += 1;
                     continue;
                 };
@@ -356,22 +415,75 @@ impl Settings {
                 if Some(entry.id.as_str()) == preview_id {
                     preview = Some((entry.path.clone(), text));
                 }
+                resolved.insert(entry.id.clone(), physical);
+                if selected_paths.contains(&path) {
+                    current_at.insert((root.path.clone(), path.clone()), entry.clone());
+                }
                 directory.entries.push(entry);
             }
             directories.push(directory);
         }
-        let inactive = self
+        let mut inactive = Vec::new();
+        let mut inactive_details = Vec::new();
+        for (name, choice) in self
             .choices
             .iter()
             .filter(|(n, c)| c.enabled && !active.contains(*n))
-            .map(|(n, _)| n.clone())
-            .collect();
+        {
+            inactive.push(name.clone());
+            // One pass, same Core status as the legacy list: the typed detail
+            // only names what can be acted on, and never claims more.
+            // Reuse what the scan already observed for this selected path:
+            // a valid read put its entry in `current_at`; a failed read was
+            // classified once. Nothing is read a second time.
+            let root = roots.iter().find(|r| r.path == choice.root);
+            let status = match root {
+                None => SkillInactiveStatus::Unavailable,
+                Some(root) if !root.available() => SkillInactiveStatus::Unavailable,
+                Some(root) => match current_at.get(&(root.path.clone(), choice.path.clone())) {
+                    Some(entry) if entry.name == *name => SkillInactiveStatus::Changed {
+                        current_id: entry.id.clone(),
+                    },
+                    Some(_) => SkillInactiveStatus::Unavailable,
+                    None => match selected_status.get(&(root.path.clone(), choice.path.clone())) {
+                        Some(ReadStatus::Invalid) => SkillInactiveStatus::Invalid,
+                        _ => SkillInactiveStatus::Unavailable,
+                    },
+                },
+            };
+            // A refresh can only recover what it can prove: the exact old
+            // id is current again, or the choice recorded where it was read
+            // from and that same physical file is the current version.
+            let provenance = match (&status, &choice.resolved) {
+                (SkillInactiveStatus::Changed { current_id }, _) => {
+                    if current_id == &choice.id
+                        || resolved
+                            .get(current_id)
+                            .zip(choice.resolved.as_ref())
+                            .is_some_and(|(now, before)| now == before)
+                    {
+                        SkillProvenance::Proven
+                    } else {
+                        SkillProvenance::Unproven
+                    }
+                }
+                _ => SkillProvenance::Unproven,
+            };
+            inactive_details.push(SkillInactive {
+                name: name.clone(),
+                root: choice.root.to_string_lossy().into_owned(),
+                path: choice.path.to_string_lossy().into_owned(),
+                status,
+                provenance,
+            });
+        }
         (
             SkillCatalog {
                 follows_defaults: false,
                 default_revision: None,
                 directories,
                 inactive,
+                inactive_details: (!inactive_details.is_empty()).then_some(inactive_details),
                 disabled: self
                     .choices
                     .iter()
@@ -380,6 +492,7 @@ impl Settings {
                     .collect(),
             },
             preview,
+            resolved,
         )
     }
 }

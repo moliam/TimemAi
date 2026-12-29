@@ -2242,6 +2242,11 @@ struct ServerInfo {
     version: String,
     protocol_version: u8,
     supports_skill_count: bool,
+    /// The Host accepts the deliberate `skills.refresh` re-authorization.
+    supports_skill_refresh: bool,
+    /// The Host honours `repair_stale` on share/share_group. Older Hosts
+    /// ignore the flag and keep target-wins, so clients must not offer it.
+    supports_skill_share_repair: bool,
     supports_session_system_prompt: bool,
     supports_default_skills: bool,
     supports_session_create_endpoint: bool,
@@ -3708,8 +3713,9 @@ impl ClientCommand {
                 | SkillAction::RemoveDirectory { .. }
                 | SkillAction::Toggle { .. }
                 | SkillAction::Forget { .. }
+                | SkillAction::Refresh
                 | SkillAction::Share { .. }
-                | SkillAction::ShareGroup => session(session_id),
+                | SkillAction::ShareGroup { .. } => session(session_id),
             },
             // A favorite is the user's library entry pointing at a turn;
             // it does not change the frozen Session's data.
@@ -3774,7 +3780,7 @@ impl ClientCommand {
         match self {
             Self::DefaultSkills { .. }
             | Self::Skills {
-                action: SkillAction::Share { .. } | SkillAction::ShareGroup,
+                action: SkillAction::Share { .. } | SkillAction::ShareGroup { .. },
                 ..
             } => Some("global".to_string()),
             Self::Skills { session_id, .. } => Some(format!("session:{session_id}")),
@@ -3893,7 +3899,7 @@ impl ClientCommand {
             self,
             Self::DefaultSkills { .. }
                 | Self::Skills {
-                    action: SkillAction::Share { .. } | SkillAction::ShareGroup,
+                    action: SkillAction::Share { .. } | SkillAction::ShareGroup { .. },
                     ..
                 }
                 | Self::RuntimeUpdate { .. }
@@ -3952,6 +3958,23 @@ impl ClientCommand {
                 | Self::McpServerSecretsReveal { .. }
                 | Self::ModelEndpointSecretReveal { .. }
                 | Self::ModelEndpointShareExport { .. }
+        )
+    }
+
+    /// Whether a completed command's result event may stay in the same-id
+    /// replay cache. A mutation keeps its correlation record (a re-sent id is
+    /// acked, never executed twice), but a `refresh` returns the same local
+    /// Skill catalog as the read-only scan, which is sensitive and never
+    /// kept. So its record is ack-only: the requester got the catalog live,
+    /// a reconnected client runs an ordinary scan instead of being replayed
+    /// one. Everything else keeps today's behaviour.
+    fn retains_result_event(&self) -> bool {
+        !matches!(
+            self,
+            Self::Skills {
+                action: SkillAction::Refresh,
+                ..
+            }
         )
     }
 
@@ -27129,6 +27152,8 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
             supports_skill_count: true,
+            supports_skill_refresh: true,
+            supports_skill_share_repair: true,
             supports_session_system_prompt: true,
             supports_default_skills: true,
             supports_session_create_endpoint: true,

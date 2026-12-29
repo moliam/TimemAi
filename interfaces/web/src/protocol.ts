@@ -898,6 +898,8 @@ export type Snapshot = {
     version: string;
     protocol_version: number;
     supports_skill_count?: boolean;
+    supports_skill_refresh?: boolean;
+    supports_skill_share_repair?: boolean;
     supports_session_system_prompt?: boolean;
     supports_default_skills?: boolean;
     supports_session_create_endpoint?: boolean;
@@ -985,8 +987,9 @@ export type SkillAction =
   | { op: "toggle"; id: string; enabled: boolean }
   | { op: "forget"; name: string }
   | { op: "targets"; offset: number }
-  | { op: "share"; target_session_id: string }
-  | { op: "share_group" };
+  | { op: "share"; target_session_id: string; repair_stale?: boolean }
+  | { op: "share_group"; repair_stale?: boolean }
+  | { op: "refresh" };
 
 export type DefaultSkillAction =
   | Extract<SkillAction, { op: "scan" | "content" | "toggle" | "forget" }>
@@ -999,7 +1002,17 @@ export type SkillDirectory = {
   path: string; scope: "project" | "user" | "custom" | "builtin"; entries: SkillEntry[];
   skipped: number; limited: boolean; unavailable: boolean;
 };
-export type SkillCatalog = { follows_defaults?: boolean; default_revision?: string; directories: SkillDirectory[]; inactive: string[]; disabled: string[] };
+export type SkillInactiveStatus =
+  | { kind: "changed"; current_id: string }
+  | { kind: "invalid" }
+  | { kind: "unavailable" };
+export type SkillProvenance = "proven" | "unproven";
+export type SkillInactive = { name: string; root: string; path: string; status: SkillInactiveStatus; provenance: SkillProvenance };
+export type SkillCatalog = {
+  follows_defaults?: boolean; default_revision?: string; directories: SkillDirectory[]; inactive: string[];
+  inactive_details?: SkillInactive[]; disabled: string[];
+};
+export type SkillMergeReport = { directories_added: number; choices_added: number; kept: number; skipped: number; repaired?: number };
 export type SkillResult =
   | { kind: "applied_all"; report: { updated: number; unchanged: number; failed: number } }
   | { kind: "enabled_count"; count: number }
@@ -1007,11 +1020,10 @@ export type SkillResult =
   | { kind: "content"; path: string; text: string }
   | { kind: "targets"; offset: number; total: number;
       targets: { session_id: string; display_name: string; question: string }[] }
-  | { kind: "shared"; target_session_id: string;
-      report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
-  | { kind: "shared_group"; target_sessions: number;
-      report: { directories_added: number; choices_added: number; kept: number; skipped: number } }
-  | { kind: "changed" };
+  | { kind: "shared"; target_session_id: string; report: SkillMergeReport }
+  | { kind: "shared_group"; target_sessions: number; report: SkillMergeReport }
+  | { kind: "changed" }
+  | { kind: "refreshed"; catalog: SkillCatalog; recovered: string[] };
 
 export type WireEvent =
   | { type: "session_system_prompt_result"; session_id: string; request_id: string; text: string }

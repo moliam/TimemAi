@@ -35573,6 +35573,7 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
         session_id: "session_a".into(),
         action: SkillAction::Share {
             target_session_id: "missing".into(),
+            repair_stale: false,
         },
     };
     assert!(share.uses_global_mutation_barrier());
@@ -35664,7 +35665,7 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
             Some("alone"),
             ClientCommand::Skills {
                 session_id: alone.clone(),
-                action: SkillAction::ShareGroup,
+                action: SkillAction::ShareGroup { repair_stale: false },
             }
         )
         .unwrap(),
@@ -35684,7 +35685,9 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
     // only the peer is asked to refresh its selection.
     let share_group = || ClientCommand::Skills {
         session_id: admin.clone(),
-        action: SkillAction::ShareGroup,
+        action: SkillAction::ShareGroup {
+            repair_stale: false,
+        },
     };
     assert!(share_group().uses_global_mutation_barrier());
     assert!(matches!(
@@ -35723,6 +35726,177 @@ fn skill_share_group_merges_into_every_group_peer_once_and_leaves_others_alone()
             ..
         }) if report.directories_added == 0 && report.choices_added == 0
     ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A `refresh` is a mutation: its same-id record stays, so a re-sent id is
+/// acked and never executes twice. But it returns the same local catalog as
+/// the sensitive scan, so nothing of that result is kept for replay: the
+/// requester got it live, a reconnected client runs an ordinary scan.
+#[test]
+fn skill_refresh_keeps_only_an_ack_for_a_resent_id_and_never_replays_its_catalog() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let command_id = "refresh_once";
+    let refresh = || ClientCommand::Skills {
+        session_id: session_id.to_string(),
+        action: SkillAction::Refresh,
+    };
+    assert!(
+        !refresh().result_is_sensitive(),
+        "a refresh is a mutation, not a read"
+    );
+    assert!(refresh().result_is_direct());
+    assert!(!refresh().retains_result_event());
+    assert!(reserve_command_dedup(&state, command_id).unwrap().is_none());
+    let completion = execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some(command_id.to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: refresh(),
+        },
+    );
+    // The requester still receives the authoritative post-refresh catalog.
+    assert!(matches!(
+        completion.event,
+        Some(WireEvent::SkillResult {
+            result: SkillResult::Refreshed { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        completion.ack,
+        Some(WireEvent::CommandAck {
+            status: CommandAckStatus::Committed,
+            ..
+        })
+    ));
+    // A re-sent id is answered from the record with the ack only.
+    assert!(matches!(
+        reserve_command_dedup(&state, command_id).unwrap(),
+        Some(CommandDedupState::Committed {
+            event: None,
+            serialized_event: None
+        })
+    ));
+    // The sensitive scan never keeps a record at all: it re-executes fresh.
+    let scan_id = "scan_once";
+    assert!(reserve_command_dedup(&state, scan_id).unwrap().is_none());
+    execute_browser_command(
+        &state,
+        TEST_PORT,
+        BrowserCommand {
+            command_id: Some(scan_id.to_string()),
+            accepted_mem_epoch: 1,
+            accepted_lane: None,
+            accepted_at_ms: now_ms(),
+            performance_sent_at_ms: None,
+            command: ClientCommand::Skills {
+                session_id: session_id.to_string(),
+                action: SkillAction::Scan,
+            },
+        },
+    );
+    assert!(reserve_command_dedup(&state, scan_id).unwrap().is_none());
+}
+
+/// A single share writes the target's saved selection. The sender passed the
+/// frozen-member gate; the target is held to the same admission as a group
+/// share: an archived member is refused with the Host's reason before any
+/// write, for the legacy target-wins merge and the explicit repair alike.
+#[test]
+fn skill_share_refuses_an_archived_target_before_writing_and_leaves_other_targets_alone() {
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_web_skill_share_admission"));
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|name| root.join(name)).collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir.join("custom").join("from-a")).unwrap();
+        std::fs::write(
+            dir.join("custom").join("from-a").join("SKILL.md"),
+            "---\nname: from-a\ndescription: shared\n---\n",
+        )
+        .unwrap();
+    }
+    let (group_id, admin) = routing_team_create(&state, "Timem dev", members_with(1));
+    let worker = new_member_of(&state, &group_id).session_id;
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(
+            "session_c".to_string(),
+            test_web_session("session_c", 2, "Agent 2".to_string()),
+        );
+        for (session_id, dir) in [
+            (&admin, &dirs[0]),
+            (&worker, &dirs[1]),
+            (&"session_c".to_string(), &dirs[2]),
+        ] {
+            sessions.get_mut(session_id).unwrap().current_dir = dir.display().to_string();
+        }
+    }
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("add"),
+        ClientCommand::Skills {
+            session_id: admin.clone(),
+            action: SkillAction::AddDirectory {
+                path: "custom".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(skill_catalog_paths(&state, &admin), ["from-a"]);
+    let share = |target: &str, repair_stale: bool| ClientCommand::Skills {
+        session_id: admin.clone(),
+        action: SkillAction::Share {
+            target_session_id: target.to_string(),
+            repair_stale,
+        },
+    };
+    // An eligible target outside the team (independent Session) is still written.
+    assert!(matches!(
+        handle_command_with_id(&state, TEST_PORT, Some("alone"), share("session_c", false))
+            .unwrap(),
+        Some(WireEvent::SkillResult {
+            result: SkillResult::Shared { report, .. },
+            ..
+        }) if report.directories_added == 1
+    ));
+    assert_eq!(skill_catalog_paths(&state, "session_c"), ["from-a"]);
+
+    // The peer is archived: every single share to it is refused with the
+    // Host's reason and its selection is left exactly as it was.
+    let target_before = skill_catalog_paths(&state, &worker);
+    handle_command_with_id(
+        &state,
+        TEST_PORT,
+        Some("archive"),
+        ClientCommand::SessionGroupMemberUpdate {
+            group_id: group_id.clone(),
+            add: Default::default(),
+            remove: vec![worker.clone()],
+            roles: None,
+        },
+    )
+    .unwrap();
+    for repair_stale in [false, true] {
+        assert_eq!(
+            handle_command_with_id(
+                &state,
+                TEST_PORT,
+                Some("refused"),
+                share(&worker, repair_stale)
+            )
+            .unwrap_err(),
+            "session_archived"
+        );
+    }
+    assert_eq!(skill_catalog_paths(&state, &worker), target_before);
     let _ = std::fs::remove_dir_all(root);
 }
 

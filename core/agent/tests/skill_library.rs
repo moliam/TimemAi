@@ -63,8 +63,11 @@ impl Fixture {
         // `\\?\` path through TIMEM_RESOURCES_DIR or the skill settings file.
         Self(canonical(&path))
     }
-    fn library(&self, id: &str) -> SkillLibrary {
+    fn store(&self) -> SessionStore {
         SessionStore::new(self.0.join("mem"))
+    }
+    fn library(&self, id: &str) -> SkillLibrary {
+        self.store()
             .skill_library(id, Some(self.0.join("home")))
             .unwrap()
     }
@@ -167,14 +170,14 @@ fn skill_share_is_idempotent_across_cwds_and_preserves_target_off() {
         }
     }
     assert_eq!(target.catalog(&b).unwrap().disabled, ["common"]);
-    assert!(source.merge_into(&a, &source, &a).is_err());
-    let first = source.merge_into(&a, &target, &b).unwrap();
+    assert!(source.merge_into(&a, &source, &a, false).is_err());
+    let first = source.merge_into(&a, &target, &b, false).unwrap();
     assert_eq!(
         (first.directories_added, first.choices_added, first.kept),
         (2, 2, 1)
     );
     assert_eq!(enabled(&target, &b), ["original", "from-a", "extra"]);
-    let repeat = source.merge_into(&a, &target, &b).unwrap();
+    let repeat = source.merge_into(&a, &target, &b, false).unwrap();
     assert_eq!(
         (repeat.directories_added, repeat.choices_added, repeat.kept),
         (0, 0, 3)
@@ -268,7 +271,7 @@ fn skill_changes_follow_turn_boundaries_and_require_review_of_changed_files() {
     check_first(&prompt(core.begin_turn("first task", None)));
     assert_eq!(
         source
-            .merge_into(&source_cwd, &target, &target_cwd)
+            .merge_into(&source_cwd, &target, &target_cwd, false)
             .unwrap()
             .choices_added,
         1
@@ -879,7 +882,7 @@ fn bundled_skills_are_always_on_and_ignore_every_saved_opt_out() {
     assert_eq!(report.unchanged, 1);
     assert_eq!(
         original
-            .merge_into(&f.0, &fresh, &f.0)
+            .merge_into(&f.0, &fresh, &f.0, false)
             .unwrap()
             .choices_added,
         0
@@ -1639,4 +1642,1031 @@ fn the_aboutme_index_lists_every_on_demand_guide_under_its_skill_row() {
         !skills.contains("timem_diagram/guides/"),
         "another skill never lists a guide: {skills}"
     );
+}
+
+// --- Deliberate refresh (re-authorization) and opt-in stale share repair ---
+
+/// `(kind, current_id)` of the typed inactive detail for `name`.
+fn inactive_detail(
+    lib: &SkillLibrary,
+    cwd: &Path,
+    name: &str,
+) -> Option<(&'static str, Option<String>)> {
+    lib.catalog(cwd)
+        .unwrap()
+        .inactive_details
+        .unwrap_or_default()
+        .into_iter()
+        .find(|d| d.name == name)
+        .map(|d| match d.status {
+            timem_ui_contract::skills::SkillInactiveStatus::Changed { current_id } => {
+                ("changed", Some(current_id))
+            }
+            timem_ui_contract::skills::SkillInactiveStatus::Invalid => ("invalid", None),
+            timem_ui_contract::skills::SkillInactiveStatus::Unavailable => ("unavailable", None),
+        })
+}
+
+/// The saved choice as persisted: `(id, enabled, resolved)`.
+fn read_choice(store: &SessionStore, id: &str, name: &str) -> (String, bool, Option<PathBuf>) {
+    let text =
+        fs::read_to_string(store.root().join("sessions").join(id).join("skills.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let c = &v["choices"][name];
+    (
+        c["id"].as_str().unwrap().to_owned(),
+        c["enabled"].as_bool().unwrap(),
+        c.get("resolved")
+            .and_then(|r| r.as_str())
+            .map(PathBuf::from),
+    )
+}
+
+fn write_choices_without_provenance(store: &SessionStore, id: &str, names: &[&str]) {
+    let file = store.root().join("sessions").join(id).join("skills.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    for name in names {
+        v["choices"][name]
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved");
+    }
+    fs::write(file, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+/// A library whose Host bundles the built-ins: the Agent panel badge and
+/// the "always on" rows come from the effective view, so `refresh` must hand
+/// back exactly the catalog an ordinary `catalog` scan shows.
+fn bundled_library(f: &Fixture, id: &str) -> (SkillLibrary, PathBuf) {
+    use agent_core::skills::SkillLocations;
+    let locations = SkillLocations::from(None).with_builtin_skills();
+    let store = f.store();
+    let library = store.skill_library(id, locations).unwrap();
+    let file = store
+        .metadata_path_for_session(id)
+        .with_file_name("skills.json");
+    (library, file)
+}
+
+fn builtin_rows(catalog: &timem_ui_contract::skills::SkillCatalog) -> Vec<(String, bool)> {
+    use timem_ui_contract::skills::SkillScope;
+    catalog
+        .directories
+        .iter()
+        .filter(|d| d.scope == SkillScope::Builtin)
+        .flat_map(|d| d.entries.iter())
+        .map(|e| (e.name.clone(), e.enabled))
+        .collect()
+}
+
+#[test]
+fn refresh_no_op_with_builtins_returns_the_effective_catalog_and_writes_nothing() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    f.write("proj/.agents/skills/demo", "demo");
+    let (lib, file) = bundled_library(&f, "a");
+    let ordinary = lib.catalog(&cwd).unwrap();
+    let demo = ordinary
+        .directories
+        .iter()
+        .flat_map(|d| d.entries.iter())
+        .find(|e| e.name == "demo")
+        .unwrap()
+        .id
+        .clone();
+    lib.toggle(&cwd, &demo, true).unwrap();
+    let before = fs::read(&file).unwrap();
+
+    // Nothing changed on disk: a no-op refresh is read-only and its catalog
+    // is the effective one — built-ins stay on exactly as `catalog` shows.
+    let (refreshed, recovered) = lib.refresh(&cwd).unwrap();
+    assert!(recovered.is_empty(), "nothing to recover");
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        before,
+        "a no-op refresh writes nothing"
+    );
+    let builtins = builtin_rows(&refreshed);
+    assert_eq!(builtins.len(), 2, "both built-ins are listed");
+    assert!(
+        builtins.iter().all(|(_, enabled)| *enabled),
+        "built-ins stay on"
+    );
+    let ordinary_after = lib.catalog(&cwd).unwrap();
+    assert_eq!(
+        serde_json::to_value(&refreshed).unwrap(),
+        serde_json::to_value(&ordinary_after).unwrap(),
+        "a no-op refresh returns exactly the ordinary effective catalog"
+    );
+}
+
+#[test]
+fn refresh_recover_with_builtins_keeps_the_effective_view_and_writes_only_user_choices() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let demo_file = f.write("proj/.agents/skills/demo", "demo");
+    let (lib, file) = bundled_library(&f, "a");
+    let v1 = lib
+        .catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "demo")
+        .unwrap()
+        .id;
+    lib.toggle(&cwd, &v1, true).unwrap();
+    fs::write(
+        &demo_file,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    let stale = lib.catalog(&cwd).unwrap();
+    assert_eq!(stale.inactive, vec!["demo".to_string()]);
+
+    let (refreshed, recovered) = lib.refresh(&cwd).unwrap();
+    assert_eq!(recovered, vec!["demo".to_string()]);
+    let builtins = builtin_rows(&refreshed);
+    assert_eq!(builtins.len(), 2);
+    assert!(builtins.iter().all(|(_, enabled)| *enabled));
+    assert!(refreshed.inactive.is_empty());
+    let ordinary_after = lib.catalog(&cwd).unwrap();
+    assert_eq!(
+        serde_json::to_value(&refreshed).unwrap(),
+        serde_json::to_value(&ordinary_after).unwrap(),
+        "a recovering refresh returns exactly the ordinary effective catalog"
+    );
+    // Only the recovered independent choice reached the file; the built-ins
+    // are applied at read time and are never written as choices.
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let choices = saved["choices"].as_object().unwrap();
+    assert_eq!(
+        choices.len(),
+        1,
+        "only the user choice is persisted: {saved}"
+    );
+    assert_eq!(
+        choices["demo"]["id"],
+        current_demo_id(&lib, &cwd),
+        "pinned to the current version"
+    );
+    assert!(choices.values().all(|c| c["root"] != "timem://skills"));
+}
+
+/// A library with the given public locations over this fixture's store.
+fn library_at(
+    f: &Fixture,
+    id: &str,
+    locations: agent_core::skills::SkillLocations,
+) -> (SkillLibrary, PathBuf) {
+    let store = f.store();
+    let library = store.skill_library(id, locations).unwrap();
+    let file = store
+        .metadata_path_for_session(id)
+        .with_file_name("skills.json");
+    (library, file)
+}
+
+/// The historical, supported upgrade path: an Agent whose Host bundled no
+/// Skills recorded an ordinary `timem-aboutme` exact-ID choice on, then off
+/// (both legal then). The same store is reopened with bundled Skills on (the
+/// former system-off → always-on upgrade): the built-in shadows that name,
+/// the explicit `false` row stays on disk as the per-Agent loader keeps it.
+/// `recover_an_unrelated_ordinary_skill_writing_only_its_pin` recovers an
+/// independent Skill and must change nothing else in the file.
+fn historical_off_choice_named_like_a_builtin(
+    f: &Fixture,
+) -> (SkillLibrary, PathBuf, PathBuf, PathBuf) {
+    use agent_core::skills::SkillLocations;
+    let cwd = f.0.join("proj");
+    let demo_file = f.write("proj/.agents/skills/demo", "demo");
+    // A real custom root with an ordinary file that happens to carry a
+    // built-in's name.
+    let custom = f.0.join("custom-roots");
+    let shadow_dir = custom.join("timem-aboutme");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    fs::write(
+        shadow_dir.join("SKILL.md"),
+        "---\nname: 'timem-aboutme'\ndescription: 'local copy'\n---\nLocal\n",
+    )
+    .unwrap();
+    // Before the upgrade: no bundled Skills, so the name is an ordinary Skill.
+    let (before, _) = library_at(f, "a", SkillLocations::from(Some(f.0.join("home"))));
+    before
+        .add_directory(&cwd, custom.to_str().unwrap())
+        .unwrap();
+    let aboutme = before
+        .catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "timem-aboutme")
+        .unwrap();
+    before.toggle(&cwd, &aboutme.id, true).unwrap();
+    before.toggle(&cwd, &aboutme.id, false).unwrap();
+    // After the upgrade: bundled Skills on.
+    let (after, file) = library_at(
+        f,
+        "a",
+        SkillLocations::from(Some(f.0.join("home"))).with_builtin_skills(),
+    );
+    let catalog = after.catalog(&cwd).unwrap();
+    // Exactly one row is enabled for that name and it is the built-in; the
+    // ordinary same-named row may be discovered but is never the selection.
+    let enabled: Vec<_> = catalog
+        .directories
+        .iter()
+        .filter(|d| {
+            d.entries
+                .iter()
+                .any(|e| e.name == "timem-aboutme" && e.enabled)
+        })
+        .collect();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(
+        enabled[0].path, "timem://skills",
+        "the enabled row is the built-in"
+    );
+    let v1 = current_demo_id(&after, &cwd);
+    after.toggle(&cwd, &v1, true).unwrap();
+    (after, file, demo_file, custom)
+}
+
+#[test]
+fn recover_an_unrelated_ordinary_skill_writing_only_its_pin() {
+    use agent_core::skills::SkillLocations;
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let (lib, file, demo_file, custom) = historical_off_choice_named_like_a_builtin(&f);
+    let before_bytes = fs::read(&file).unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&before_bytes).unwrap();
+    // The supported read path really carries the collision.
+    assert_eq!(before["choices"]["timem-aboutme"]["enabled"], false);
+    assert_eq!(
+        before["custom"].as_array().unwrap(),
+        &[serde_json::json!(custom.to_string_lossy())]
+    );
+    // Ordinary path: no-op refresh writes nothing (bytes identical).
+    let (no_op, recovered) = lib.refresh(&cwd).unwrap();
+    assert!(recovered.is_empty());
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        before_bytes,
+        "no-op writes nothing"
+    );
+    assert_eq!(
+        serde_json::to_value(&no_op).unwrap(),
+        serde_json::to_value(lib.catalog(&cwd).unwrap()).unwrap()
+    );
+
+    // Recover the independent ordinary Skill.
+    fs::write(
+        &demo_file,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    assert_eq!(
+        lib.catalog(&cwd).unwrap().inactive,
+        vec!["demo".to_string()]
+    );
+    let (refreshed, recovered) = lib.refresh(&cwd).unwrap();
+    assert_eq!(recovered, vec!["demo".to_string()]);
+    assert!(refreshed.inactive.is_empty());
+    assert_eq!(
+        serde_json::to_value(&refreshed).unwrap(),
+        serde_json::to_value(lib.catalog(&cwd).unwrap()).unwrap(),
+        "the reply is the effective catalog"
+    );
+
+    // Full parsed settings: only demo's reviewed pin (id + provenance) changed.
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut expected = before.clone();
+    expected["choices"]["demo"]["id"] = serde_json::json!(current_demo_id(&lib, &cwd));
+    expected["choices"]["demo"]["resolved"] =
+        serde_json::json!(demo_file.canonicalize().unwrap().to_string_lossy());
+    assert_eq!(after, expected, "only the recovered ordinary entry changed");
+    assert_eq!(
+        after["choices"]["timem-aboutme"], before["choices"]["timem-aboutme"],
+        "the shadowed explicit-off row survives byte-for-byte"
+    );
+    assert_eq!(
+        after["custom"], before["custom"],
+        "the custom root survives"
+    );
+    assert!(
+        after["choices"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|c| c["root"] != "timem://skills"),
+        "no built-in row is written"
+    );
+    // Idempotent: a second refresh is a no-op with the same bytes.
+    let again = fs::read(&file).unwrap();
+    assert!(lib.refresh(&cwd).unwrap().1.is_empty());
+    assert_eq!(fs::read(&file).unwrap(), again);
+    // Same-name collision is still refused on the enable side (unchanged rule).
+    let shadow = lib
+        .catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "timem-aboutme")
+        .unwrap();
+    assert_eq!(
+        lib.toggle(&cwd, &shadow.id, true).unwrap_err(),
+        "skill_builtin_managed"
+    );
+    let _ = SkillLocations::from(None);
+}
+
+fn current_demo_id(lib: &SkillLibrary, cwd: &Path) -> String {
+    lib.catalog(cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "demo")
+        .unwrap()
+        .id
+}
+
+#[test]
+fn refresh_recovers_a_proven_same_source_and_keeps_everything_else() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let file = f.write("proj/.agents/skills/demo", "demo");
+    let off_file = f.write("proj/.agents/skills/off", "off");
+    let lib = f.library("a");
+    let locate = |name: &str| {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == name)
+            .unwrap()
+    };
+    let v1 = locate("demo").id;
+    lib.toggle(&cwd, &v1, true).unwrap();
+    let off_v1 = locate("off").id;
+    lib.toggle(&cwd, &off_v1, true).unwrap();
+    lib.toggle(&cwd, &off_v1, false).unwrap();
+    let (off_id_before, _, off_resolved) = read_choice(&f.store(), "a", "off");
+    assert!(
+        !off_id_before.is_empty() && off_resolved.is_none(),
+        "an explicit off keeps no provenance"
+    );
+
+    // Valid edit: a new choice carries provenance, so the same physical file
+    // changed under it and a deliberate refresh re-pins it.
+    let (v1_saved, _, provenance) = read_choice(&f.store(), "a", "demo");
+    assert_eq!(v1_saved, v1);
+    let provenance = provenance.expect("new choice records provenance");
+    assert!(provenance.is_file());
+    fs::write(
+        &file,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nReviewed second version\n",
+    )
+    .unwrap();
+    let catalog = lib.catalog(&cwd).unwrap();
+    assert_eq!(catalog.inactive, vec!["demo".to_string()]);
+    let (kind, current_id) = inactive_detail(&lib, &cwd, "demo").unwrap();
+    assert_eq!(kind, "changed");
+    let current_id = current_id.unwrap();
+    assert_ne!(current_id, v1);
+    assert_eq!(
+        read_choice(&f.store(), "a", "demo").0,
+        v1,
+        "a scan never rewrites the saved choice"
+    );
+
+    // Refresh is the only thing that writes; it reports what it recovered and
+    // returns the authoritative post-save catalog.
+    let (after, recovered) = lib.refresh(&cwd).unwrap();
+    assert_eq!(recovered, vec!["demo".to_string()]);
+    assert!(after.inactive.is_empty() && after.inactive_details.is_none());
+    assert_eq!(enabled(&lib, &cwd), vec!["demo".to_string()]);
+    let (v2_saved, enabled_flag, provenance_now) = read_choice(&f.store(), "a", "demo");
+    assert!(enabled_flag && v2_saved == current_id && v2_saved != v1);
+    assert_eq!(
+        provenance_now.as_deref(),
+        Some(provenance.as_path()),
+        "same physical file"
+    );
+    assert_eq!(
+        read_choice(&f.store(), "a", "off"),
+        (off_id_before, false, None),
+        "an explicit off is untouched by refresh"
+    );
+
+    // Unchanged + repeated refresh: nothing written, nothing recovered.
+    let before = fs::read(f.store().root().join("sessions/a/skills.json")).unwrap();
+    let (_, again) = lib.refresh(&cwd).unwrap();
+    assert!(again.is_empty());
+    assert_eq!(
+        fs::read(f.store().root().join("sessions/a/skills.json")).unwrap(),
+        before,
+        "an empty refresh does not rewrite the file"
+    );
+
+    // Malformed after that: typed Invalid, no recovery, prior choice unchanged.
+    fs::write(
+        &file,
+        "---\nname: 'demo'\ndescription: >-\nunindented continuation\n---\nx\n",
+    )
+    .unwrap();
+    let catalog = lib.catalog(&cwd).unwrap();
+    assert_eq!(catalog.inactive, vec!["demo".to_string()]);
+    assert!(
+        catalog
+            .directories
+            .iter()
+            .flat_map(|d| &d.entries)
+            .all(|e| e.name != "demo"),
+        "still elided from All"
+    );
+    assert_eq!(
+        catalog.directories.iter().map(|d| d.skipped).sum::<usize>(),
+        1
+    );
+    assert_eq!(inactive_detail(&lib, &cwd, "demo").unwrap().0, "invalid");
+    let (_, none) = lib.refresh(&cwd).unwrap();
+    assert!(none.is_empty());
+    assert_eq!(
+        read_choice(&f.store(), "a", "demo").0,
+        v2_saved,
+        "invalid bytes do not move the saved id"
+    );
+    let id_for_stale = v2_saved.clone();
+    assert_eq!(lib.content(&cwd, &id_for_stale).unwrap_err(), "skill_stale");
+    assert_eq!(
+        lib.toggle(&cwd, &id_for_stale, true).unwrap_err(),
+        "skill_stale"
+    );
+
+    // Fixed again: refresh recovers once more under the same provenance.
+    fs::write(
+        &file,
+        "---\nname: 'demo'\ndescription: 'v3'\n---\nReviewed third version\n",
+    )
+    .unwrap();
+    let (_, recovered) = lib.refresh(&cwd).unwrap();
+    assert_eq!(recovered, vec!["demo".to_string()]);
+    assert_eq!(enabled(&lib, &cwd), vec!["demo".to_string()]);
+
+    // Missing: Unavailable, no Reload claim, prior choice kept.
+    fs::remove_file(&off_file).unwrap();
+    let detail = inactive_detail(&lib, &cwd, "off");
+    assert!(
+        detail.is_none(),
+        "an explicit off is not listed as inactive"
+    );
+    let demo_file = f.0.join("proj/.agents/skills/demo/SKILL.md");
+    fs::remove_file(&demo_file).unwrap();
+    assert_eq!(
+        inactive_detail(&lib, &cwd, "demo").unwrap().0,
+        "unavailable"
+    );
+    let (_, none) = lib.refresh(&cwd).unwrap();
+    assert!(none.is_empty());
+    assert_ne!(
+        read_choice(&f.store(), "a", "demo").0,
+        v1,
+        "saved id untouched by a missing file"
+    );
+}
+
+#[test]
+fn a_legacy_choice_recovers_only_on_its_exact_old_id() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let file = f.write("proj/.agents/skills/demo", "demo");
+    let lib = f.library("a");
+    let v1 = {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == "demo")
+            .unwrap()
+            .id
+    };
+    lib.toggle(&cwd, &v1, true).unwrap();
+    // Strip provenance the way a file written before this release would read.
+    write_choices_without_provenance(&f.store(), "a", &["demo"]);
+    assert!(read_choice(&f.store(), "a", "demo").2.is_none());
+
+    // Changed bytes without provenance: never inferred from lexical equality,
+    // even though this is an ordinary direct file today (it could have been a
+    // link before). Stays inactive; the exact current id is offered for review.
+    fs::write(
+        &file,
+        "---\nname: 'demo'\ndescription: 'changed'\n---\nChanged\n",
+    )
+    .unwrap();
+    let (_, recovered) = lib.refresh(&cwd).unwrap();
+    assert!(
+        recovered.is_empty(),
+        "a legacy choice with changed bytes is never auto-enabled"
+    );
+    assert_eq!(read_choice(&f.store(), "a", "demo").0, v1);
+    assert_eq!(inactive_detail(&lib, &cwd, "demo").unwrap().0, "changed");
+
+    // Byte-for-byte restoration: the exact old id is current again. A legacy
+    // choice needs no recovery at all — `enabled` is computed against the
+    // saved id on every scan, so the restored file is simply usable again and
+    // refresh has nothing to write.
+    f.write("proj/.agents/skills/demo", "demo");
+    assert_eq!(
+        enabled(&lib, &cwd),
+        vec!["demo".to_string()],
+        "usable again by the ordinary scan"
+    );
+    let (_, recovered) = lib.refresh(&cwd).unwrap();
+    assert!(
+        recovered.is_empty(),
+        "nothing to recover: the restored exact id was never stale for refresh to repair"
+    );
+    assert_eq!(read_choice(&f.store(), "a", "demo").0, v1);
+}
+
+#[test]
+fn refresh_never_follows_a_retargeted_link_even_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let cwd = f.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let user_root = f.0.join("home/.claude/skills");
+    fs::create_dir_all(&user_root).unwrap();
+    let a = f.0.join("real/a");
+    let b = f.0.join("real/b");
+    for (dir, body) in [(&a, "Linked body"), (&b, "Linked body")] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: 'linked'\ndescription: 'L'\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+    symlink(&a, user_root.join("linked")).unwrap();
+    let lib = f.library("a");
+    let id = lib
+        .catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "linked")
+        .unwrap()
+        .id;
+    lib.toggle(&cwd, &id, true).unwrap();
+    let (_, _, provenance) = read_choice(&f.store(), "a", "linked");
+    let provenance = provenance.unwrap();
+    assert!(
+        provenance.starts_with(&a),
+        "provenance is the resolved physical file"
+    );
+
+    // Same lexical root and path, same bytes, different physical file.
+    fs::remove_file(user_root.join("linked")).unwrap();
+    symlink(&b, user_root.join("linked")).unwrap();
+    let (_, recovered) = lib.refresh(&cwd).unwrap();
+    assert!(
+        recovered.is_empty(),
+        "a retargeted link is a different source even with identical bytes"
+    );
+    assert_eq!(
+        read_choice(&f.store(), "a", "linked").0,
+        id,
+        "saved id untouched"
+    );
+    assert_eq!(enabled(&lib, &cwd), Vec::<String>::new());
+    assert_eq!(
+        inactive_detail(&lib, &cwd, "linked").unwrap().0,
+        "changed",
+        "still offered for explicit review"
+    );
+}
+
+#[test]
+fn refresh_applies_from_the_next_turn_only() {
+    use agent_core::{
+        AgentCore, CoreProfile, CoreStep, LlmResponse, ResponseProtocolKind, UsageStats,
+    };
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let file = f.write("proj/.agents/skills/demo", "demo");
+    let lib = f.library("a");
+    let id = lib
+        .catalog(&cwd)
+        .unwrap()
+        .directories
+        .into_iter()
+        .flat_map(|d| d.entries)
+        .find(|e| e.name == "demo")
+        .unwrap()
+        .id;
+    lib.toggle(&cwd, &id, true).unwrap();
+    let mut core = AgentCore::new(
+        "STATIC",
+        CoreProfile {
+            model: "test".into(),
+        },
+        f.0.join("mem"),
+    );
+    core.change_prompt_cwd(cwd.display().to_string()).unwrap();
+    core.bind_skill_library(lib.clone());
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    let prompt = |step| match step {
+        CoreStep::NeedModel { prompt, .. } => prompt,
+        other => panic!("expected a model request, got {other:?}"),
+    };
+    let response = |content: &str| LlmResponse {
+        tool_calls: Vec::new(),
+        content: content.into(),
+        model_name: "test".into(),
+        usage: UsageStats::zero(),
+        truncated: false,
+    };
+    let first = prompt(core.begin_turn("first task", None));
+    assert!(first.contains("demo"));
+    fs::write(
+        &file,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nUnloaded second body\n",
+    )
+    .unwrap();
+    // Mid-turn refresh recovers the saved selection but the active Turn keeps
+    // what it loaded; the next Turn renders the recovered entry.
+    let (_, recovered) = lib.refresh(&cwd).unwrap();
+    assert_eq!(recovered, vec!["demo".to_string()]);
+    let same = prompt(core.apply_model_response(response("working")));
+    assert!(same.contains("demo"), "active Turn keeps its loaded index");
+    assert!(
+        !same.contains("second"),
+        "nothing from the new version leaks mid-turn"
+    );
+    let next = prompt(core.begin_turn("second task", None));
+    assert!(next.contains("demo"));
+    assert!(
+        !next.contains("Unloaded body"),
+        "bodies never enter the prompt"
+    );
+}
+
+#[test]
+fn share_repairs_only_a_stale_same_source_target_and_only_when_asked() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let demo = f.write("proj/.agents/skills/demo", "demo");
+    let off = f.write("proj/.agents/skills/off", "off");
+    let current = f.write("proj/.agents/skills/current", "current");
+    let other = f.write("other/.agents/skills/other", "other");
+    let _ = other;
+    let a = f.library("a");
+    let b = f.library("b");
+    let locate = |lib: &SkillLibrary, name: &str| {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == name)
+            .unwrap()
+    };
+    // A: demo v1 enabled (will go stale), off explicitly off, current enabled.
+    let demo_v1 = locate(&a, "demo").id;
+    a.toggle(&cwd, &demo_v1, true).unwrap();
+    let off_v1 = locate(&a, "off").id;
+    a.toggle(&cwd, &off_v1, true).unwrap();
+    a.toggle(&cwd, &off_v1, false).unwrap();
+    let current_id = locate(&a, "current").id;
+    a.toggle(&cwd, &current_id, true).unwrap();
+    // The file changes: demo and off both have new versions on disk.
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    fs::write(&off, "---\nname: 'off'\ndescription: 'v2'\n---\nOff v2\n").unwrap();
+    // B enables the new demo and the new off.
+    let demo_v2 = locate(&b, "demo").id;
+    b.toggle(&cwd, &demo_v2, true).unwrap();
+    let off_v2 = locate(&b, "off").id;
+    b.toggle(&cwd, &off_v2, true).unwrap();
+
+    // Legacy share: target wins, nothing repaired, no field drift.
+    let report = b.merge_into(&cwd, &a, &cwd, false).unwrap();
+    assert_eq!((report.repaired, report.choices_added), (0, 0));
+    assert!(report.kept >= 2);
+    assert_eq!(
+        read_choice(&f.store(), "a", "demo").0,
+        demo_v1,
+        "legacy share leaves the stale choice"
+    );
+
+    // Opt-in repair: the stale enabled demo is replaced; the explicit off is not.
+    let report = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!(report.repaired, 1, "only the stale enabled demo");
+    assert_eq!((report.choices_added, report.directories_added), (0, 0));
+    let (demo_now, demo_enabled, _) = read_choice(&f.store(), "a", "demo");
+    assert_eq!((demo_now.as_str(), demo_enabled), (demo_v2.as_str(), true));
+    let (off_now, off_enabled, _) = read_choice(&f.store(), "a", "off");
+    assert_eq!(
+        (off_now.as_str(), off_enabled),
+        (off_v1.as_str(), false),
+        "explicit off is never repaired"
+    );
+    assert_eq!(
+        enabled(&a, &cwd),
+        vec!["current".to_string(), "demo".to_string()]
+    );
+
+    // A stale target is repaired by a current source; a target that is still
+    // current is kept, even when asked.
+    fs::write(
+        &current,
+        "---\nname: 'current'\ndescription: 'v2'\n---\nCurrent v2\n",
+    )
+    .unwrap();
+    let current_v2 = locate(&b, "current").id;
+    b.toggle(&cwd, &current_v2, true).unwrap();
+    let report = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!(
+        report.repaired, 1,
+        "A's v1 is stale now and B's v2 is current on both sides"
+    );
+    assert_eq!(read_choice(&f.store(), "a", "current").0, current_v2);
+    let again = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!(
+        (again.repaired, again.kept),
+        (0, 3),
+        "nothing left stale: all three kept"
+    );
+    assert_eq!(
+        read_choice(&f.store(), "a", "current").0,
+        current_v2,
+        "a current target choice wins"
+    );
+}
+
+/// A repair must not downgrade the target's provenance. The source record
+/// may be a pre-provenance one whose exact id merely happens to be current;
+/// copying it wholesale would drop the physical origin the repair itself
+/// just verified on both sides, and the target's next same-source edit would
+/// be unrecoverable by its own refresh. The repair keeps the verified origin.
+#[test]
+fn share_repair_keeps_the_verified_target_provenance_from_a_legacy_current_source() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let demo = f.write("proj/.agents/skills/demo", "demo");
+    let a = f.library("a");
+    let b = f.library("b");
+    let locate = |lib: &SkillLibrary, name: &str| {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == name)
+            .unwrap()
+    };
+    // A: v1 enabled with provenance; then the file becomes v2.
+    let v1 = locate(&a, "demo").id;
+    a.toggle(&cwd, &v1, true).unwrap();
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    // B: v2 enabled, then stripped to a legacy record (no `resolved`) whose
+    // exact id is still current.
+    let v2 = locate(&b, "demo").id;
+    b.toggle(&cwd, &v2, true).unwrap();
+    write_choices_without_provenance(&f.store(), "b", &["demo"]);
+    assert_eq!(read_choice(&f.store(), "b", "demo").2, None);
+
+    let report = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!(
+        report.repaired, 1,
+        "a legacy current source repairs a proven stale target"
+    );
+    let (saved, enabled_flag, provenance) = read_choice(&f.store(), "a", "demo");
+    assert!(enabled_flag && saved == v2);
+    let physical = demo.canonicalize().unwrap();
+    assert_eq!(
+        provenance.as_deref(),
+        Some(physical.as_path()),
+        "the repair keeps the origin it verified, not the source's missing one"
+    );
+    assert_eq!(enabled(&a, &cwd), vec!["demo".to_string()]);
+
+    // The next same-source edit leaves A stale but Proven, and A's own
+    // refresh recovers it.
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v3'\n---\nDemo v3\n",
+    )
+    .unwrap();
+    let catalog = a.catalog(&cwd).unwrap();
+    assert_eq!(catalog.inactive, vec!["demo".to_string()]);
+    let (kind, _) = inactive_detail(&a, &cwd, "demo").unwrap();
+    assert_eq!(kind, "changed");
+    let (_, recovered) = a.refresh(&cwd).unwrap();
+    assert_eq!(
+        recovered,
+        vec!["demo".to_string()],
+        "still refreshable after the repair"
+    );
+    assert_eq!(
+        read_choice(&f.store(), "a", "demo").0,
+        locate(&a, "demo").id
+    );
+}
+
+#[test]
+fn share_repair_refuses_a_source_that_is_not_current_on_both_sides() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let demo = f.write("proj/.agents/skills/demo", "demo");
+    let a = f.library("a");
+    let b = f.library("b");
+    let locate = |lib: &SkillLibrary| {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == "demo")
+            .unwrap()
+            .id
+    };
+    let v1 = locate(&a);
+    a.toggle(&cwd, &v1, true).unwrap();
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    let v2 = locate(&b);
+    b.toggle(&cwd, &v2, true).unwrap();
+    // The file changes again after B enabled it: B's choice is stale too.
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v3'\n---\nDemo v3\n",
+    )
+    .unwrap();
+    let report = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!((report.repaired, report.choices_added), (0, 0));
+    assert_eq!(
+        read_choice(&f.store(), "a", "demo").0,
+        v1,
+        "a stale source repairs nothing"
+    );
+}
+
+#[test]
+fn share_repair_never_follows_a_retargeted_link_even_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let cwd = f.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let user_root = f.0.join("home/.claude/skills");
+    fs::create_dir_all(&user_root).unwrap();
+    let a_dir = f.0.join("real/a");
+    let b_dir = f.0.join("real/b");
+    for dir in [&a_dir, &b_dir] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: 'linked'\ndescription: 'L'\n---\nLinked body\n",
+        )
+        .unwrap();
+    }
+    symlink(&a_dir, user_root.join("linked")).unwrap();
+    let a = f.library("a");
+    let b = f.library("b");
+    let id_of = |lib: &SkillLibrary| {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == "linked")
+            .unwrap()
+            .id
+    };
+    // Both enable the version at a.
+    let v = id_of(&a);
+    a.toggle(&cwd, &v, true).unwrap();
+    b.toggle(&cwd, &v, true).unwrap();
+    // The link is retargeted to b with identical bytes: both choices go stale.
+    fs::remove_file(user_root.join("linked")).unwrap();
+    symlink(&b_dir, user_root.join("linked")).unwrap();
+    // B re-enables the version at b (explicitly reviewed), then shares it.
+    let v_b = id_of(&b);
+    b.toggle(&cwd, &v_b, true).unwrap();
+    let report = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!(
+        report.repaired, 0,
+        "A's provenance is a; the current source resolves to b"
+    );
+    assert_eq!(
+        read_choice(&f.store(), "a", "linked").0,
+        v,
+        "A's stale choice is left exactly as it was"
+    );
+    assert_eq!(enabled(&a, &cwd), Vec::<String>::new());
+}
+
+#[test]
+fn share_repair_leaves_a_legacy_target_without_provenance_unchanged_for_changed_bytes() {
+    let f = Fixture::new();
+    let cwd = f.0.join("proj");
+    let demo = f.write("proj/.agents/skills/demo", "demo");
+    let a = f.library("a");
+    let b = f.library("b");
+    let id_of = |lib: &SkillLibrary| {
+        lib.catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == "demo")
+            .unwrap()
+            .id
+    };
+    let v1 = id_of(&a);
+    a.toggle(&cwd, &v1, true).unwrap();
+    write_choices_without_provenance(&f.store(), "a", &["demo"]);
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    let v2 = id_of(&b);
+    b.toggle(&cwd, &v2, true).unwrap();
+    let report = b.merge_into(&cwd, &a, &cwd, true).unwrap();
+    assert_eq!(
+        report.repaired, 0,
+        "no provenance ⇒ nothing proves the same physical source"
+    );
+    assert_eq!(read_choice(&f.store(), "a", "demo").0, v1);
+    assert!(enabled(&a, &cwd).is_empty());
+}
+
+#[test]
+fn share_repair_is_judged_against_the_targets_roots_before_the_share_imports_a_directory() {
+    let f = Fixture::new();
+    let cwd_a = f.0.join("a");
+    let cwd_b = f.0.join("b");
+    // The Skill lives in B's project root, which A has not added yet.
+    let demo = f.write("b/.agents/skills/demo", "demo");
+    let a = f.library("a");
+    let b = f.library("b");
+    let id_in = |lib: &SkillLibrary, cwd: &Path| {
+        lib.catalog(cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == "demo")
+            .map(|e| e.id)
+    };
+    // A once had the same Skill from B's project root enabled (v1), then the
+    // file changed; A no longer lists that root among its custom roots.
+    let v1 = id_in(&b, &cwd_b).unwrap();
+    b.toggle(&cwd_b, &v1, true).unwrap();
+    {
+        // Seed A's saved choice directly: same root/path/id, enabled, with provenance.
+        let root = cwd_b.join(".agents/skills");
+        let resolved = demo.canonicalize().unwrap();
+        let file = f.store().root().join("sessions/a/skills.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let v = serde_json::json!({ "custom": [], "choices": { "demo": {
+            "root": root, "path": demo, "id": v1, "enabled": true, "resolved": resolved } } });
+        fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+    fs::write(
+        &demo,
+        "---\nname: 'demo'\ndescription: 'v2'\n---\nDemo v2\n",
+    )
+    .unwrap();
+    let v2 = id_in(&b, &cwd_b).unwrap();
+    b.toggle(&cwd_b, &v2, true).unwrap();
+    let report = b.merge_into(&cwd_b, &a, &cwd_a, true).unwrap();
+    // The share imports B's project root into A (directories_added) and adds
+    // nothing else; the repair must not be granted by that import alone: A's
+    // pre-import roots did not contain the Skill's root, so it is not a
+    // repair of a choice A can currently resolve at all.
+    assert_eq!(report.directories_added, 1);
+    assert_eq!(
+        report.repaired, 0,
+        "repair eligibility is judged before the import"
+    );
+    assert_eq!(read_choice(&f.store(), "a", "demo").0, v1);
 }

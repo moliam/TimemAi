@@ -130,6 +130,7 @@ pub(super) fn is_legacy_aboutme(path: &str) -> bool {
 
 pub(super) fn choice(uri: &str, id: String, enabled: bool) -> super::Choice {
     super::Choice {
+        resolved: None,
         root: ROOT.into(),
         path: uri.into(),
         id,
