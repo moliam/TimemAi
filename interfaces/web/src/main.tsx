@@ -142,6 +142,8 @@ import {
   Fragment,
   memo,
   MutableRefObject,
+  type FocusEvent as ReactFocusEvent,
+  type RefObject,
   ReactNode,
   SetStateAction,
   useCallback,
@@ -226,7 +228,6 @@ import {
   canScrollInDirection,
   isNearScrollBottom,
   pickViewportTurnAnchor,
-  preservePrependScrollTop,
   resolveFollowLatest,
   resolveTurnJumpState,
   restoreSessionScrollTop,
@@ -236,7 +237,13 @@ import {
   turnJumpTargetScrollTop,
   ViewportTurnAnchor,
   SessionScrollPosition,
+  TimelineWindowView,
   UserMessageNavigationDirection,
+  mountedTurnWindow,
+  shiftTimelineWindowNewer,
+  shiftTimelineWindowOlder,
+  timelineWindowAroundTurn,
+  timelineWindowHas,
   wheelDeltaPixels,
 } from "./scroll";
 import {
@@ -829,6 +836,7 @@ function TimemApp() {
   useDialogFocusTrap();
   const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [historyPageCommit, setHistoryPageCommit] = useState<HistoryPageCommit | null>(null);
   const [roleLibrary, setRoleLibrary] = useState<WorkerRoleLibrary>({
     roles: [],
     groups: [],
@@ -956,6 +964,15 @@ function TimemApp() {
   // revision 让状态机在应答到达时重新判定。
   const turnJumpLocatedMissingRef = useRef<Set<string>>(new Set());
   const [turnJumpLocateRevision, setTurnJumpLocateRevision] = useState(0);
+  // A jump whose target is loaded (in data) but outside the mounted window:
+  // the active pane re-centres its window on the target before the jump
+  // consumes. Purely UI-transient; consumed by the pane.
+  const timelineRewindowNonceRef = useRef(0);
+  const [timelineRewindowRequest, setTimelineRewindowRequest] = useState<{
+    sessionId: string;
+    turnId: string;
+    nonce: number;
+  } | null>(null);
   const [chatSearchQuery, setChatSearchQuery] = useState("");
   const [chatSearchScope, setChatSearchScope] = useState<
     "all" | "session" | "favorites"
@@ -3819,6 +3836,15 @@ function TimemApp() {
         return;
       }
       if (event.type === "history_page") {
+        // The wire reply identifies the Agent, with one admitted page request
+        // per Agent. Capture only for an admitted reply, not for any render
+        // while waiting. The same local token accompanies the page commit.
+        if (event.session_id === activeSessionIdRef.current &&
+            pendingHistorySessionIdsRef.current.has(event.session_id)) {
+          const commit: HistoryPageCommit = { sessionId: event.session_id };
+          window.dispatchEvent(new CustomEvent(HISTORY_PAGE_ANCHOR_CAPTURE_EVENT, { detail: commit }));
+          setHistoryPageCommit(commit);
+        }
         removePendingKey(
           pendingHistorySessionIdsRef,
           setPendingHistorySessionIds,
@@ -6753,6 +6779,16 @@ function TimemApp() {
             onTurnJumpLocate={(sessionId, turnId) =>
               sendCommand({ type: "session_turn_locate", session_id: sessionId, turn_id: turnId })}
             onTurnJumpConsumed={() => setTurnJumpRequest(null)}
+            timelineRewindowRequest={timelineRewindowRequest}
+            onTimelineRewindowConsumed={() => setTimelineRewindowRequest(null)}
+            onTimelineRewindow={(sessionId, turnId) =>
+              setTimelineRewindowRequest({
+                sessionId,
+                turnId,
+                // Monotonic: two requests in one millisecond are still distinct.
+                nonce: (timelineRewindowNonceRef.current += 1),
+              })
+            }
             onRetrySessionTurns={retrySessionTurns}
             rejectedSubmitCommandIds={rejectedSubmitCommandIds}
             onConsumeRejectedSubmitCommandIds={consumeRejectedSubmitCommandIds}
@@ -6795,6 +6831,7 @@ function TimemApp() {
                 ? pendingHistorySessionIds.has(activeSession.session_id)
                 : false
             }
+            historyPageCommit={historyPageCommit}
             onLoadMoreHistory={loadMoreHistory}
             onSendForSession={sendTextForSession}
             onMessageQueueCommand={(command) => sendCommand(command)}
@@ -10955,6 +10992,8 @@ const PendingCardsDockedContext = createContext(false);
  * articles stack in DOM order, so a binary search over their rects finds the
  * first one reaching the viewport without measuring every element.
  */
+type HistoryPageCommit = { sessionId: string };
+const HISTORY_PAGE_ANCHOR_CAPTURE_EVENT = "timem-history-page-anchor-capture";
 const HYDRATION_ANCHOR_CAPTURE_EVENT = "timem-hydration-anchor-capture";
 
 function captureViewportTurnAnchor(viewport: HTMLElement): ViewportTurnAnchor | null {
@@ -11097,6 +11136,10 @@ const MemoTooltip = memo(function MemoTooltip({
 const VisibleTurnList = memo(function VisibleTurnList({
   sessionId,
   turns,
+  /** The Session's true newest Turn id (data, not the mounted window): the
+      archive default must not expand a historical row just because it is the
+      newest one currently mounted. */
+  newestTurnId,
   turnProjection,
   restartMarkers,
   decisionsByTurn,
@@ -11117,6 +11160,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
 }: {
   sessionId: string;
   turns: WebTurn[];
+  newestTurnId: string | undefined;
   turnProjection: VersionedTurnProjection | null | undefined;
   isCancelling: boolean;
   restartMarkers: ChatMessage[];
@@ -11143,7 +11187,6 @@ const VisibleTurnList = memo(function VisibleTurnList({
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
 }) {
-  const newestTurnId = turns[turns.length - 1]?.turn_id;
   const timeline = [
     ...turns.map((turn) => {
       const placement = turnTimelinePlacement(turn, restartMarkers);
@@ -11236,6 +11279,30 @@ type SessionTimelinePaneProps = {
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onRequestToolGen?: (turnId: string) => void;
   onRequestMessageDelete: (candidate: ChatMessageDeleteCandidate) => void;
+  /** The thread's scroll viewport (shared by every cached pane); the
+      mount window restores the reader's anchor row inside it. */
+  viewportRef: RefObject<HTMLDivElement | null>;
+  /** A jump target that is loaded but outside this pane's mounted window:
+      re-centre the window on it (consumed by the pane, once per nonce). */
+  rewindowRequest: { sessionId: string; turnId: string; nonce: number } | null;
+  onRewindowConsumed: () => void;
+  /** Reports the mounted Turn ids (the shared selection the App resolves
+      jump targets against). */
+  onMountedTurnIdsChange: (sessionId: string, turnIds: string[]) => void;
+  /** Reading history is an explicit intent to leave the bottom: the thread
+      stops following new content until the reader returns to latest. */
+  onLeaveLatest: () => void;
+  /** "Back to latest": the pane switches to the latest window and the
+      thread pins the viewport to the bottom on that commit. */
+  onRequestLatest: () => void;
+  /** Latest-window request generation (0 = none) and the pane's answer once
+   *  the latest window is the mounted one. */
+  latestWindowRequest: number;
+  onLatestWindowMounted: (request: number) => void;
+  /** Whether the mounted window is the latest one. While it is not, the
+   *  thread must not re-pin to the bottom when a new Turn arrives or the
+   *  pane resizes (the reader is in history). */
+  onLatestModeChange: (isLatest: boolean) => void;
 };
 
 const SessionTimelinePane = memo(function SessionTimelinePane({
@@ -11258,6 +11325,15 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   onChoiceReply,
   onRequestToolGen,
   onRequestMessageDelete,
+  viewportRef,
+  rewindowRequest,
+  onRewindowConsumed,
+  onMountedTurnIdsChange,
+  onLeaveLatest,
+  onRequestLatest,
+  latestWindowRequest,
+  onLatestWindowMounted,
+  onLatestModeChange,
 }: SessionTimelinePaneProps) {
   const renderedSessionRef = useRef(session);
   // Inactive cached timelines keep their last visible snapshot. Background
@@ -11265,10 +11341,155 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   // the pane catches up synchronously when it becomes active again.
   if (active) renderedSessionRef.current = session;
   const renderedSession = renderedSessionRef.current;
+  const sessionId = renderedSession.session_id;
   const visibleTurns = useMemo(
     () => renderedSession.turns.filter(turnShouldRenderInTimeline),
     [renderedSession.turns],
   );
+  // Bounded mount window (UI transient, per cached pane, never persisted or
+  // replayed): the data keeps every Turn the Host sent; only the newest
+  // TIMELINE_MOUNT_WINDOW Turns (or a window anchored on a stable Turn id
+  // the reader navigated to) are mounted. One view state drives rendering,
+  // auto-hydration, restart markers and the interaction-card fallback, so
+  // they can never disagree about what is on screen.
+  const windowViewRef = useRef<TimelineWindowView>({ kind: "latest" });
+  const [windowTick, setWindowTick] = useState(0);
+  // Focus moved inside the list (keyboard or click): the focused row is the
+  // one explicit mount exception (see mountedTurnWindow). Cleared when focus
+  // leaves the list so the window can settle back to its anchor.
+  const [focusedTurnId, setFocusedTurnIdState] = useState<string | null>(null);
+  const window = useMemo(
+    () => mountedTurnWindow(visibleTurns, windowViewRef.current, { focusTurnId: focusedTurnId }),
+    // windowTick re-runs the computation after a navigation write to the ref.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visibleTurns, focusedTurnId, windowTick],
+  );
+  // The active (working) Turn is the one explicit extra outside the window:
+  // streaming, Stop/cancel and the completion card keep working while the
+  // reader is in history. The jump target is never an extra — it is mounted
+  // by re-windowing before the jump consumes.
+  const activeTurnId = renderedSession.active_turn_id ?? null;
+  const activeTurnOutsideWindow =
+    activeTurnId !== null && !timelineWindowHas(window, visibleTurns, activeTurnId)
+      ? visibleTurns.find((turn) => turn.turn_id === activeTurnId) ?? null
+      : null;
+  const mountedTurns = useMemo(() => {
+    const sliced = visibleTurns.slice(window.start, window.end);
+    return activeTurnOutsideWindow
+      ? [...sliced, activeTurnOutsideWindow].sort((left, right) => left.created_at_ms - right.created_at_ms)
+      : sliced;
+  }, [visibleTurns, window.start, window.end, activeTurnOutsideWindow]);
+  const setWindowView = useCallback((view: TimelineWindowView) => {
+    windowViewRef.current = view;
+    setWindowTick((tick) => tick + 1);
+  }, []);
+  // Anchor restore: the shift keeps the reader's row mounted (overlap), so
+  // the row's current viewport offset is captured before the commit and
+  // restored in a layout effect after it. Newer uses that same path with a
+  // fixed inset for the first previously hidden Turn, even when the final
+  // window clamps its start or adds the active Turn outside the slice.
+  const windowAnchorRestoreRef = useRef<{ turnId: string; viewportTop: number } | null>(null);
+  const applyWindowView = useCallback((
+    view: TimelineWindowView,
+    options: { position?: "retain" | "reveal"; leaveLatest?: boolean } = {},
+  ) => {
+    if (options.position === "reveal" && view.kind === "anchor") {
+      windowAnchorRestoreRef.current = { turnId: view.turnId, viewportTop: TURN_JUMP_SCROLL_OFFSET };
+    } else if (options.position === "retain") {
+      const viewport = viewportRef.current;
+      const anchorTurnId = view.kind === "anchor" ? view.turnId : "";
+      const row = anchorTurnId
+        ? viewport?.querySelector<HTMLElement>(
+            `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(anchorTurnId)}"]`,
+          )
+        : null;
+      if (viewport && row) {
+        windowAnchorRestoreRef.current = {
+          turnId: anchorTurnId,
+          viewportTop: row.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+        };
+      } else windowAnchorRestoreRef.current = null;
+    } else windowAnchorRestoreRef.current = null;
+    if (options.leaveLatest) onLeaveLatest();
+    setWindowView(view);
+  }, [setWindowView, viewportRef, onLeaveLatest]);
+  const navigateWindow = useCallback((direction: "older" | "newer" | "latest") => {
+    if (direction === "latest") {
+      windowAnchorRestoreRef.current = null;
+      onRequestLatest();
+      setWindowView({ kind: "latest" });
+      return;
+    }
+    const next = direction === "older"
+      ? shiftTimelineWindowOlder(visibleTurns, window)
+      : shiftTimelineWindowNewer(visibleTurns, window);
+    if (!next) return;
+    applyWindowView(next, { position: direction === "older" ? "retain" : "reveal", leaveLatest: true });
+    // Keyboard focus is not moved: the activated button keeps it (the
+    // focused-row exception keeps a focused article mounted); the composer
+    // is never touched.
+  }, [visibleTurns, window, applyWindowView, onRequestLatest, setWindowView]);
+  const onListFocus = useCallback((event: ReactFocusEvent<HTMLElement>) => {
+    const article = (event.target as HTMLElement | null)?.closest<HTMLElement>("article[data-turn-id]");
+    setFocusedTurnIdState(article?.dataset.turnId ?? null);
+  }, []);
+  const onListBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
+    const next = (event.relatedTarget as HTMLElement | null)?.closest?.("article[data-turn-id]");
+    if (!next || !event.currentTarget.contains(next)) setFocusedTurnIdState(null);
+  }, []);
+  // Consume a re-window request addressed to this pane (once per nonce).
+  const consumedRewindowNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!rewindowRequest || rewindowRequest.sessionId !== sessionId) return;
+    if (consumedRewindowNonceRef.current === rewindowRequest.nonce) return;
+    consumedRewindowNonceRef.current = rewindowRequest.nonce;
+    applyWindowView(timelineWindowAroundTurn(rewindowRequest.turnId), { leaveLatest: true });
+    onRewindowConsumed();
+  }, [rewindowRequest, sessionId, applyWindowView, onRewindowConsumed]);
+  useEffect(() => {
+    onLatestModeChange(window.view.kind === "latest");
+  }, [window.view.kind, onLatestModeChange]);
+  // Answer a "Back to latest" request once the latest window is mounted (the
+  // Thread pins the viewport on that commit). One answer per request.
+  const answeredLatestRequestRef = useRef(0);
+  useEffect(() => {
+    if (latestWindowRequest <= answeredLatestRequestRef.current) return;
+    if (windowViewRef.current.kind !== "latest") return;
+    answeredLatestRequestRef.current = latestWindowRequest;
+    onLatestWindowMounted(latestWindowRequest);
+  }, [latestWindowRequest, mountedTurns, onLatestWindowMounted]);
+  // Report the shared mounted selection so the App resolves jumps against
+  // what is actually on screen.
+  useEffect(() => {
+    onMountedTurnIdsChange(sessionId, mountedTurns.map((turn) => turn.turn_id));
+  }, [sessionId, mountedTurns, onMountedTurnIdsChange]);
+  // After the window commit: restore the retained row or reveal the target
+  // using its actual geometry, not a pre-commit index or scroll offset.
+  // Runs only for the active pane; a cached pane has no visible rows.
+  useLayoutEffect(() => {
+    if (!active) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const restore = windowAnchorRestoreRef.current;
+    windowAnchorRestoreRef.current = null;
+    if (restore && restore.turnId) {
+      const row = viewport.querySelector<HTMLElement>(
+        `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(restore.turnId)}"]`,
+      );
+      if (row) {
+        const delta = anchorScrollDelta(
+          { turnId: restore.turnId, viewportTop: restore.viewportTop },
+          row.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+        );
+        if (delta !== 0) {
+          const previousBehavior = viewport.style.scrollBehavior;
+          viewport.style.scrollBehavior = "auto";
+          viewport.scrollTop += delta;
+          viewport.style.scrollBehavior = previousBehavior;
+        }
+      }
+    }
+  }, [windowTick, active, viewportRef]);
   // Stream UI keeps completed turns' inline stream process visible instead of
   // the folded frame. Slimmed restored previews (…[truncated]) must hydrate
   // from turn_history_page so the visible stream never shows previews; hidden
@@ -11276,27 +11497,26 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
   const streamUiMode = useStreamUiMode();
   const streamArchive = useStreamArchive();
   const requestTurnHistory = useContext(TurnHistoryRequestContext);
-  const sessionId = renderedSession.session_id;
   useEffect(() => {
     if (!streamUiMode || streamArchive || !active) return;
     // Hydrate newest turn first: the landing view and its reading outline
     // belong to the newest turn, and each request chains further pages on
     // the Host; oldest-first order made the directory the user is looking
     // at wait behind every older turn's chained history pages.
-    for (const turn of turnsToAutoHydrate(visibleTurns, { streamUiMode, streamArchive, timelineActive: true })) {
+    for (const turn of turnsToAutoHydrate(mountedTurns, { streamUiMode, streamArchive, timelineActive: true })) {
       requestTurnHistory(sessionId, turn.turn_id);
     }
-  }, [streamUiMode, streamArchive, active, visibleTurns, sessionId, requestTurnHistory]);
+  }, [streamUiMode, streamArchive, active, mountedTurns, sessionId, requestTurnHistory]);
   const restartMarkers = useMemo(
     () =>
       visibleRuntimeRestartMarkers(
-        visibleTurns,
+        mountedTurns,
         renderedSession.messages.filter(
           (message) =>
             message.role === "system" && message.kind === "runtime_restart",
         ),
       ),
-    [renderedSession.messages, visibleTurns],
+    [renderedSession.messages, mountedTurns],
   );
   return (
     <section
@@ -11312,12 +11532,12 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
             `display: contents`, so it has no size a ResizeObserver could
             report. This wrapper's height follows the content and is the
             follow-latest watch's geometry signal (see armFollowSettleWatch). */}
-        <div className="session-timeline-content">
+        <div className="session-timeline-content" onFocus={onListFocus} onBlur={onListBlur}>
         {/* The dock carries the active session's working-turn cards; the
             turn frames inside this timeline must not duplicate them. */}
         <PendingCardsDockedContext.Provider value={active && dockEnabled}>
         {active && (() => {
-          const mountedIds = new Set(visibleTurns.map((turn) => turn.turn_id));
+          const mountedIds = new Set(mountedTurns.map((turn) => turn.turn_id));
           return Array.from(choicesByTurn.values()).flat().filter((choice) =>
             choice.session_id === sessionId && choice.state === "pending" && !mountedIds.has(choice.turn_id),
           ).map((choice) => (
@@ -11330,9 +11550,20 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
             />
           ));
         })()}
+        {window.hiddenOlder > 0 && (
+          <button
+            type="button"
+            className="timeline-window-nav earlier"
+            aria-expanded="false"
+            onClick={() => navigateWindow("older")}
+          >
+            {t("timeline.windowEarlier", { count: window.hiddenOlder })}
+          </button>
+        )}
         <VisibleTurnList
           sessionId={renderedSession.session_id}
-          turns={visibleTurns}
+          turns={mountedTurns}
+          newestTurnId={visibleTurns.at(-1)?.turn_id}
           turnProjection={renderedSession.turn_projection}
           restartMarkers={restartMarkers}
           isCancelling={active && isCancelling}
@@ -11351,6 +11582,25 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           onRequestToolGen={onRequestToolGen}
           onRequestMessageDelete={onRequestMessageDelete}
         />
+        {window.hiddenNewer > 0 && (
+          <button
+            type="button"
+            className="timeline-window-nav newer"
+            aria-expanded="false"
+            onClick={() => navigateWindow("newer")}
+          >
+            {t("timeline.windowNewer", { count: window.hiddenNewer })}
+          </button>
+        )}
+        {(window.hiddenNewer > 0 || windowViewRef.current.kind !== "latest") && (
+          <button
+            type="button"
+            className="timeline-window-nav latest"
+            onClick={() => navigateWindow("latest")}
+          >
+            {t("timeline.windowLatest")}
+          </button>
+        )}
       </PendingCardsDockedContext.Provider>
         </div>
       </MailboxSelfNameContext.Provider>
@@ -11486,6 +11736,9 @@ function TimemThread({
   turnJumpLocatedMissing,
   onTurnJumpLocate,
   onTurnJumpConsumed,
+  timelineRewindowRequest,
+  onTimelineRewindowConsumed,
+  onTimelineRewindow,
   onRetrySessionTurns,
   rejectedSubmitCommandIds,
   onConsumeRejectedSubmitCommandIds,
@@ -11505,6 +11758,7 @@ function TimemThread({
   uploadingAttachmentFile,
   imageUnsupportedEndpoint,
   loadingHistory,
+  historyPageCommit,
   pendingToolGenTurnIds,
   toolGenSessionBusy,
   selectedRoleIds,
@@ -11536,6 +11790,10 @@ function TimemThread({
   turnJumpLocatedMissing: boolean;
   onTurnJumpLocate: (sessionId: string, turnId: string) => boolean;
   onTurnJumpConsumed: () => void;
+  /** Re-window request for a loaded-but-unmounted jump target (see App). */
+  timelineRewindowRequest: { sessionId: string; turnId: string; nonce: number } | null;
+  onTimelineRewindowConsumed: () => void;
+  onTimelineRewindow: (sessionId: string, turnId: string) => void;
   onRetrySessionTurns: (sessionId: string) => void;
   rejectedSubmitCommandIds: ReadonlySet<string>;
   onConsumeRejectedSubmitCommandIds: (commandIds: ReadonlySet<string>) => void;
@@ -11557,6 +11815,7 @@ function TimemThread({
   uploadingAttachmentFile?: { name: string; bytes: number };
   imageUnsupportedEndpoint?: string;
   loadingHistory: boolean;
+  historyPageCommit: HistoryPageCommit | null;
   pendingToolGenTurnIds: Set<string>;
   toolGenSessionBusy: boolean;
   favoriteBySource: ReadonlyMap<string, ChatFavorite>;
@@ -11656,7 +11915,7 @@ function TimemThread({
     },
     [],
   );
-  const previousScrollMetrics = useRef<ScrollMetrics | null>(null);
+  const historyPageAnchorRef = useRef<{ commit: HistoryPageCommit; anchor: ViewportTurnAnchor } | null>(null);
   const sessionScrollPositionsRef = useRef<Map<string, SessionScrollPosition>>(
     new Map(),
   );
@@ -11667,9 +11926,6 @@ function TimemThread({
   // 最近一次程序贴底的位置。排队的 scroll 事件可能在内容增长或视口变矮后才到达。
   // 仍停在这个位置的跟随者没有主动离开底部。
   const lastFollowPinRef = useRef<number | null>(null);
-  // Set by the history-prepend restore effect; the timeline-signature follow
-  // effect consumes it so a prepend commit keeps its restored scroll position.
-  const preservedPrependFrameRef = useRef(false);
   const hydrationAnchorRef = useRef<{ sessionId: string; anchor: ViewportTurnAnchor } | null>(null);
   const followThreadLatest = useRef(true);
   // 用户反馈：收拢时整页仍在上下抖动（幅度小了，但方向来回）。跟随状态下只允许
@@ -11691,7 +11947,7 @@ function TimemThread({
     const viewport = viewportRef.current;
     if (!viewport) return;
     foldPinListeners.set(viewport, (metrics) => {
-      if (!followThreadLatest.current || followHoldOffRef.current || previousScrollMetrics.current) return;
+      if (!followThreadLatest.current || followHoldOffRef.current || historyPageAnchorRef.current) return;
       // Both the commit and scroll handlers must compare against the fold pin.
       // The next preview can grow before the queued scroll event arrives.
       lastScrollMetricsRef.current = metrics;
@@ -11713,7 +11969,7 @@ function TimemThread({
       resetStreamScrollGap();
       return;
     }
-    const pinned = followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current;
+    const pinned = followThreadLatest.current && !followHoldOffRef.current && !historyPageAnchorRef.current;
     resetStreamScrollGap();
     if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);
     if (pinned) lastFollowPinRef.current = viewport.scrollTop;
@@ -11753,7 +12009,7 @@ function TimemThread({
       if (
         followThreadLatest.current
         && !followHoldOffRef.current
-        && !previousScrollMetrics.current
+        && !historyPageAnchorRef.current
       ) {
         const target = streamContentScrollTop(viewport);
         if (target > viewport.scrollTop) viewport.scrollTop = target;
@@ -12333,6 +12589,16 @@ function TimemThread({
       : [];
   }, []);
 
+  // Mounted user-message anchors in order, as the Turn ids that own them.
+  const mountedUserMessageTurnIds = useCallback((): string[] => {
+    const ids: string[] = [];
+    for (const anchor of userMessageAnchors()) {
+      const id = anchor.closest<HTMLElement>("article[data-turn-id]")?.dataset.turnId;
+      if (id) ids.push(id);
+    }
+    return ids;
+  }, [userMessageAnchors]);
+
   const applyUserMessageNavigationLayout = useCallback(
     (next: { left?: number; overlap: "none" | "partial" | "full" }) => {
       if (userMessageNavigationHoverLockedRef.current) {
@@ -12439,12 +12705,28 @@ function TimemThread({
     const anchorOffsets = userMessageAnchorOffsetsRef.current;
     const nextUserMessageAvailable =
       adjacentUserMessageIndex(anchorOffsets, navigationTop, "next") >= 0;
+    // Past the mounted window's edge the arrows keep working: a history item
+    // (data) before the first mounted bubble or after the last one is still a
+    // reachable neighbour — navigateUserMessage re-windows onto it.
+    const mountedTurnIds = mountedUserMessageTurnIds();
+    const firstMountedIndex = userMessageHistory.findIndex(
+      (item) => item.turnId === mountedTurnIds[0],
+    );
+    const lastMountedIndex = userMessageHistory.findIndex(
+      (item) => item.turnId === mountedTurnIds.at(-1),
+    );
+    const earlierHistoryAvailable =
+      firstMountedIndex < 0 || firstMountedIndex > 0;
+    const laterHistoryAvailable =
+      lastMountedIndex < 0 || lastMountedIndex < userMessageHistory.length - 1;
     const next = {
       previous:
-        adjacentUserMessageIndex(anchorOffsets, navigationTop, "previous") >= 0,
-      next: nextUserMessageAvailable,
+        adjacentUserMessageIndex(anchorOffsets, navigationTop, "previous") >= 0 ||
+        (anchorOffsets.length > 0 && earlierHistoryAvailable),
+      next: nextUserMessageAvailable || (anchorOffsets.length > 0 && laterHistoryAvailable),
       bottom:
         !nextUserMessageAvailable &&
+        !(anchorOffsets.length > 0 && laterHistoryAvailable) &&
         !isNearScrollBottom({
           scrollTop: viewport.scrollTop,
           scrollHeight: viewport.scrollHeight - streamScrollGap,
@@ -12458,7 +12740,7 @@ function TimemThread({
         ? current
         : next,
     );
-  }, [userMessageNavigationOffset]);
+  }, [userMessageNavigationOffset, mountedUserMessageTurnIds, userMessageHistory]);
 
   const refreshUserMessageGeometry = useCallback(() => {
     const viewport = viewportRef.current;
@@ -12481,20 +12763,39 @@ function TimemThread({
     updateUserMessageNavigation();
   }, [updateUserMessageNavigation, userMessageAnchors]);
 
-  const scrollToUserMessageIndex = useCallback(
-    (index: number) => {
+  // Jump targets resolve against what is *mounted*, not what is held in
+  // data: the active pane reports its mounted Turn ids, and a target that
+  // is loaded but unmounted is re-windowed in before the jump consumes.
+  const mountedTimelineTurnIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const [mountedTimelineRevision, setMountedTimelineRevision] = useState(0);
+  const reportMountedTimelineTurnIds = useCallback((sessionId: string, ids: string[]) => {
+    const current = mountedTimelineTurnIdsRef.current.get(sessionId);
+    if (current && current.size === ids.length && ids.every((id) => current.has(id))) return;
+    mountedTimelineTurnIdsRef.current.set(sessionId, new Set(ids));
+    setMountedTimelineRevision((revision) => revision + 1);
+  }, []);
+  const turnJumpRenderedTurnIds = useMemo(
+    () =>
+      mountedTimelineTurnIdsRef.current.get(activeSessionId ?? "") ??
+      // Not yet reported (first frame): fall back to the data ids so the
+      // deadline/locate logic sees the same set the pane is about to mount.
+      new Set(turns.filter(turnShouldRenderInTimeline).map((turn) => turn.turn_id)),
+    // mountedTimelineRevision re-reads the ref after a pane reports.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [turns, activeSessionId, mountedTimelineRevision],
+  );
+  // "Loaded" means loaded *and* renderable: a Turn the timeline never
+  // mounts (turnShouldRenderInTimeline) is not re-windowable, and the
+  // request must follow the normal locate/pending path to its deadline.
+  const animateViewportTo = useCallback(
+    (targetTop: number, reducedMotion = prefersReducedMotion()) => {
       const viewport = viewportRef.current;
       if (!viewport) return;
-      const anchors = userMessageAnchors();
-      if (userMessageAnchorOffsetsRef.current.length !== anchors.length)
-        refreshUserMessageGeometry();
-      const anchorOffsets = userMessageAnchorOffsetsRef.current;
-      if (!anchors[index] || anchorOffsets[index] === undefined) return;
       followThreadLatest.current = false;
-      const targetTop = anchorOffsets[index] - userMessageNavigationOffset;
+      followHoldOffRef.current = true;
       if (userMessageNavigationAnimationRef.current !== null)
         cancelAnimationFrame(userMessageNavigationAnimationRef.current);
-      if (prefersReducedMotion()) {
+      if (reducedMotion) {
         viewport.scrollTop = targetTop;
         updateUserMessageNavigation();
         return;
@@ -12518,14 +12819,75 @@ function TimemThread({
       userMessageNavigationAnimationRef.current =
         requestAnimationFrame(animate);
     },
-    [
-      refreshUserMessageGeometry,
-      updateUserMessageNavigation,
-      userMessageAnchors,
-      userMessageNavigationOffset,
-    ],
+    [updateUserMessageNavigation],
   );
 
+  // User-message navigation resolves by Turn id, never by list index: the
+  // history list is derived from all loaded Turns while the anchors are the
+  // mounted window, so an index into one is not an index into the other. An
+  // unmounted target is re-windowed first; the pending scroll is consumed
+  // by the layout effect below once the target's bubble is mounted.
+  const pendingUserMessageScrollRef = useRef<{
+    sessionId: string;
+    turnId: string;
+    reducedMotion: boolean;
+  } | null>(null);
+  const scrollToUserMessageTurn = useCallback(
+    (turnId: string) => {
+      const viewport = viewportRef.current;
+      if (!viewport || !activeSessionId) return;
+      const article = viewport.querySelector<HTMLElement>(
+        `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(turnId)}"]`,
+      );
+      if (!article) {
+        pendingUserMessageScrollRef.current = {
+          sessionId: activeSessionId,
+          turnId,
+          reducedMotion: prefersReducedMotion(),
+        };
+        followHoldOffRef.current = true;
+        followThreadLatest.current = false;
+        onTimelineRewindow(activeSessionId, turnId);
+        return;
+      }
+      const anchor = article.querySelector<HTMLElement>("[data-user-message-anchor]");
+      if (!anchor) return;
+      const viewportTop = viewport.getBoundingClientRect().top;
+      const targetTop =
+        viewport.scrollTop + anchor.getBoundingClientRect().top - viewportTop - userMessageNavigationOffset;
+      animateViewportTo(targetTop);
+    },
+    [activeSessionId, onTimelineRewindow, userMessageNavigationOffset, animateViewportTo],
+  );
+  const scrollToUserMessageIndex = useCallback(
+    (index: number) => {
+      const item = userMessageHistory[index];
+      if (item) scrollToUserMessageTurn(item.turnId);
+    },
+    [userMessageHistory, scrollToUserMessageTurn],
+  );
+  // Consume a pending user-message scroll once its target is mounted.
+  useLayoutEffect(() => {
+    const pending = pendingUserMessageScrollRef.current;
+    if (!pending || pending.sessionId !== activeSessionId) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const article = viewport.querySelector<HTMLElement>(
+      `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(pending.turnId)}"]`,
+    );
+    if (!article) return;
+    pendingUserMessageScrollRef.current = null;
+    const anchor = article.querySelector<HTMLElement>("[data-user-message-anchor]");
+    if (!anchor) return;
+    const viewportTop = viewport.getBoundingClientRect().top;
+    const targetTop =
+      viewport.scrollTop + anchor.getBoundingClientRect().top - viewportTop - userMessageNavigationOffset;
+    animateViewportTo(targetTop, pending.reducedMotion);
+    // mountedTimelineRevision changes whenever the active pane reports a new
+    // mounted selection (a re-window commit), which is exactly when a
+    // pending target can appear; no per-render DOM probe otherwise.
+  }, [activeSessionId, mountedTimelineRevision, userMessageNavigationOffset, animateViewportTo]);
+  // Mounted user-message anchors in order, as the Turn ids that own them.
   const navigateUserMessage = useCallback(
     (direction: UserMessageNavigationDirection) => {
       const viewport = viewportRef.current;
@@ -12538,13 +12900,28 @@ function TimemThread({
         viewport.scrollTop + userMessageNavigationOffset,
         direction,
       );
-      if (index < 0) return;
-      scrollToUserMessageIndex(index);
+      const mountedTurnIds = mountedUserMessageTurnIds();
+      if (index >= 0 && mountedTurnIds[index]) {
+        scrollToUserMessageTurn(mountedTurnIds[index]);
+        return;
+      }
+      // Past the mounted window's edge: continue into the adjacent history
+      // item (data list, ordered like the anchors) — the target re-windows.
+      const currentTurnId = mountedTurnIds[Math.max(0, index === -1 ? 0 : index)];
+      const anchorIndex = userMessageHistory.findIndex((item) => item.turnId === currentTurnId);
+      const nextIndex =
+        direction === "previous"
+          ? (anchorIndex >= 0 ? anchorIndex - 1 : userMessageHistory.length - 1)
+          : anchorIndex + 1;
+      const next = userMessageHistory[nextIndex];
+      if (next) scrollToUserMessageTurn(next.turnId);
     },
     [
       refreshUserMessageGeometry,
-      scrollToUserMessageIndex,
+      scrollToUserMessageTurn,
       userMessageAnchors,
+      mountedUserMessageTurnIds,
+      userMessageHistory,
       userMessageNavigationOffset,
     ],
   );
@@ -12681,14 +13058,18 @@ function TimemThread({
         viewport.scrollTop + userMessageNavigationOffset,
         "previous",
       );
-      const next = index >= 0 ? index : 0;
+      const mountedTurnIds = mountedUserMessageTurnIds();
+      const turnId = mountedTurnIds[index >= 0 ? index : 0];
+      const next = turnId
+        ? userMessageHistory.findIndex((item) => item.turnId === turnId)
+        : -1;
       setUserMessageHistoryActiveIndex((current) =>
         current === next ? current : next,
       );
     };
     viewport.addEventListener("scroll", syncActive, { passive: true });
     return () => viewport.removeEventListener("scroll", syncActive);
-  }, [userMessageHistoryOpen, userMessageNavigationOffset]);
+  }, [userMessageHistoryOpen, userMessageNavigationOffset, mountedUserMessageTurnIds, userMessageHistory]);
 
   useLayoutEffect(() => {
     if (!userMessageHistoryOpen) return;
@@ -12698,6 +13079,27 @@ function TimemThread({
       ?.scrollIntoView({ block: "nearest" });
   }, [userMessageHistoryOpen, userMessageHistoryActiveIndex]);
 
+  // Mount-window callbacks (see SessionTimelinePane). Reading history leaves
+  // the bottom: new content must not pull the reader back. "Back to latest"
+  // mounts the latest window first; the pane signals the commit, and the
+  // thread re-arms following on it (pinned by the latest-window effect
+  // below, which keys on the window generation rather than the Turn id).
+  // True while the active pane shows the latest window. The latest-Turn pin
+  // effect below must not pull a reader in history back to the bottom.
+  const timelineLatestModeRef = useRef(true);
+  const timelineLatestModeBySessionRef = useRef<Map<string, boolean>>(new Map());
+  const onTimelineLatestModeChangeFor = useCallback((sessionId: string, isLatest: boolean) => {
+    timelineLatestModeBySessionRef.current.set(sessionId, isLatest);
+    if (sessionId === activeSessionIdRef.current) timelineLatestModeRef.current = isLatest;
+  }, []);
+  const leaveLatestForHistory = useCallback(() => {
+    followHoldOffRef.current = true;
+    followThreadLatest.current = false;
+    lastFollowPinRef.current = null;
+  }, []);
+  const [latestWindowRequest, setLatestWindowRequest] = useState(0);
+  const requestLatestWindow = useCallback(() => setLatestWindowRequest((n) => n + 1), []);
+  const [latestWindowMounted, setLatestWindowMounted] = useState(0);
   const navigateToThreadBottom = useCallback(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -12712,6 +13114,17 @@ function TimemThread({
       behavior: prefersReducedMotion() ? "auto" : "smooth",
     });
   }, []);
+  // Pin to the bottom on the commit that mounts the latest window.
+  useLayoutEffect(() => {
+    if (latestWindowMounted === 0) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    followHoldOffRef.current = false;
+    followThreadLatest.current = true;
+    viewport.scrollTop = streamContentScrollTop(viewport);
+    lastFollowPinRef.current = viewport.scrollTop;
+    armFollowSettleWatch(null);
+  }, [latestWindowMounted]);
 
   const navigateWorkingToThreadBottom = useCallback(() => {
     const viewport = viewportRef.current;
@@ -12917,7 +13330,7 @@ function TimemThread({
         !viewport.isConnected
         || !followThreadLatest.current
         || followHoldOffRef.current
-        || previousScrollMetrics.current
+        || historyPageAnchorRef.current
       ) return;
       const target = streamContentScrollTop(viewport);
       const rePinned = target > viewport.scrollTop;
@@ -12962,6 +13375,11 @@ function TimemThread({
     const position = sessionScrollPositionsRef.current.get(activeSessionId);
     followThreadLatest.current = position?.followLatest ?? true;
     followHoldOffRef.current = !followThreadLatest.current;
+    // The newly active pane keeps its own window view across caching; take
+    // its last reported mode so the pin effect below judges it correctly on
+    // this activation commit (the pane's own report lands one commit later).
+    timelineLatestModeRef.current =
+      timelineLatestModeBySessionRef.current.get(activeSessionId) ?? true;
     // Only a Session that already has a Turn needs the next turn-id effect to
     // treat this render as restoration. Leaving this marker on an empty Session
     // would incorrectly suppress its first real Turn's start scroll.
@@ -13003,12 +13421,26 @@ function TimemThread({
   // scrollIntoView 会落空，之后视口停在新会话底部。状态由纯函数判定，便于
   // 测试；pending 时不消费请求，等 session_turns 到达后的提交再试；会话已无
   // 省略 turns 却仍找不到目标，说明收藏指向已删除/轮转的内容，放弃请求。
-  const turnJumpRenderedTurnIds = useMemo(
-    () => new Set(turns.filter(turnShouldRenderInTimeline).map((turn) => turn.turn_id)),
-    [turns],
+  const turnJumpInData = useMemo(
+    () =>
+      turnJumpRequest !== null &&
+      turns.some(
+        (turn) => turn.turn_id === turnJumpRequest.turnId && turnShouldRenderInTimeline(turn),
+      ),
+    [turns, turnJumpRequest],
   );
   // turnJumpLocateRevision 只用于在 locate 应答到达时重新判定。
-  const turnJumpState = resolveTurnJumpState({
+  // A loaded-but-unmounted target is a local re-window (no Host request):
+  // it is neither consume (the row does not exist yet) nor locate (the
+  // Host already sent it). The pane applies it; the next pass mounts the
+  // target and the jump consumes.
+  const turnJumpState =
+    turnJumpRequest !== null &&
+    turnJumpRequest.sessionId === (activeSessionId ?? "") &&
+    !turnJumpRenderedTurnIds.has(turnJumpRequest.turnId) &&
+    turnJumpInData
+      ? "rewindow"
+      : resolveTurnJumpState({
     request: turnJumpRequest,
     activeSessionId: activeSessionId ?? "",
     turnsOmitted: activeSession?.turns_omitted === true,
@@ -13016,10 +13448,24 @@ function TimemThread({
     locatedMissing: turnJumpLocatedMissing,
   });
   void turnJumpLocateRevision;
+  // One re-window per request (tracked by nonce): the pane keeps its
+  // window until the next navigation, so a repeat would be a no-op anyway.
+  const turnJumpRewindowSentRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (turnJumpState !== "rewindow" || !turnJumpRequest) return;
+    if (turnJumpRewindowSentRef.current === turnJumpRequest.nonce) return;
+    turnJumpRewindowSentRef.current = turnJumpRequest.nonce;
+    onTimelineRewindow(turnJumpRequest.sessionId, turnJumpRequest.turnId);
+  }, [turnJumpState, turnJumpRequest, onTimelineRewindow]);
   // 兜底截止：Host 不回 session_turns / session_turn_located（或一直回不来）时
   // 不能永远挂着请求。依赖里的 turnJumpRequest 保证新请求重新计时。
   useEffect(() => {
-    if ((turnJumpState !== "pending" && turnJumpState !== "locate") || !turnJumpRequest) return;
+    if (
+      turnJumpState !== "pending" &&
+      turnJumpState !== "locate" &&
+      turnJumpState !== "rewindow"
+    ) return;
+    if (!turnJumpRequest) return;
     const timer = window.setTimeout(() => onTurnJumpConsumed(), TURN_JUMP_PENDING_DEADLINE_MS);
     return () => window.clearTimeout(timer);
   }, [turnJumpState, turnJumpRequest, onTurnJumpConsumed]);
@@ -13180,30 +13626,25 @@ function TimemThread({
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    const previous = previousScrollMetrics.current;
-    if (!viewport || !previous) return;
-    viewport.scrollTop = preservePrependScrollTop(
-      previous,
-      viewport.scrollHeight,
-    );
-    previousScrollMetrics.current = null;
-    // The same commit also changes the timeline signature; the bottom
-    // follower must not override this restored position one effect later.
-    preservedPrependFrameRef.current = true;
-  }, [turns.length]);
-
-  useLayoutEffect(() => {
-    const viewport = viewportRef.current;
     if (!viewport || !latestTurn?.turn_id) return;
     if (restoredSessionIdRef.current === activeSessionId) {
       restoredSessionIdRef.current = undefined;
+      return;
+    }
+    // A new Turn (own submission, teammate mail, queued input) must not move
+    // a reader who is in an earlier window; the Turn stays mounted as the
+    // one active extra and "Newer"/"Back to latest" remain reachable.
+    if (historyPageAnchorRef.current?.commit === historyPageCommit && historyPageCommit?.sessionId === activeSessionId) return;
+    if (!timelineLatestModeRef.current) {
+      followHoldOffRef.current = true;
+      followThreadLatest.current = false;
       return;
     }
     followThreadLatest.current = true;
     viewport.scrollTop = streamContentScrollTop(viewport);
     lastFollowPinRef.current = viewport.scrollTop;
     const frame = window.requestAnimationFrame(() => {
-      if (!followThreadLatest.current || previousScrollMetrics.current) return;
+      if (!followThreadLatest.current || historyPageAnchorRef.current) return;
       viewport.scrollTop = streamContentScrollTop(viewport);
       lastFollowPinRef.current = viewport.scrollTop;
     });
@@ -13215,13 +13656,17 @@ function TimemThread({
   // 后执行的 effect 赢，避免 reduced-motion 的同步滚动被贴底覆盖。
   useLayoutEffect(() => {
     if (turnJumpState !== "consume") return;
-    onTurnJumpConsumed();
     const viewport = viewportRef.current;
     if (!viewport || !activeSessionId) return;
     const element = viewport.querySelector<HTMLElement>(
       `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(turnJumpRequest?.turnId ?? "")}"]`,
     );
+    // Consume only once the target row is mounted: the first commit after a
+    // Session switch may still resolve against data ids before the pane has
+    // reported its mounted selection; leaving the request pending lets the
+    // re-window pass (or the deadline) decide on the next commit.
     if (!element) return;
+    onTurnJumpConsumed();
     // 跳转是明确的阅读意图：脱钩贴底跟随，之后新内容到达不再把视口拉回底部。
     followHoldOffRef.current = true;
     followThreadLatest.current = false;
@@ -13258,14 +13703,10 @@ function TimemThread({
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    if (preservedPrependFrameRef.current) {
-      preservedPrependFrameRef.current = false;
-      return;
-    }
     if (
       !viewport ||
       !followThreadLatest.current ||
-      previousScrollMetrics.current
+      historyPageAnchorRef.current
     )
       return;
     // 只跟随「变高」：变矮（工具收纳、工作过程归档）绝不能把内容整体推下去。
@@ -13277,21 +13718,20 @@ function TimemThread({
     }
   }, [latestTurnVersion]);
 
-  // Pin the captured hydration anchor back to its viewport offset. Growth
-  // above the anchor is cancelled by an equal scrollTop correction; growth at
-  // or below it leaves the delta at zero. A bottom follower is already pinned
-  // by the effect above and never fights this correction.
+  // One correction for a committed page and/or hydration. Page identity is
+  // independent of Turn count, cursor changes, and the pending-button render.
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    const captured = hydrationAnchorRef.current;
+    const page = historyPageAnchorRef.current;
+    const matchingPage = page && page.commit === historyPageCommit;
+    if (matchingPage || (page && page.commit.sessionId !== activeSessionId)) {
+      historyPageAnchorRef.current = null;
+    }
+    const hydration = hydrationAnchorRef.current;
     hydrationAnchorRef.current = null;
-    if (!viewport || !captured) return;
-    if (
-      captured.sessionId !== activeSessionId
-      || followThreadLatest.current
-      || previousScrollMetrics.current
-    )
-      return;
+    const captured = matchingPage ? { sessionId: page.commit.sessionId, anchor: page.anchor } : hydration;
+    if (!viewport || !captured || captured.sessionId !== activeSessionId ||
+        followThreadLatest.current || (matchingPage && turnJumpState === "consume")) return;
     const element = viewport.querySelector<HTMLElement>(
       `[data-session-timeline-active="true"] article[data-turn-id="${globalThis.CSS.escape(captured.anchor.turnId)}"]`,
     );
@@ -13305,7 +13745,7 @@ function TimemThread({
     viewport.style.scrollBehavior = "auto";
     viewport.scrollTop += delta;
     viewport.style.scrollBehavior = previousBehavior;
-  }, [latestTurnVersion, activeSessionId]);
+  }, [latestTurnVersion, activeSessionId, historyPageCommit]);
 
   // The hydration event handler lives in the App shell and commits through
   // session state; the viewport captures its anchor synchronously on request
@@ -13328,9 +13768,21 @@ function TimemThread({
         ? { sessionId, anchor }
         : null;
     };
+    const capturePage = (event: Event) => {
+      const commit = (event as CustomEvent<HistoryPageCommit>).detail;
+      const viewport = viewportRef.current;
+      if (commit.sessionId !== renderedSessionIdRef.current || !viewport) return;
+      const anchor = captureViewportTurnAnchor(viewport);
+      historyPageAnchorRef.current = anchor ? { commit, anchor } : null;
+      if (anchor) leaveLatestForHistory();
+    };
     window.addEventListener(HYDRATION_ANCHOR_CAPTURE_EVENT, capture);
-    return () => window.removeEventListener(HYDRATION_ANCHOR_CAPTURE_EVENT, capture);
-  }, [activeSessionId]);
+    window.addEventListener(HISTORY_PAGE_ANCHOR_CAPTURE_EVENT, capturePage);
+    return () => {
+      window.removeEventListener(HYDRATION_ANCHOR_CAPTURE_EVENT, capture);
+      window.removeEventListener(HISTORY_PAGE_ANCHOR_CAPTURE_EVENT, capturePage);
+    };
+  }, [activeSessionId, leaveLatestForHistory]);
 
   // Completed-turn hydration (events_slimmed -> full events) and history
   // prepends move every turn below the changed one. Nothing inside those
@@ -13346,12 +13798,6 @@ function TimemThread({
   const loadEarlierTurns = () => {
     if (sessionInteractionLocked) return;
     if (!activeSession || !canLoadStoredHistory || loadingHistory) return;
-    if (viewportRef.current) {
-      previousScrollMetrics.current = {
-        scrollTop: viewportRef.current.scrollTop,
-        scrollHeight: viewportRef.current.scrollHeight,
-      };
-    }
     onLoadMoreHistory(activeSession);
   };
   const submitDraft = () => {
@@ -13545,22 +13991,22 @@ function TimemThread({
             const contentTop = streamContentScrollTop(event.currentTarget);
             if (event.currentTarget.scrollTop > contentTop + 1) {
               event.currentTarget.scrollTop = contentTop;
-              // 用户滚进内容底边的预留空槽就是「回到最新内容」。这里必须恢复
-              // 跟随：此前提前 return 会把 followThreadLatest 留在 false，之后
-              // 新内容到达时不再自动贴底（表现为滚到底也不跟）。
-              followHoldOffRef.current = false;
-              followThreadLatest.current = true;
-              setThreadAwayFromBottom(false);
+              // An anchored window can also hit its local bottom after a
+              // clamped Newer landing. Only the latest window can resume.
+              const atLatest = timelineLatestModeRef.current;
+              followHoldOffRef.current = !atLatest;
+              followThreadLatest.current = atLatest;
+              setThreadAwayFromBottom(!atLatest);
               lastScrollMetricsRef.current = {
                 scrollTop: event.currentTarget.scrollTop,
                 scrollHeight: event.currentTarget.scrollHeight,
                 clientHeight: event.currentTarget.clientHeight,
               };
-              lastFollowPinRef.current = event.currentTarget.scrollTop;
+              lastFollowPinRef.current = atLatest ? event.currentTarget.scrollTop : null;
               if (activeSessionId)
                 sessionScrollPositionsRef.current.set(activeSessionId, {
                   scrollTop: event.currentTarget.scrollTop,
-                  followLatest: true,
+                  followLatest: atLatest,
                 });
               return;
             }
@@ -13593,11 +14039,13 @@ function TimemThread({
             && lastFollowPinRef.current !== null
             && Math.abs(currentMetrics.scrollTop - lastFollowPinRef.current) <= 1;
           const contentHeight = currentMetrics.scrollHeight - streamScrollGap;
-          const follow = resolveFollowLatest({
-            holdOff: followHoldOffRef.current,
-            nearBottom: atPin || isNearScrollBottom({ ...currentMetrics, scrollHeight: contentHeight }),
-            distanceToBottom: contentHeight - currentMetrics.scrollTop - currentMetrics.clientHeight,
-          });
+          const follow = !timelineLatestModeRef.current
+            ? { follow: false, holdOff: true }
+            : resolveFollowLatest({
+                holdOff: followHoldOffRef.current,
+                nearBottom: atPin || isNearScrollBottom({ ...currentMetrics, scrollHeight: contentHeight }),
+                distanceToBottom: contentHeight - currentMetrics.scrollTop - currentMetrics.clientHeight,
+              });
           followHoldOffRef.current = follow.holdOff;
           followThreadLatest.current = follow.follow;
           setThreadAwayFromBottom(!follow.follow);
@@ -13683,6 +14131,23 @@ function TimemThread({
             onChoiceReply={onChoiceReply}
             onRequestToolGen={onRequestToolGen}
             onRequestMessageDelete={onRequestMessageDelete}
+            viewportRef={viewportRef}
+            rewindowRequest={
+              timelineRewindowRequest?.sessionId === session.session_id ? timelineRewindowRequest : null
+            }
+            onRewindowConsumed={onTimelineRewindowConsumed}
+            onMountedTurnIdsChange={reportMountedTimelineTurnIds}
+            onLeaveLatest={leaveLatestForHistory}
+            onRequestLatest={() => {
+              leaveLatestForHistory();
+              setLatestWindowMounted(0);
+              requestLatestWindow();
+            }}
+            latestWindowRequest={session.session_id === activeSessionId ? latestWindowRequest : 0}
+            onLatestWindowMounted={setLatestWindowMounted}
+            onLatestModeChange={(isLatest) =>
+              onTimelineLatestModeChangeFor(session.session_id, isLatest)
+            }
           />
         ))}
         <div

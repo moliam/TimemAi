@@ -40,7 +40,7 @@ describe("thread latest-content following", () => {
       /followThreadLatest\.current = true;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\);\s*lastFollowPinRef\.current = viewport\.scrollTop;\s*const frame = window\.requestAnimationFrame/,
     );
     expect(source).toMatch(
-      /if \(!followThreadLatest\.current \|\| previousScrollMetrics\.current\) return;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\);\s*lastFollowPinRef\.current = viewport\.scrollTop;/,
+      /if \(!followThreadLatest\.current \|\| historyPageAnchorRef\.current\) return;\s*viewport\.scrollTop = streamContentScrollTop\(viewport\);\s*lastFollowPinRef\.current = viewport\.scrollTop;/,
     );
     expect(source).toContain("window.cancelAnimationFrame(frame)");
   });
@@ -55,7 +55,7 @@ describe("thread latest-content following", () => {
     expect(reset).toContain("if (streamScrollGap <= 0) return;");
     // Only a follower that the user has not detached from is re-pinned; a
     // pending history-prepend preservation owns the scroll position instead.
-    expect(reset).toContain("followThreadLatest.current && !followHoldOffRef.current && !previousScrollMetrics.current");
+    expect(reset).toContain("followThreadLatest.current && !followHoldOffRef.current && !historyPageAnchorRef.current");
     // The gap must be cleared before the target is computed so the content
     // bottom (gap excluded) is the new scroll position.
     expect(reset.indexOf("resetStreamScrollGap();")).toBeLessThan(reset.indexOf("if (pinned) viewport.scrollTop = streamContentScrollTop(viewport);"));
@@ -71,7 +71,7 @@ describe("thread latest-content following", () => {
     // skip the re-pin on the very frame it is needed for.
     const resetAt = source.indexOf("const resetStreamScrollGapFollowed = useCallback(() => {");
     for (const ref of [
-      "const previousScrollMetrics = useRef",
+      "const historyPageAnchorRef = useRef",
       "const followThreadLatest = useRef",
       "const followHoldOffRef = useRef(false);",
     ]) {
@@ -141,7 +141,7 @@ describe("thread latest-content following", () => {
     expect(arm).toContain("!viewport.isConnected");
     expect(arm).toContain("!followThreadLatest.current");
     expect(arm).toContain("followHoldOffRef.current");
-    expect(arm).toContain("previousScrollMetrics.current");
+    expect(arm).toContain("historyPageAnchorRef.current");
     // Only ever moves down to the content bottom.
     expect(arm).toContain("const target = streamContentScrollTop(viewport);");
     expect(arm).toContain("if (target > viewport.scrollTop) viewport.scrollTop = target;");
@@ -155,14 +155,16 @@ describe("thread latest-content following", () => {
     // The pane carries a real content box so the size watch has something
     // to observe; it is a plain block that does not change the pane layout.
     expect(styles).toContain(".session-timeline-content { display: block; }");
-    expect(source).toContain('<div className="session-timeline-content">');
+    // The wrapper may carry React props (focus tracking); only its presence
+    // and class are the geometry invariant.
+    expect(source).toMatch(/<div\s+className="session-timeline-content"[\s>]/);
     expect(stop).toContain("window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);");
     expect(stop).toContain("window.cancelAnimationFrame(");
     expect(stop).toContain("restoredFollowWatchRef.current = null;");
     // Every ref the arming callback closes over must be declared before it.
     for (const ref of [
       "const viewportRef = useRef",
-      "const previousScrollMetrics = useRef",
+      "const historyPageAnchorRef = useRef",
       "const followThreadLatest = useRef",
       "const followHoldOffRef = useRef(false);",
       "const restoredFollowFrameRef = useRef",

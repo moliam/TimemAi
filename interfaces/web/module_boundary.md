@@ -397,6 +397,41 @@ It may contain:
   taller viewport), and a fold reserves its gap whenever the view sits at
   the content bottom, so no version-less commit can leave the view short or
   let a fold clamp it to older content.
+- The Turn timeline mounts a bounded window, never every loaded Turn. The
+  data keeps up to `MAX_CLIENT_TURNS` Turns; the active and cached panes mount
+  only `TIMELINE_MOUNT_WINDOW` (60) of them, selected by one render-driving
+  UI view state per pane: "the latest window" or "a window anchored on a
+  stable Turn id at a row offset". No newest-relative counters and no second
+  history: a live append or a Host prepend cannot move a reader who is in an
+  anchored window. "Earlier" shifts by one step (`K − TIMELINE_WINDOW_OVERLAP`)
+  and keeps the row that headed the window before the shift mounted as the
+  anchor at `step` rows from the top, so the reader's viewport offset is
+  restored on the commit (`anchorScrollDelta`); "Newer" lands on the first
+  previously hidden row by ID after the final window mounts (including a
+  clamped tail or a working extra), without restoring follow or moving focus.
+  It is shown whenever newer loaded rows are hidden, and
+  "Back to latest" mounts the latest window first and pins the bottom on that
+  commit. For a matching stored-history page applied to the active pane, capture
+  a visible mounted Turn by ID and viewport offset before the commit and
+  restore it once after the commit if still mounted. Cursor exhaustion can
+  remove the load-earlier control even on an empty page, so total scroll-height
+  changes cannot be used as the displacement. Unrelated renders or replies
+  for an inactive pane must not apply the correction or reattach follow.
+  The mounted selection is one shared value for rendering, automatic
+  Turn-history hydration, restart markers and the pending-choice dock
+  fallback; the archive default still uses the Session's true newest Turn id,
+  not the newest mounted row. Explicit extras are bounded: the active
+  (working) Turn (at most one) and a focused article immediately adjacent to
+  the window (the range grows to K+1, never further). A jump target (chat
+  library, user-message navigation) is mounted by re-windowing before the
+  jump consumes; a loaded-but-unmounted target is a local re-window, an
+  unloaded one is one Host `session_turn_locate`. While the active pane is
+  not on the latest window, a new Turn or a resize must not re-enable
+  follow-latest: the latest-Turn pin effect consults the pane's reported
+  window mode instead of assuming the reader is at the bottom. User-message
+  navigation resolves by Turn id (the history list is derived from all
+  loaded Turns; the anchors are the mounted window, so an index into one is
+  not an index into the other) and keeps working past the window edge.
 - Portaled final-answer outline geometry coalesces resize invalidations by frame
   with a cancellable pending-only timer fallback. A collapsed sibling must not
   leave an old absolute outline position extending the scrollable area when

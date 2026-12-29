@@ -1056,6 +1056,9 @@ export const zh = {
     detailPreviewKept: "已保留本轮预览，原始历史未改动。",
     historyLoading: "正在加载更早的记录…",
     turnsLoadFailed: "聊天内容未加载，点击重试",
+    windowEarlier: "更早的 {count} 轮",
+    windowNewer: "更新的 {count} 轮",
+    windowLatest: "回到最新",
   },
   endpoints: {
     shareExport: "分享",

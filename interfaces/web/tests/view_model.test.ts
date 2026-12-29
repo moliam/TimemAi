@@ -4762,6 +4762,34 @@ describe("web topic view model", () => {
     );
   });
 
+  it("documents that a page prepended to a saturated history is trimmed away entirely, target included", () => {
+    // Reproduced case behind the mount-window jump rule. A Host locate answers
+    // one page (records ending at the target); the client already holds
+    // MAX_CLIENT_TURNS, and the prepend keeps only the newest MAX_CLIENT_TURNS
+    // by array order, so the whole prepended page (indices 0..49) is dropped —
+    // not just rows before the target. The jump therefore cannot reach the
+    // target even though the Host answered, and stays pending until its
+    // deadline. Kept as the regression record for whichever bounded option
+    // the lead chooses; it asserts current behaviour, not a desired one.
+    const current = session("session_saturated");
+    current.turns = Array.from(
+      { length: MAX_CLIENT_TURNS },
+      (_, index) => ({ ...turn(`turn_${index}`, "finished"), created_at_ms: 100_000 + index }),
+    );
+    const page = Array.from({ length: 50 }, (_, index): ChatHistoryRecord => ({
+      type: "message",
+      role: "user",
+      turn_id: `located_${index}`,
+      created_at_ms: index + 1,
+      content: `located ${index}`,
+    }));
+    expect(turnsFromHistoryRecords(page)).toHaveLength(50);
+    const restored = prependHistoryRecords(current, page);
+    expect(restored.turns).toHaveLength(MAX_CLIENT_TURNS);
+    expect(restored.turns.filter((item) => item.turn_id.startsWith("located_"))).toHaveLength(0);
+    expect(restored.turns[0]?.turn_id).toBe("turn_0");
+  });
+
   it("keeps repeated live event bursts bounded and isolated across sessions", () => {
     const totalEvents = 1500;
     let sessions = Array.from({ length: 5 }, (_, index) =>

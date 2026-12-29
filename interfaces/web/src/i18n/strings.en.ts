@@ -1059,6 +1059,9 @@ export const en: Strings = {
     detailPreviewKept: "The preview is still available. Stored history is unchanged.",
     historyLoading: "Loading earlier records…",
     turnsLoadFailed: "Chat history did not load. Retry",
+    windowEarlier: "Earlier {count} turns",
+    windowNewer: "Newer {count} turns",
+    windowLatest: "Back to latest",
   },
   endpoints: {
     shareExport: "Share",
