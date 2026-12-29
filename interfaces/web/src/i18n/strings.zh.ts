@@ -853,6 +853,8 @@ export const zh = {
     inspectRuntimeSettings: "查看运行设置",
     inspectCurrentDirectory: "查看当前目录",
     changeDirectoryTo: "切换目录到",
+    waitEventAction: "等待工作更新",
+    waitEventTimeout: "等待工作更新（超时: {timeout}）",
     readLines: "{start}–{end} 行",
     fileEditsChip: "{count} 个文件 · +{added} −{removed}",
     resultPreview: "结果",

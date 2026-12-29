@@ -544,7 +544,70 @@ async function main() {
    for(const type of ['keyDown','keyUp']) await browser.call('Input.dispatchKeyEvent',{type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
    await waitFor(()=>browser.evaluate(`(${output})?.textContent==='file tail'`),'keyboard reopens result');
   }
-  console.log('PASS tool presentation: ordinary/stream elapsed alignment, no trailing eyes, copy/reopen results, Eye self_tool, single CircleX failure icon, inline memo/search, single palette, size on disclosure, semantic summaries, standalone user-readable timer lifecycle rows, pointer/keyboard, light/dark, 390px');
+  // wait_event work card: one human header with the exact typed timeout, no
+  // raw tool name or argument in the visible row or its accessibility labels,
+  // the raw arguments only inside the expanded diagnostic details.
+  const waitTool=(id,input,meta={})=>({event_id:id,source:'core_topic',created_at_ms:Date.now(),payload:{session_id:'session-1',state:{name:'running'},topic:{name:'core.action',attributes:{}},payload:{action:'wait_event',action_id:id,status:'completed',input,...meta}}});
+  host.setSession(makeSession({turns:[{...turn('turn-1'),events:[
+   waitTool('we-600',{timeout_secs:600},{elapsed_ms:1000,event:'finish'}),
+   waitTool('we-1800',{timeout_secs:1800},{elapsed_ms:1000,event:'finish'}),
+   waitTool('we-1801',{timeout_secs:1801},{elapsed_ms:1000,event:'finish'}),
+   waitTool('we-65',{timeout_secs:65},{elapsed_ms:1000,event:'finish'}),
+   waitTool('we-primitive',600,{elapsed_ms:1000,event:'finish'}),
+   waitTool('we-failed',{timeout_secs:600},{elapsed_ms:1000,status:'failed',event:'finish'}),
+   waitTool('we-running',{timeout_secs:600},{status:'running',event:'start'}),
+  ]}]}));
+  const waitRows=`[...document.querySelectorAll('.stream-tool-head')].filter(r=>r.querySelector('.wait-event-tool-icon,.tool-failure-icon'))`;
+  for(const locale of ['zh','en']) {
+   await browser.evaluate(`localStorage.setItem('timem-web-locale-v1',${JSON.stringify(locale)}); localStorage.setItem('timem-web-stream-ui-mode-v1','false')`);
+   await browser.call('Page.reload');
+   await waitFor(()=>browser.evaluate(`document.querySelectorAll('.wait-event-tool-icon').length===6`),'wait_event rows rendered '+locale);
+   const copy=locale==='zh'
+    ? {action:'等待工作更新',m600:'等待工作更新（超时: 10min）',m1800:'等待工作更新（超时: 30min）',m65:'等待工作更新（超时: 1min 5s）'}
+    : {action:'Waiting for work updates',m600:'Waiting for work updates (timeout: 10min)',m1800:'Waiting for work updates (timeout: 30min)',m65:'Waiting for work updates (timeout: 1min 5s)'};
+   for(const width of [1280,320]) {
+    await browser.call('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:width<600});
+    for(const theme of ['dark','light']) {
+     await browser.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+     const info=await browser.evaluate(`(() => ${waitRows}.map(row => ({
+       preview: row.querySelector('.wait-event-tool-preview')?.textContent ?? null,
+       iconTitle: row.querySelector('.wait-event-tool-icon')?.getAttribute('title') ?? null,
+       iconSr: row.querySelector('.wait-event-tool-icon .sr-only')?.textContent ?? null,
+       iconSize: (() => { const svg=row.querySelector('.wait-event-tool-icon svg'); if(!svg) return null; const r=svg.getBoundingClientRect(); return [r.width,r.height]; })(),
+       color: (() => { const i=row.querySelector('.wait-event-tool-icon'); return i?getComputedStyle(i).color:null; })(),
+       circleX: !!row.querySelector('.tool-failure-icon .lucide-circle-x'),
+       running: !!row.querySelector('.stream-tool-dot'),
+       text: row.textContent.replace(/\\s+/g,' ').trim(),
+       ariaLabel: row.getAttribute('aria-label') ?? '',
+       overflow: row.scrollWidth > row.clientWidth + 1,
+     })))()`);
+     assert(info.length===7,'seven wait_event rows '+[locale,width,theme].join('/'));
+     const previews=info.map(r=>r.preview);
+     const count=t=>previews.filter(p=>p===t).length;
+     assert(count(copy.m600)===3,'600 completed, failed and running rows read 10min '+[locale,width,theme].join('/'));
+     assert(count(copy.m1800)===1,'1800 reads 30min '+[locale,width,theme].join('/'));
+     assert(count(copy.m65)===1,'65 reads 1min 5s '+[locale,width,theme].join('/'));
+     assert(count(copy.action)===2,'out-of-range 1801 and primitive input rows read the action without a duration '+[locale,width,theme].join('/'));
+     assert(info.filter(r=>r.circleX).length===1,'failed row alone shows CircleX '+[locale,width,theme].join('/'));
+     assert(info.filter(r=>r.running).length===1,'running row alone carries the running marker '+[locale,width,theme].join('/'));
+     assert(info.every(r=>!/wait_event|timeout_secs/.test(r.text)&&!/wait_event|timeout_secs/.test(r.ariaLabel)),'no raw name or argument in visible text or aria-label '+[locale,width,theme].join('/'));
+     assert(info.filter(r=>!r.circleX).every(r=>r.iconTitle===copy.action&&r.iconSr===copy.action),'icon title and sr-only carry the localized action '+[locale,width,theme].join('/'));
+     assert(info.filter(r=>!r.circleX).every(r=>r.iconSize&&Math.abs(r.iconSize[0]-14)<0.6&&Math.abs(r.iconSize[1]-14)<0.6),'icon is 14px '+[locale,width,theme].join('/'));
+     assert(info.every(r=>!r.overflow),'no horizontal overflow '+[locale,width,theme].join('/'));
+     const expectedColor=theme==='dark'?'rgb(154, 167, 184)':'rgb(91, 107, 128)';
+     assert(info.filter(r=>!r.circleX).every(r=>r.color===expectedColor),'icon colour follows the theme '+[locale,width,theme].join('/'));
+    }
+   }
+   // The raw arguments stay available in the expanded diagnostic details.
+   await browser.call('Emulation.setDeviceMetricsOverride',{width:1280,height:1000,deviceScaleFactor:1,mobile:false});
+   const firstWait=`(${waitRows})[0]`;
+   await browser.evaluate(`(${firstWait}).click()`);
+   await waitFor(()=>browser.evaluate(`(${firstWait}).getAttribute('aria-expanded')==='true'`),'wait_event details expand '+locale);
+   const waitDetail=`((${firstWait}).parentElement.innerText)`;
+   assert(await browser.evaluate(`/${'timeout_secs=600'}/.test(${waitDetail})`),'expanded details keep timeout_secs=600 '+locale);
+   assert(await browser.evaluate(`!/${'timeout_secs'}/.test((${firstWait}).innerText)`),'collapsed header never shows timeout_secs '+locale);
+  }
+  console.log('PASS tool presentation: ordinary/stream elapsed alignment, no trailing eyes, copy/reopen results, Eye self_tool, single CircleX failure icon, inline memo/search, single palette, size on disclosure, semantic summaries, standalone user-readable timer lifecycle rows, pointer/keyboard, light/dark, 390px, wait_event human header with exact timeout (zh/en, 1280/320, light/dark, raw args only in details)');
  } finally {await browser.close();await host.close();}
 }
 await main();

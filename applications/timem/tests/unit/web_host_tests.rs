@@ -12876,18 +12876,38 @@ async fn file_preview_link_endpoint_is_session_scoped_and_serves_text() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+struct PreviewFixtureDir(PathBuf);
+
+impl PreviewFixtureDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(unique_web_id("reader_fixture"));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PreviewFixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 // Exercise the serving path (including query deserialization and file reads),
 // not just the grammar lookup table or a standalone highlighting helper.
 async fn file_preview_fixture(name: &str, source: &[u8], query: &str) -> String {
-    let state = routing_test_state();
-    let dir = std::env::temp_dir().join(unique_web_id("reader_fixture"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
+    let dir = PreviewFixtureDir::new();
+    let path = dir.path().join(name);
     std::fs::write(&path, source).unwrap();
-    let token = state
-        .file_previews
-        .issue(path, file_preview::preview_roots(&dir, &[]))
-        .unwrap();
+    file_preview_fixture_at(path, file_preview::preview_roots(dir.path(), &[]), query).await
+}
+
+async fn file_preview_fixture_at(path: PathBuf, roots: Vec<PathBuf>, query: &str) -> String {
+    let state = routing_test_state();
+    let token = state.file_previews.issue(path, roots).unwrap();
     let uri = format!("/api/file-preview/{token}?{query}")
         .parse()
         .unwrap();
@@ -12897,8 +12917,7 @@ async fn file_preview_fixture(name: &str, source: &[u8], query: &str) -> String 
         Query::try_from_uri(&uri).unwrap(),
     )
     .await;
-    std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "{name}");
+    assert_eq!(response.status(), StatusCode::OK, "{query}");
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert!(response.headers()["content-security-policy"]
         .to_str()
@@ -13022,6 +13041,186 @@ async fn file_preview_renders_markdown_safely() {
     assert!(html.contains("rel=\"noopener noreferrer\""));
     assert!(html.contains("View source"));
     assert!(!html.contains("href=\"secret.png\""));
+}
+
+#[tokio::test]
+async fn file_preview_html_reads_inert_markup_and_preserves_source_controls() {
+    let source = br#"<!doctype html><html><head><title>Page title</title><style>p { color: red; }</style></head><body>
+<h1 id="outside" style="color:red">Report</h1><p>Intro <strong>bold</strong>; <a href="elsewhere.html">keep label</a></p>
+<ul><li>Entry</li></ul><table><tr><th>Key</th><td>Value</td></tr></table>
+<template><p>Hidden template</p></template><form><p>Hidden form</p></form><script type="application/json">{}</script>
+<img src="missing.png" alt="Missing chart" srcset="other.png 2x"><img src="data:image/png;base64,AA" alt="Provided data">
+</body></html>"#;
+    for name in ["report.html", "REPORT.HTM"] {
+        let html = file_preview_fixture(name, source, "theme=light&lang=zh").await;
+        for visible in [
+            "<h1>Report</h1>",
+            "<strong>bold</strong>",
+            "keep label</p>",
+            "<li>Entry</li>",
+            "<th>Key</th>",
+            "<td>Value</td>",
+            "alt=\"Missing chart\"",
+            "alt=\"Provided data\"",
+            "查看源码",
+            "?download=true",
+            "theme=light&amp;lang=zh&amp;view=source",
+        ] {
+            assert!(html.contains(visible), "missing {visible}");
+        }
+        for dropped in [
+            "<script",
+            "Hidden template",
+            "Hidden form",
+            "p { color: red; }",
+            "id=\"outside\"",
+            "elsewhere.html",
+            "missing.png",
+            "other.png",
+            "data:image/png;base64,AA",
+        ] {
+            assert!(!html.contains(dropped), "unexpected {dropped}");
+        }
+        let html = file_preview_fixture(name, source, "line=2&theme=light&lang=zh").await;
+        assert!(html.contains("id=\"L2\""));
+        assert!(html.contains("href=\"#L2\""));
+        assert!(html.contains("theme=light&amp;lang=zh&amp;view=rendered"));
+        assert!(!html.contains("class=\"md-body html-body\""));
+    }
+    let html = file_preview_fixture("invalid.html", b"<p>\xff report</p>", "").await;
+    assert!(html.contains("supports UTF-8 only; showing source"));
+    let html = file_preview_fixture("oversized.html", &vec![b'x'; 1024 * 1024 + 1], "").await;
+    assert!(html.contains("Document is too large; showing source"));
+    let html = file_preview_fixture("dense.html", "<br>".repeat(24_001).as_bytes(), "").await;
+    assert!(html.contains("Document is too large; showing source"));
+}
+
+#[tokio::test]
+async fn file_preview_html_renders_svg_and_mermaid_without_raw_document_markup() {
+    let source = br#"<h1>Figures</h1>
+<svg viewBox="0 0 80 40" aria-label="Inline shapes"><rect width="80" height="40" fill="blue"/><circle cx="15" cy="15" r="10" fill="white"/></svg>
+<svg viewBox="0 0 9000 9000" aria-label="Too large"><circle cx="15" cy="15" r="10"/></svg>
+<svg aria-label="Empty drawing"></svg>
+<pre class="mermaid">flowchart TD
+A[Start] --> B[Finish]</pre><pre><code class="language-mermaid">not a diagram</code></pre>
+<pre>flowchart TD
+C[Plain] --> D[Text]</pre>"#;
+    let html = file_preview_fixture("figures.html", source, "").await;
+    let png = html
+        .split_once("src=\"data:image/png;base64,")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, png).unwrap();
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    assert_eq!((decoder.info().width, decoder.info().height), (80, 40));
+    let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+    decoder.next_frame(&mut pixels).unwrap();
+    assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+    let center = (15 * 80 + 15) * 4;
+    assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
+    assert!(html.contains("src=\"data:image/svg+xml;charset=utf-8,"));
+    assert!(html.contains("<pre><code>not a diagram</code></pre>"));
+    assert!(html.contains("C[Plain] --&gt; D[Text]") || html.contains("C[Plain] --> D[Text]"));
+    assert_eq!(
+        html.matches("<svg").count(),
+        1,
+        "only Timem's download icon uses inline SVG"
+    );
+    assert!(html.contains("<img alt=\"Too large\">"));
+    assert!(html.contains("<img alt=\"Empty drawing\">"));
+}
+
+#[tokio::test]
+async fn file_preview_html_assets_stay_beneath_the_document_parent_and_a_root() {
+    const DRAWING: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"><rect width="5" height="5"/></svg>"#;
+    let workspace = PreviewFixtureDir::new();
+    let other_root = PreviewFixtureDir::new();
+    let report = workspace.path().join("report");
+    let assets = report.join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    for original in [
+        report.join("local.svg"),
+        assets.join("child.svg"),
+        workspace.path().join("elsewhere.svg"),
+        other_root.path().join("figure.svg"),
+    ] {
+        std::fs::write(original, DRAWING).unwrap();
+    }
+    let mut source = format!(
+        r#"<img src="local.svg" alt="same"><img src="./assets/child.svg" alt="child">
+<img src="../elsewhere.svg" alt="parent"><img src="{0}" alt="absolute">"#,
+        super::html_escape(&other_root.path().join("figure.svg").to_string_lossy()),
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(other_root.path(), assets.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(assets.join("child.svg"), report.join("linked.svg")).unwrap();
+        source.push_str(r#"<img src="assets/linked-dir/figure.svg" alt="directory link"><img src="linked.svg" alt="file link">"#);
+    }
+    source.push_str(r#"<img src="assets/child.svg?x=1" alt="query"><img src="%2e%2e/elsewhere.svg" alt="encoded"><img src="assets/missing.svg" alt="missing">"#);
+    let document = report.join("reading.html");
+    std::fs::write(&document, source).unwrap();
+    let roots = file_preview::preview_roots(workspace.path(), &[other_root.path().to_path_buf()]);
+    let html = file_preview_fixture_at(document, roots, "").await;
+    for allowed in ["same", "child"] {
+        assert!(html.contains(&format!(r#"alt="{allowed}" src="data:image/png;base64,"#)));
+    }
+    for omitted in ["parent", "absolute", "query", "encoded", "missing"] {
+        assert!(html.contains(&format!(r#"<img alt="{omitted}">"#)));
+    }
+    #[cfg(unix)]
+    for omitted in ["directory link", "file link"] {
+        assert!(html.contains(&format!(r#"<img alt="{omitted}">"#)));
+    }
+}
+
+#[tokio::test]
+async fn file_preview_html_bounds_asset_attempts_and_aggregate_reads() {
+    let workspace = PreviewFixtureDir::new();
+    let report = workspace.path();
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[0, 64, 255])
+            .unwrap();
+    }
+    std::fs::write(report.join("good.png"), bytes).unwrap();
+    std::fs::write(report.join("oversized.png"), vec![0; 512 * 1024 + 1]).unwrap();
+    std::fs::write(report.join("not-png.png"), vec![0; 512 * 1024]).unwrap();
+    let document = report.join("reading.html");
+    for prelude in [
+        r#"<img src="missing.png">"#.repeat(16),
+        r#"<img src="not-png.png">"#.repeat(2),
+    ] {
+        let source = format!(r#"{prelude}<img src="good.png" alt="over budget">"#);
+        std::fs::write(&document, source).unwrap();
+        let html = file_preview_fixture_at(
+            document.clone(),
+            file_preview::preview_roots(report, &[]),
+            "",
+        )
+        .await;
+        assert!(html.contains(r#"<img alt="over budget">"#));
+        assert!(!html.contains("data:image/png;"));
+    }
+    std::fs::write(
+        &document,
+        r#"<img src="oversized.png" alt="oversized"><img src="good.png" alt="within budget">"#,
+    )
+    .unwrap();
+    let html =
+        file_preview_fixture_at(document, file_preview::preview_roots(report, &[]), "").await;
+    assert!(html.contains(r#"<img alt="oversized">"#));
+    assert!(html.contains(r#"<img alt="within budget" src="data:image/png;base64,"#));
 }
 
 #[tokio::test]

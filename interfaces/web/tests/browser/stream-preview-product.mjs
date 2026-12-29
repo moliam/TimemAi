@@ -4,9 +4,9 @@ import { createStartupDiagnostics, sessionButton } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -330,8 +330,10 @@ async function startBrowser(url) {
     });
     let sequence = 0;
     const requests = new Map();
+    const subscribers = new Map();
     socket.addEventListener("message", ({ data }) => {
       const message = JSON.parse(String(data));
+      if (message.method) for (const listener of subscribers.get(message.method) ?? []) listener(message.params);
       if (!message.id || !requests.has(message.id)) return;
       const { resolve, reject } = requests.get(message.id);
       requests.delete(message.id);
@@ -355,6 +357,11 @@ async function startBrowser(url) {
     };
     return {
       call, evaluate,
+      subscribe(method, listener) {
+        if (!subscribers.has(method)) subscribers.set(method, new Set());
+        subscribers.get(method).add(listener);
+        return () => subscribers.get(method).delete(listener);
+      },
       async close() {
         socket.close();
         await stopBrowserProcess(child, profile);
@@ -609,6 +616,111 @@ async function verifyMarkdown(browser) {
   console.log("PASS actual file link: long Markdown scrolls by wheel and keyboard, renders safely and switches to source");
 }
 
+const htmlPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAIAAABxZ0isAAAAFElEQVR4nGNUyVjLgA0wYRWlkwQAuIUBRYammNwAAAAASUVORK5CYII=", "base64");
+const htmlJpeg = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAABv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJsApG3/2Q==", "base64");
+const svgFixture = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 54 30"><rect width="54" height="30" fill="blue"/><circle cx="15" cy="15" r="9" fill="white"/></svg>';
+
+async function prepareHtmlReader(mem) {
+  const report = join(mem, "report");
+  await mkdir(join(report, "images"), {recursive:true});
+  await writeFile(join(report, "local.png"), htmlPng);
+  await writeFile(join(report, "images", "child.jpg"), htmlJpeg);
+  await writeFile(join(report, "images", "diagram.svg"), svgFixture);
+  await writeFile(join(report, "images", "wrong.jpg"), "Not a JPEG file");
+  await writeFile(join(mem, "outside.png"), htmlPng);
+  await writeFile(join(report, "brief.html"), `<!doctype html><html lang="en"><head>
+<title>Fixture</title><style>p { color: red; }</style><link rel="stylesheet" href="/fixture.css">
+</head><body>
+<h1 id="author-styles" style="color:red">Reading brief</h1><p>Useful <strong>formatting</strong>.</p>
+<ul><li>First</li></ul><table><thead><tr><th>Key</th></tr></thead><tbody><tr><td>Value</td></tr></tbody></table>
+<p><a href="/fixture-page">Plain label</a></p><script type="application/json">{"kind":"example"}</script>
+<img alt="Same directory" src="local.png" srcset="/fixture-extra.png 2x"><img alt="Child directory" src="./images/child.jpg">
+<img alt="Referenced drawing" src="images/diagram.svg">${svgFixture.replace('<svg ', '<svg aria-label="Inline drawing" ')}
+<pre class="mermaid">flowchart LR
+A[确认] --> B[完成]</pre><pre><code class="language-mermaid">not a diagram</code></pre>
+<img alt="Missing" src="images/missing.png"><img alt="Remote" src="https://example.invalid/chart.png">
+<img alt="Outside" src="../outside.png"><img alt="Wrong type" src="images/wrong.jpg">
+<img alt="Provided data" src="data:image/png;base64,AA">
+</body></html>`);
+}
+
+async function verifyHtmlReader(browser, chatUrl) {
+  const find = fragment => `Array.from(document.querySelectorAll('.turn-final-delivery .markdown-local-file-link')).find(a => a.dataset.localFile.endsWith('report/brief.html') && a.textContent === ${JSON.stringify(fragment ? 'HTML source line' : 'HTML brief')})`;
+  async function click(fragment) {
+    const before = new Set((await browser.call("Target.getTargets")).targetInfos.map(t => t.targetId));
+    const clicked = await browser.call("Runtime.evaluate", {
+      expression: `(() => {const link = ${find(fragment)}; if (!link) return false; link.click(); return true;})()`,
+      userGesture: true,
+    });
+    assert(!clicked.exceptionDetails && clicked.result?.value === true, `missing HTML chat link (line=${fragment})`);
+    let popup;
+    await waitFor(async () => {
+      popup = (await browser.call("Target.getTargets")).targetInfos.find(t => !before.has(t.targetId) && t.type === "page" && t.url.includes("/api/file-preview/"));
+      return !!popup;
+    }, "HTML reader did not open from chat");
+    const url = new URL(popup.url);
+    assert(!url.searchParams.has("token") && !url.href.includes("brief.html"), "HTML reader exposed a path or credential");
+    await browser.call("Target.closeTarget", {targetId: popup.targetId});
+    await browser.call("Page.bringToFront");
+    return url;
+  }
+  const readerUrl = await click(false);
+  const lineUrl = await click(true);
+  assert(lineUrl.hash === "#L4" && lineUrl.searchParams.get("line") === "4", "HTML line link lost its anchor");
+  assert(!readerUrl.searchParams.has("line"), "ordinary HTML link unexpectedly requested source");
+  for (const [theme, lang, width] of [["dark", "en", 1440], ["light", "zh", 390]]) {
+    readerUrl.searchParams.set("theme", theme);
+    readerUrl.searchParams.set("lang", lang);
+    await browser.call("Emulation.setDeviceMetricsOverride", {width, height: 820, deviceScaleFactor: 1, mobile: false});
+    const network = [];
+    const stopObserving = browser.subscribe("Network.requestWillBeSent", e => network.push(e.request.url));
+    await browser.call("Network.enable");
+    await browser.call("Network.setCacheDisabled", {cacheDisabled:true});
+    await browser.call("Page.navigate", {url: readerUrl.href});
+    const loaded = `document.readyState === 'complete' && document.documentElement.dataset.theme === '${theme}' && !!document.querySelector('.html-body')`;
+    await waitFor(() => browser.evaluate(loaded), `HTML reading did not load (${theme})`);
+    const evidence = await browser.evaluate(`(() => {
+      const body = document.querySelector('.html-body');
+      return { heading: body.querySelector('h1')?.textContent, table: body.querySelector('td')?.textContent,
+        bold: body.querySelector('strong')?.textContent, item: body.querySelector('li')?.textContent,
+        label: body.textContent.includes('Plain label'), fallback: body.querySelector('pre code')?.textContent,
+        active: !!body.querySelector('a, form, frame, iframe, script, style, link, object, embed, svg, [srcset], [style], [id]'),
+        images: [...body.querySelectorAll('img')].map(img=>[img.alt, img.naturalWidth, img.getAttribute('src')?.slice(0, 30) ?? null]),
+        chinese: decodeURIComponent(body.querySelector('img[alt=Mermaid]')?.src ?? '').includes('确认')
+          && decodeURIComponent(body.querySelector('img[alt=Mermaid]')?.src ?? '').includes('完成'),
+        overflow: document.documentElement.scrollWidth > innerWidth + 1,
+        resources: performance.getEntriesByType('resource').map(e => e.name),
+        download: document.querySelector('header .download')?.getAttribute('href'),
+        source: document.querySelector('nav a')?.href };
+    })()`);
+    stopObserving();
+    const csp = (await fetch(readerUrl)).headers.get("content-security-policy");
+    assert(csp?.includes("default-src 'none'") && csp.includes("img-src data:") && !csp.includes("img-src 'self'"), "HTML CSP did not isolate image sources");
+    assert(evidence.heading === "Reading brief" && evidence.table === "Value" && evidence.bold === "formatting" && evidence.item === "First" && evidence.label && !evidence.active && !evidence.overflow, `HTML structure: ${JSON.stringify(evidence)}`);
+    const good = ['Same directory', 'Child directory', 'Referenced drawing', 'Inline drawing', 'Mermaid'];
+    assert(good.every(alt => evidence.images.some(img => img[0] === alt && img[1] > 0 && img[2]?.startsWith('data:image/'))) && evidence.chinese && evidence.fallback === "not a diagram", `HTML image decoding/fallback: ${JSON.stringify(evidence)}`);
+    const omitted = ['Missing', 'Remote', 'Outside', 'Wrong type', 'Provided data'];
+    assert(omitted.every(alt => evidence.images.some(img => img[0] === alt && img[1] === 0 && img[2] === null)), `HTML image alt fallback: ${JSON.stringify(evidence)}`);
+    assert(network.filter(url => !url.startsWith("data:")).every(url => url === readerUrl.href)
+      && network.includes(readerUrl.href) && evidence.resources.every(url => url.startsWith("data:")),
+      `HTML reader made document subrequests: ${JSON.stringify({network,resources:evidence.resources})}`);
+    assert(evidence.download === '?download=true', 'HTML reader lost download');
+    assert(new URL(evidence.source).searchParams.get('theme') === theme && new URL(evidence.source).searchParams.get('lang') === lang, 'HTML source link lost view settings');
+    await browser.evaluate(`document.querySelector('nav a').click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.row code') && !document.querySelector('.html-body')`), `HTML source did not open (${theme})`);
+    const back = await browser.evaluate(`document.querySelector('nav a').href`);
+    assert(new URL(back).searchParams.get('view') === 'rendered' && new URL(back).searchParams.get('lang') === lang, 'HTML source lost reading toggle');
+  }
+  await browser.call("Page.navigate", {url: lineUrl.href});
+  await waitFor(() => browser.evaluate(`document.querySelector(':target')?.id === 'L4' && !document.querySelector('.html-body')`), 'HTML line click did not open the source row');
+  const download = new URL("?download=true", readerUrl);
+  const payload = await fetch(download);
+  assert(payload.ok && payload.headers.get('content-disposition')?.startsWith('attachment;') && (await payload.text()).includes('<h1 id="author-styles"'), 'HTML download did not preserve original source as attachment');
+  await browser.call("Page.navigate", {url: chatUrl});
+  await waitFor(() => browser.evaluate(`!!document.querySelector('.turn-final-delivery .markdown-local-file-link')`), 'chat did not return after HTML checks');
+  console.log('PASS actual chat click -> HTML ticket: static structure, PNG/JPEG, two SVG inputs, Chinese Mermaid, source/line/download, light/dark, no document network');
+}
+
 async function main() {
   const mem = await mkdtemp(join(tmpdir(), "timem-stream-product-"));
   // Every byte selector below must address this fixture, not an incidental
@@ -619,8 +731,19 @@ async function main() {
   const scenario = process.env.STREAM_PREVIEW_SCENARIO ?? "normal";
   const protocol = process.env.STREAM_PREVIEW_PROTOCOL ?? "xml";
   const promptFixture = scenario === "normal" && protocol === "xml" && process.env.STREAM_UI_MODE !== "false";
-  const origin = `http://127.0.0.1:${process.env.TIMEM_STREAM_TEST_PORT ?? "18987"}`;
+  const port = process.env.TIMEM_STREAM_TEST_PORT ?? "18987";
+  // Optional remote-style smoke: run only in a network namespace with a
+  // documentation address on loopback and no external interface or route.
+  const remote = process.env.TIMEM_HTML_READER_REMOTE === "1";
+  const origin = `http://${remote ? "192.0.2.20" : "127.0.0.1"}:${port}`;
   const readerFixture = protocol === "native" && process.env.STREAM_UI_MODE !== "false" && scenario === "normal";
+  assert(!remote || readerFixture, "remote-style mode is for the HTML reader scenario");
+  if (remote) {
+    const interfaces = networkInterfaces();
+    assert(Object.keys(interfaces).every(name => name === "lo")
+      && interfaces.lo?.some(address => address.address === "192.0.2.20"),
+      "remote-style smoke requires an isolated network namespace with 192.0.2.20 on lo");
+  }
   let svgId, chartId, draftId;
   const selfFixture = scenario === "timem-aboutme" && protocol === "native";
   const diagramFixture = scenario === "diagram" && protocol === "native";
@@ -628,11 +751,13 @@ async function main() {
   const chart = "flowchart LR\nA[确认] --> B[完成]";
   let summary = readerFixture ? [
     "HTTP final", "[reader.ts:1350](reader.ts#L1350) and [guide.md](guide.md)",
+    "[HTML brief](report/brief.html) and [HTML source line](report/brief.html#L4)",
     "```mermaid\nflowchart LR\nA[确认] --> B[完成]\n```",
     "```mermaid\nbroken-graph\n```", "```text\nflowchart LR\nA --> B\n```",
   ].join("\n\n") : "HTTP final";
   if (readerFixture) {
     await prepareDefaultServers(mem);
+    await prepareHtmlReader(mem);
     const lines = Array.from({length: 1520}, (_, i) => `const value${i + 1}: number = ${i + 1};`);
     lines[1348] = "// Start here";
     lines[1349] = 'const answer: string = "<value>"; // result';
@@ -817,8 +942,8 @@ async function main() {
   });
   await new Promise(resolve => model.listen(0,"127.0.0.1",resolve));
   const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root,"../../target/debug/timem");
-  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",new URL(origin).port,...(diagramFixture || selfFixture ? ["--bash-approval","approve"] : [])], {
-    ...(diagramFixture || selfFixture ? {cwd:mem} : {}),
+  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",port,...(remote ? ["--public", "--public-host", "192.0.2.20"] : []),...(diagramFixture || selfFixture ? ["--bash-approval","approve"] : [])], {
+    ...(remote || diagramFixture || selfFixture ? {cwd:mem} : {}),
     env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
   });
   let logs = "";
@@ -844,8 +969,20 @@ async function main() {
     assert(modelInputs[1].includes("stream readfile acceptance fixture"), "fixture content missing from next model input");
   };
   try {
-    await waitFor(async()=>{try{return (await fetch(`${origin}/`)).ok;}catch{return false;}},"product did not start",30000);
-    socket = new WebSocket(`${origin.replace("http:", "ws:")}/ws`);
+    let access;
+    await waitFor(async()=>{try {
+      if (remote) {
+        const info = JSON.parse(await readFile(join(mem,"web_instance.json"), "utf8"));
+        if (info.pid !== child.pid || !info.token) return false;
+        access = info.token;
+      }
+      return (await fetch(`${origin}/${access ? `?token=${encodeURIComponent(access)}` : ""}`)).ok;
+    } catch { return false; }},"product did not start",30000);
+    if (remote) {
+      assert((await fetch(`${origin}/`)).status === 401, "remote Host did not require authentication");
+      assert((await fetch(`${origin}/api/file-preview-links`, {method:"POST", headers:{"Content-Type":"application/json"}, body:'{"session_id":"fixture","path":"brief.html"}'})).status === 401, "remote reader ticket issuance did not require authentication");
+    }
+    socket = new WebSocket(`${origin.replace("http:", "ws:")}/ws${access ? `?token=${encodeURIComponent(access)}` : ""}`);
     let sessionId;
     socket.addEventListener("message",({data})=>{let e=JSON.parse(String(data)); received.push(e); if(e.type==="semantic_event")e=e.event; if(e.type==="session_created")sessionId=e.session.session_id;});
     await new Promise((resolve,reject)=>{socket.addEventListener("open",resolve,{once:true});socket.addEventListener("error",reject,{once:true});});
@@ -858,7 +995,7 @@ async function main() {
     await waitFor(()=>received.some(e=>e.type==="command_ack" && e.command_id==="fixture-endpoint" && e.status==="committed"),"endpoint creation failed");
     socket.send(JSON.stringify({type:"model_endpoint_apply",command_id:"fixture-apply",session_id:sessionId,endpoint_id:"e2e-stream"}));
     await waitFor(()=>received.some(e=>e.type==="command_ack" && e.command_id==="fixture-apply" && e.status==="committed"),"endpoint apply failed");
-    browser = await startBrowser(`${origin}/`);
+    browser = await startBrowser(`${origin}/${access ? `?token=${encodeURIComponent(access)}` : ""}`);
     // The CDP target may still be on about:blank right after creation, where
     // localStorage access is denied; wait until the app origin is live.
     await waitFor(async () => {
@@ -1146,9 +1283,13 @@ async function main() {
       await verifyDiagram(browser);
       await verifySkills(browser, mem, waitFor, socket, modelInputs, sessionId);
     }
-    if (readerFixture) { await verifyReader(browser, chatUrl); await verifyMarkdown(browser); }
+    if (readerFixture) {
+      await verifyHtmlReader(browser, chatUrl);
+      await verifyReader(browser, chatUrl);
+      await verifyMarkdown(browser);
+    }
     console.log(`PASS actual Host + HTTP SSE + Chrome: api=${responses ? "responses" : "chat"} protocol=${protocol} scenario=${scenario}; browser submission, early preview, final persisted and restored on reload`);
-  } catch(error) { console.error(logs); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }
+  } catch(error) { console.error(logs.replace(/([?&]token=)[^\s&#]+/gu, "$1[redacted]")); console.error("product process", {pid:child.pid, exitCode:child.exitCode, signalCode:child.signalCode}); console.error("requests",requests); console.error("received event types", received.map(e => e.type)); console.error("command acknowledgements", JSON.stringify(received.filter(e => e.type === "command_ack"))); console.error("action evidence", JSON.stringify(received.flatMap(raw => { const e=raw.type === "semantic_event" ? raw.event : raw; return e.event?.topic?.name === "core.action" ? [e.event.payload] : []; }))); console.error("host errors", JSON.stringify(received.filter(e => JSON.stringify(e).includes("host_error")))); if(browser)console.error(await browser.evaluate("document.body.innerText")); throw error; }
   finally {
     release?.(); releaseFinal?.(); releaseAnswer?.(); socket?.close(); if(browser)await browser.close();
     child.kill("SIGTERM"); await waitForProcessExit(child,5000);

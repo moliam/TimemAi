@@ -1581,6 +1581,12 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 测试看护：`file_preview_renders_markdown_safely`、`file_preview_markdown_line_opens_source_and_view_links_keep_context`、`file_preview_renders_csv_as_an_escaped_table`、`file_preview_misclassified_rich_files_fall_back_to_source`、`file_preview_burst_beyond_render_slots_queues_instead_of_rejecting`；Chrome `stream-preview-product.mjs` 在桌面和窄屏验证长 Markdown 可用滚轮与键盘滚到底、工具栏保持可见，并覆盖安全渲染和源码切换。
 - 渲染并发：文本/Markdown/CSV 解析是 CPU 密集，全局最多 4 个并发渲染槽；槽满时请求最多等待 5 秒排队而不是立即 `503`，只有槽位一直不释放才返回「预览繁忙」。原先 `try_acquire` 让第 5 个并发预览直接失败，用户同时打开多个文件预览会随机看到繁忙提示，也让 `timem` 并行测试随机失败（根因是进程级信号量被多个测试运行时共享）。
 
+## 本地 HTML 静态阅读与图片
+
+- 同一 WebUI 本地文件链接和临时票据：`.html` / `.htm` 默认正文，支持源码、行定位、原文下载、主题和语言，无新访问入口。只使用 Timem 样式；外链保留文字，原网页脚本、导航及嵌入资源不执行。
+- Host `file_preview_html_*` 在现有签发/预览边界检查白名单、UTF-8 与预算回退、SVG 实际尺寸/像素、无原始 SVG 输出、显式 Mermaid 和无效图的源码、PNG/SVG 同目录与子目录、父级/根间/符号链接拒绝和读预算。
+- `STREAM_PREVIEW_PROTOCOL=native STREAM_PREVIEW_SCENARIO=normal` 的 `stream-preview-product.mjs` 检查真实聊天点击、PNG/JPEG、相对/内联 SVG、中文 Mermaid、缺失/越界/远程/类型不符等 alt 回退、浏览器无文档子请求，以及明暗/中英/窄屏、源码行和下载。可设 `TIMEM_HTML_READER_REMOTE=1`，在仅有 `lo` 且配置 `192.0.2.20` 的隔离网络命名空间额外验证远程鉴权，使用测试二进制和全新 MEM。
+
 ## 2026-12-18 GPT-6.2 Sol / GPT-6.3 Astra 模板纳入内置目录
 
 - 触发背景：用户的 `gpt-6.2-sol`、`gpt-6.3-astra` 接入点只能绑到 `openai/gpt-6.1-sol` 模板，被误套"原生函数调用禁用 Chat Completions"约束，目录声明与真实模型身份不一致。

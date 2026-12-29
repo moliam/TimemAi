@@ -1,6 +1,6 @@
 import { isArtifactId } from "./artifact_reference";
 import { parseModelError } from "./model_error";
-import { builtInToolBanner, fileEditsPresentation, mailboxPresentation, memorySearchPresentation, memoPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation } from "./tool_presentation";
+import { builtInToolBanner, fileEditsPresentation, mailboxPresentation, memorySearchPresentation, memoPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, waitEventPresentation } from "./tool_presentation";
 import type { MarkdownOutlineItem } from "./markdown_outline";
 import {
   Activity,
@@ -3165,6 +3165,7 @@ export function activityFromTopic(event: CoreTopicEvent): Activity | null {
         memory_search: memorySearchPresentation(action, redactedInput),
         self_tool: selfToolPresentation(action, redactedInput),
         memo: memoPresentation(action, redactedInput),
+        wait_event: waitEventPresentation(action, redactedInput),
       };
       const banner = builtInToolBanner(action, redactedInput, presentations);
       return {
@@ -3467,6 +3468,7 @@ export function toolDisplayName(name: string) {
   if (name === "capmgr") return "CapMgr";
   if (name === "self_tool") return "Self Tool";
   if (name === "timer_after" || name === "timer_every" || name === "timer_on" || name === "timer_cancel") return "Timer";
+  if (name === "wait_event") return t("tools.waitEventAction");
   return name;
 }
 

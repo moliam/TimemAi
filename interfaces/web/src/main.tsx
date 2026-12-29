@@ -11,7 +11,7 @@ import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
 import { ChoiceCard, ChoiceSettledRow, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
-import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon } from "./tool_invocation";
+import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon, WaitEventIcon, WaitEventInvocation } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
@@ -16534,6 +16534,7 @@ function ToolActivityIcon({
     );
   if (activity.run_bash_edit) return <RunBashEditIcon />;
   if (activity.timer) return <TimerToolIcon />;
+  if (activity.wait_event) return <WaitEventIcon />;
   if (activity.mailbox) return <MailboxIcon />;
   if (activity.readfile) return <ReadFileIcon />;
   if (activity.memory_search) return <MemorySearchIcon />;
@@ -16558,7 +16559,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
     activity.tool_name || activity.title,
     activity.tool_mode,
   );
-  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
+  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox || !!activity.wait_event;
   const code = activity.code?.trim();
   // 收纳前（运行中或新近完成）命令体最多 5 行；收纳后永久单行。
   // 用户反馈：收纳要连续、不能瞬移——先把整块平滑收拢，收拢结束再换成收纳后的
@@ -16669,7 +16670,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
         <b><ToolActivityIcon activity={activity} toolName={toolName} failed={isToolActivityFailed(status)} /></b>
         {status === "background_running" && <span className="stream-tool-background">(bg)</span>}
         {/* 标题层级：命令文本 > run_bash 编辑路径（无命令文本时）> 结构化调用 > 首个文件名回退。 */}
-            {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
+            {(!open || editsAutoOpen) && invocationPreview ? <span className="stream-tool-command-preview tool-invocation-preview" title={invocationPreview}>{invocationPreview.replace(/\s+/g, " ")}{multilineCommand ? " …" : ""}</span> : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : activity.wait_event ? <WaitEventInvocation wait={activity.wait_event} /> : (!open || editsAutoOpen) && activity.edits?.length ? <span className="stream-tool-command-preview tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</span> : null}
           </>
         )}
         {!running && activity.edits?.length ? <FileEditsChip edits={activity.edits} onActivate={revealDiffOnly} /> : null}
@@ -18608,7 +18609,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
     const timer = window.setInterval(updateElapsed, 1_000);
     return () => window.clearInterval(timer);
   }, [activity.createdAt, pollingActivity, running, waitBudgetMs]);
-  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox;
+  const structuredInvocation = !!activity.banner || !!activity.run_bash_edit || !!activity.readfile || !!activity.memory_search || !!activity.self_tool || !!activity.mailbox || !!activity.wait_event;
   // 同流式行：run_bash 编辑行优先用命令文本作标题（路径仅在无命令文本时回退）。
   const invocationPreview = activity.tool_name === "sub_answer" || (structuredInvocation && !activity.run_bash_edit) ? undefined : toolInvocationPreview(activity);
   const detail = activity.banner ? undefined : activity.detail?.trim();
@@ -18654,7 +18655,7 @@ function ToolActivity({ activity }: { activity: Activity }) {
       <code className="tool-activity-command tool-invocation-preview" title={invocationPreview}>
         {invocationPreview}{multilineCommand ? " …" : ""}
       </code>
-    ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
+    ) : activity.run_bash_edit ? <RunBashEditInvocation edit={activity.run_bash_edit} /> : activity.timer ? <TimerInvocation timer={activity.timer} /> : activity.mailbox ? <MailboxInvocation mailbox={activity.mailbox} /> : activity.readfile ? <ReadFileInvocation file={activity.readfile} /> : activity.memory_search ? <MemorySearchInvocation search={activity.memory_search} /> : activity.self_tool ? <SelfToolInvocation operation={activity.self_tool} /> : activity.wait_event ? <WaitEventInvocation wait={activity.wait_event} /> : (!open || editsAutoOpen) && activity.edits?.length ? (
       <code className="tool-activity-command tool-invocation-preview">{activity.edits[0]?.path.split("/").pop()}</code>
     ) : null}
         </>

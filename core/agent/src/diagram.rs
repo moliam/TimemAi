@@ -7,7 +7,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use roxmltree::{Document, Node, ParsingOptions};
 use rquickjs_core::{Context, Function, Promise, Runtime};
 use serde_json::{json, Value};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const REVIEW: &str = "core.diagram.review";
 pub const RESULT: &str = "core.diagram.result";
@@ -301,7 +301,12 @@ impl std::fmt::Debug for Renderer {
 }
 
 impl Renderer {
-    pub(crate) fn check(self, source: &str, deadline: Instant) -> rquickjs_core::Result<String> {
+    fn call<A: for<'js> rquickjs_core::function::IntoArgs<'js>>(
+        self,
+        function: &str,
+        args: A,
+        deadline: Instant,
+    ) -> rquickjs_core::Result<String> {
         let rt = Runtime::new()?;
         rt.set_memory_limit(48 * 1024 * 1024);
         rt.set_max_stack_size(512 * 1024);
@@ -309,11 +314,32 @@ impl Renderer {
         // Bare QuickJS has no filesystem, timers, DOM, network or module loader.
         Context::full(&rt)?.with(|ctx| {
             ctx.eval::<(), _>(self.0)?;
-            let check: Function = ctx.globals().get("timemCheck")?;
-            let promise: Promise = check.call((source,))?;
+            let function: Function = ctx.globals().get(function)?;
+            let promise: Promise = function.call(args)?;
             promise.finish::<String>()
         })
     }
+
+    pub(crate) fn check(self, source: &str, deadline: Instant) -> rquickjs_core::Result<String> {
+        self.call("timemCheck", (source,), deadline)
+    }
+}
+
+/// The product's bundled Mermaid renderer, with the same sandbox and engine
+/// limits as the diagram checker. Returns only the worker's image data URL;
+/// callers must not decode it into browser document markup.
+pub fn render_mermaid_image(program: &'static str, source: &str, dark: bool) -> Option<String> {
+    const PREFIX: &str = "data:image/svg+xml;charset=utf-8,";
+    const MAX_IMAGE_BYTES: usize = PREFIX.len() + 3 * 400_000;
+    if !valid_mermaid_size(source) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let image = Renderer(program)
+        .call("timemRender", (source, dark), deadline)
+        .ok()?;
+    (Instant::now() < deadline && image.len() <= MAX_IMAGE_BYTES && image.starts_with(PREFIX))
+        .then_some(image)
 }
 
 #[cfg(test)]

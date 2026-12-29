@@ -7068,8 +7068,9 @@ body.workspace-modal-open .app-shell { user-select: none; }
 
 
 /* Structured readfile previews share one compact presentation in both modes. */
-.file-tool-icon, .bash-edit-icon, .memory-search-icon, .memory-tool-icon, .self-tool-icon, .tool-failure-icon, .timer-tool-icon { display: inline-flex; align-items: center; vertical-align: middle; }
+.file-tool-icon, .bash-edit-icon, .memory-search-icon, .memory-tool-icon, .self-tool-icon, .tool-failure-icon, .timer-tool-icon, .wait-event-tool-icon { display: inline-flex; align-items: center; vertical-align: middle; }
 .timer-tool-icon { color: #8bc8ba; }
+.wait-event-tool-icon { color: #9aa7b8; }
 /* Mailbox tool invocations keep the human-readable action on the head line
    and the mail body on its own lighter line, mirroring system bubbles. */
 .mailbox-tool-preview { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -7397,6 +7398,7 @@ body.workspace-modal-open .app-shell { user-select: none; }
 :root[data-theme="light"] .model-service-diagnostic > :not(summary) { border-left-color: #ccd5da; }
 
 :root[data-theme="light"] .timer-tool-icon { color: #2b7a68; }
+:root[data-theme="light"] .wait-event-tool-icon { color: #5b6b80; }
 :root[data-theme="light"] .timer-tool-preview { color: #33586b; }
 
 /* Unified endpoint context window choice + oversized-window warning badges */

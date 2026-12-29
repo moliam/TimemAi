@@ -2,8 +2,12 @@ import { checkDiagram, renderDiagram } from "./mermaid_render";
 
 if (typeof self === "undefined") {
   // A bare QuickJS context has neither Worker APIs nor host bindings.
-  (globalThis as typeof globalThis & { timemCheck: (source: string) => Promise<string> }).timemCheck =
-    async source => JSON.stringify(await checkDiagram(source));
+  const offline = globalThis as typeof globalThis & {
+    timemCheck: (source: string) => Promise<string>;
+    timemRender: (source: string, dark: boolean) => Promise<string>;
+  };
+  offline.timemCheck = async source => JSON.stringify(await checkDiagram(source));
+  offline.timemRender = async (source, dark) => (await renderDiagram(source, dark)).src;
 } else self.onmessage = async ({ data }: MessageEvent<{ source: string; dark: boolean }>) => {
   try {
     self.postMessage(await renderDiagram(data.source, data.dark));

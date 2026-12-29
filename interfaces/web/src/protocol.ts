@@ -673,6 +673,7 @@ export type Activity = {
   /** Redacted structured input for built-in tool banners (parameter disclosure). */
   tool_input?: Record<string, unknown>;
   mailbox?: import("./tool_presentation").MailboxPresentation;
+  wait_event?: import("./tool_presentation").WaitEventPresentation;
   elapsed_ms?: number;
   /** Bytes of the tool's own result output injected into the next prompt (runtime metadata excluded). */
   tool_output_bytes?: number;

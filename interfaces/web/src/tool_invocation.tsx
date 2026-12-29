@@ -1,8 +1,8 @@
 import { DatabaseSearch } from "./database_search_icon";
-import { CalendarClock, createLucideIcon, Database, Eye, Mail, PenLine } from "lucide-react";
+import { CalendarClock, createLucideIcon, Database, Eye, Hourglass, Mail, PenLine } from "lucide-react";
 import { t } from "./i18n";
-import type { FileSelector, MailboxPresentation, MemorySearchPresentation, ReadFilePresentation, RunBashEditPresentation, SelfToolPresentation, TimerPresentation } from "./tool_presentation";
-import { formatTimerAt, selfToolQueryKey, timerDelayParts } from "./tool_presentation";
+import type { FileSelector, MailboxPresentation, MemorySearchPresentation, ReadFilePresentation, RunBashEditPresentation, SelfToolPresentation, TimerPresentation, WaitEventPresentation } from "./tool_presentation";
+import { formatTimerAt, formatWaitTimeout, selfToolQueryKey, timerDelayParts } from "./tool_presentation";
 
 const SquareText = createLucideIcon("SquareText", [
   ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2", key: "square" }],
@@ -94,6 +94,21 @@ export function SelfToolInvocation({ operation }: { operation: SelfToolPresentat
 
 export function TimerToolIcon() {
   return <span className="timer-tool-icon" title="timer"><CalendarClock size={14} aria-hidden="true" /><span className="sr-only">timer</span></span>;
+}
+
+export function WaitEventIcon() {
+  const label = t("tools.waitEventAction");
+  return <span className="wait-event-tool-icon" title={label}><Hourglass size={14} aria-hidden="true" /><span className="sr-only">{label}</span></span>;
+}
+
+// The header names the action and states the actual timeout from the typed
+// input; a missing or malformed timeout shows the action without a duration.
+// The raw `wait_event` / `timeout_secs=…` text stays in the diagnostic details.
+export function WaitEventInvocation({ wait }: { wait: WaitEventPresentation }) {
+  const text = wait.timeout_secs === undefined
+    ? t("tools.waitEventAction")
+    : t("tools.waitEventTimeout", { timeout: formatWaitTimeout(wait.timeout_secs) });
+  return <span className="wait-event-tool-preview tool-invocation-preview">{text}</span>;
 }
 
 function timerDelayLabel(afterMs: number): string {

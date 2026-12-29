@@ -77,9 +77,14 @@ The product Web host is split by internal responsibility under `src/server/`:
 
 - `src/server/file_preview/` is the read-only workspace preview component. `detect.rs` only chooses a view from
   extension/type and never widens access; `reader.rs` owns the page shell and source view; `code.rs` shares
-  syntect highlighting; `markdown.rs` and `csv.rs` are isolated rich views behind the same ticket, path, CSP and
-  size budgets. Renderers do not touch tickets, authorization, routing or the network, and any content/parse
-  failure falls back to the line-numbered source view.
+  syntect highlighting; `markdown.rs`, `csv.rs` and `html.rs` are rich views behind the same ticket,
+  path and render slots. HTML is parsed and allowlisted, never served directly; only its reader CSP accepts
+  Host-generated data images. `html_images.rs` may read bounded regular PNG/JPEG/SVG descendants of the
+  canonical document parent within the existing authorized roots, without following links. This does not
+  extend the ticket to another HTTP resource. `html_art.rs` produces bounded SVG raster output without
+  resource resolvers and uses Core's bundled Mermaid renderer without publication. Renderers do not touch
+  tickets, routing or the network; HTML document limits fall back to source, individual image/diagram
+  failures to alt text or inline diagram source.
 
 - `src/scope_isolation.rs` owns the startup-only decision to re-exec the current process into a
   private systemd user scope before any process-wide state is initialized. It never manages other

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { builtInToolBanner, isMemorySearch, mailboxPresentation, memoPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt } from "../src/tool_presentation";
-import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, readFileRangeLabel, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerToolIcon, TimerInvocation } from "../src/tool_invocation";
-import { activityFromTopic } from "../src/view_model";
+import { builtInToolBanner, formatWaitTimeout, isMemorySearch, mailboxPresentation, memoPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt, waitEventPresentation,  } from "../src/tool_presentation";
+import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, readFileRangeLabel, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerToolIcon, TimerInvocation, WaitEventIcon, WaitEventInvocation } from "../src/tool_invocation";
+import { activityFromTopic, toolActivityDisplayName } from "../src/view_model";
 import type { CoreTopicEvent } from "../src/protocol";
 import { getLocale, setLocale, t } from "../src/i18n";
 import { ToolBanner, ToolBannerDetails } from "../src/tool_banner";
@@ -478,6 +478,100 @@ describe("readable timer lifecycle presentation", () => {
     const text = formatTimerAt("2026-10-16T01:02:03Z");
     expect(text).toMatch(/^2026-10-1[56] \d{2}:\d{2}:\d{2}$/);
     expect(formatTimerAt("garbage")).toBe("garbage");
+  });
+});
+
+describe("readable wait_event presentation", () => {
+  it("states the action and the exact timeout from the typed input", () => {
+    const previous = getLocale();
+    const wait = waitEventPresentation("wait_event", { timeout_secs: 600 })!;
+    expect(wait).toEqual({ kind: "wait_event", timeout_secs: 600 });
+    setLocale("zh");
+    const html = renderToStaticMarkup(<><WaitEventIcon /><WaitEventInvocation wait={wait} /></>);
+    expect(html).toContain("lucide-hourglass");
+    expect(html).toContain("等待工作更新（超时: 10min）");
+    expect(html).not.toContain("wait_event");
+    expect(html).not.toContain("timeout_secs");
+    setLocale("en");
+    const en = renderToStaticMarkup(<><WaitEventIcon /><WaitEventInvocation wait={wait} /></>);
+    expect(en).toContain("Waiting for work updates (timeout: 10min)");
+    expect(en).toContain("lucide-hourglass");
+    setLocale(previous);
+  });
+
+  it("formats whole minutes, sub-minute seconds and mixed durations without rounding", () => {
+    expect(formatWaitTimeout(600)).toBe("10min");
+    expect(formatWaitTimeout(60)).toBe("1min");
+    expect(formatWaitTimeout(65)).toBe("1min 5s");
+    expect(formatWaitTimeout(90)).toBe("1min 30s");
+    expect(formatWaitTimeout(45)).toBe("45s");
+    expect(formatWaitTimeout(1)).toBe("1s");
+    expect(formatWaitTimeout(1800)).toBe("30min");
+  });
+
+  it("states only a whole number inside the supported 1..1800 range", () => {
+    expect(waitEventPresentation("wait_event", { timeout_secs: 1 })).toEqual({ kind: "wait_event", timeout_secs: 1 });
+    expect(waitEventPresentation("wait_event", { timeout_secs: 1800 })).toEqual({ kind: "wait_event", timeout_secs: 1800 });
+    expect(waitEventPresentation("wait_event", { timeout_secs: 1801 })).toEqual({ kind: "wait_event" });
+    expect(waitEventPresentation("wait_event", { timeout_secs: 3600 })).toEqual({ kind: "wait_event" });
+  });
+
+  it("shows the action without a duration when the timeout is missing or malformed", () => {
+    const previous = getLocale();
+    setLocale("zh");
+    for (const bad of [{}, { timeout_secs: 0 }, { timeout_secs: -5 }, { timeout_secs: 1.5 }, { timeout_secs: "600" }, { timeout_secs: null }, { timeout_secs: NaN }, { timeout_secs: Infinity }, { timeout_secs: 1801 }, { timeout_secs: 3600 }, undefined, null, 600, "600", true, ["600"]]) {
+      const wait = waitEventPresentation("wait_event", bad);
+      expect(wait).toEqual({ kind: "wait_event" });
+      const html = renderToStaticMarkup(<WaitEventInvocation wait={wait!} />);
+      expect(html).toContain("等待工作更新");
+      expect(html).not.toContain("超时");
+    }
+    setLocale(previous);
+  });
+
+  it("does not reinterpret other tools or vendor names, and keeps unknown keys out of the stated timeout", () => {
+    expect(waitEventPresentation("run_bash", { timeout_secs: 600 })).toBeUndefined();
+    expect(waitEventPresentation("vendor.wait_event", { timeout_secs: 600 })).toBeUndefined();
+    expect(waitEventPresentation("wait_event", { timeout_secs: 600, extra: 1 })).toEqual({ kind: "wait_event", timeout_secs: 600 });
+    expect(waitEventPresentation("wait_event", "600")).toEqual({ kind: "wait_event" });
+    expect(waitEventPresentation("wait_event", null)).toEqual({ kind: "wait_event" });
+    expect(waitEventPresentation("wait_event", 600)).toEqual({ kind: "wait_event" });
+  });
+
+  it("projects the presentation for live and restored rows while keeping raw arguments in details", () => {
+    const activity = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "wait_event", status: "completed", input: { timeout_secs: 600 } },
+    } as CoreTopicEvent)!;
+    expect(activity.wait_event).toEqual({ kind: "wait_event", timeout_secs: 600 });
+    expect(activity.detail).toBe("timeout_secs=600");
+    expect(toolActivityDisplayName("wait_event")).toBe("等待工作更新");
+    setLocale("en");
+    expect(toolActivityDisplayName("wait_event")).toBe("Waiting for work updates");
+    setLocale("zh");
+    const outOfRange = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "wait_event", status: "completed", input: { timeout_secs: 1801 } },
+    } as CoreTopicEvent)!;
+    expect(outOfRange.wait_event).toEqual({ kind: "wait_event" });
+    expect(outOfRange.detail).toBe("timeout_secs=1801");
+    // A primitive input (not an object) still gets the human label and no raw preview.
+    const primitive = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "wait_event", status: "running", input: 600 },
+    } as CoreTopicEvent)!;
+    expect(primitive.wait_event).toEqual({ kind: "wait_event" });
+    expect(primitive.detail).toBe("");
+    const malformed = activityFromTopic({
+      session_id: "s",
+      topic: { name: "core.action" },
+      payload: { action: "wait_event", status: "running", input: { timeout_secs: "soon" } },
+    } as CoreTopicEvent)!;
+    expect(malformed.wait_event).toEqual({ kind: "wait_event" });
+    expect(malformed.detail).toBe('timeout_secs="soon"');
   });
 });
 

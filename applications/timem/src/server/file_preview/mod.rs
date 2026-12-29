@@ -25,6 +25,9 @@ use std::{
 mod code;
 mod csv;
 mod detect;
+mod html;
+mod html_art;
+mod html_images;
 mod markdown;
 mod reader;
 use reader::{FileInfo, Reader, RichView};
@@ -343,6 +346,9 @@ pub async fn serve_file_preview(
             (detect::FileKind::Markdown, detect::View::Rendered) => {
                 markdown::render(reader, &target, &file)
             }
+            (detect::FileKind::Html, detect::View::Rendered) => {
+                html::render(reader, &target, &ticket.roots, &file, query.line)
+            }
             (detect::FileKind::Csv, detect::View::Rendered) => csv::render(reader, &target, &file),
             _ => reader.text(&target, &file, query.line, rich_view(kind), None),
         }
@@ -429,6 +435,7 @@ fn safe_header_filename(name: &str) -> String {
 fn rich_view(kind: detect::FileKind) -> Option<RichView> {
     match kind {
         detect::FileKind::Markdown => Some(RichView::Markdown),
+        detect::FileKind::Html => Some(RichView::Html),
         detect::FileKind::Csv => Some(RichView::Csv),
         _ => None,
     }

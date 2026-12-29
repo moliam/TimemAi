@@ -10,6 +10,9 @@ use axum::{
 use std::{fmt::Write as _, io::Read, path::Path};
 
 // Bound DOM size independently of bytes (a MiB of newlines is a million rows).
+const PREVIEW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const STATIC_HTML_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 const PAGE_LINES: usize = 1200;
 const CONTEXT_LINES: usize = 10;
 
@@ -42,7 +45,7 @@ impl Reader {
         }
     }
 
-    fn page(self, status: StatusCode, title: &str, content: &str) -> Response {
+    fn page(self, status: StatusCode, title: &str, content: &str, csp: &'static str) -> Response {
         let page = format!(
             r#"<!doctype html>
 <html lang="{}" data-theme="{}"><head><meta charset="utf-8">
@@ -53,10 +56,15 @@ impl Reader {
             html_escape(title),
             include_str!("preview.css")
         );
-        (status, [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
-        ], Html(page)).into_response()
+        (
+            status,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_SECURITY_POLICY, csp),
+            ],
+            Html(page),
+        )
+            .into_response()
     }
 
     pub fn error(self, status: StatusCode, message: &str) -> Response {
@@ -68,6 +76,7 @@ impl Reader {
                 r#"<main class="error"><h1>{title}</h1><p>{}</p></main>"#,
                 html_escape(message)
             ),
+            PREVIEW_CSP,
         )
     }
 
@@ -77,6 +86,21 @@ impl Reader {
         kind: &str,
         controls: &str,
         body: &str,
+    ) -> Response {
+        self.document_page(file, kind, controls, body, PREVIEW_CSP)
+    }
+
+    pub(super) fn static_html(self, file: &FileInfo, controls: &str, body: &str) -> Response {
+        self.document_page(file, "HTML", controls, body, STATIC_HTML_CSP)
+    }
+
+    fn document_page(
+        self,
+        file: &FileInfo,
+        kind: &str,
+        controls: &str,
+        body: &str,
+        csp: &'static str,
     ) -> Response {
         let name = html_escape(&file.name);
         let path = html_escape(&file.path);
@@ -97,7 +121,7 @@ impl Reader {
             size_label(file.size),
             self.label("只读", "Read only")
         );
-        self.page(StatusCode::OK, &file.name, &content)
+        self.page(StatusCode::OK, &file.name, &content, csp)
     }
 
     pub fn image(self, file: &FileInfo) -> Response {
@@ -195,7 +219,7 @@ impl Reader {
         let mut controls = String::from("<nav>");
         if let Some(view) = rich {
             let label = match view {
-                RichView::Markdown => self.label("阅读文档", "Read document"),
+                RichView::Markdown | RichView::Html => self.label("阅读文档", "Read document"),
                 RichView::Csv => self.label("表格视图", "Table view"),
             };
             let _ = write!(
@@ -270,6 +294,7 @@ impl Reader {
 #[derive(Clone, Copy)]
 pub(super) enum RichView {
     Markdown,
+    Html,
     Csv,
 }
 
@@ -282,11 +307,11 @@ pub(super) fn read_text_head(target: &Path) -> std::io::Result<TextHead> {
     let file = std::fs::File::open(target)?;
     let size = file.metadata()?.len();
     let mut bytes = Vec::new();
-    file.take(MAX_TEXT_PREVIEW_BYTES).read_to_end(&mut bytes)?;
-    Ok(TextHead {
-        bytes,
-        truncated: size > MAX_TEXT_PREVIEW_BYTES,
-    })
+    file.take(MAX_TEXT_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = size > MAX_TEXT_PREVIEW_BYTES || bytes.len() as u64 > MAX_TEXT_PREVIEW_BYTES;
+    bytes.truncate(MAX_TEXT_PREVIEW_BYTES as usize);
+    Ok(TextHead { bytes, truncated })
 }
 
 pub(super) fn is_binary(head: &TextHead) -> bool {

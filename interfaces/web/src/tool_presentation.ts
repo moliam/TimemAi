@@ -547,6 +547,37 @@ export function memoPresentation(action: string, input: unknown): MemoPresentati
   return { kind: op, text: input.text };
 }
 
+// `wait_event` has no parameters of its own except the timeout; the header
+// names the action in the user's language and states the actual timeout.
+// The raw tool name and `timeout_secs=…` stay in the diagnostic drill-down.
+// The action alone already identifies the operation, so every wait_event row
+// gets the human label whatever its input looks like (missing, primitive or
+// malformed); only a whole number inside the tool's supported 1..1800 range
+// is stated as the timeout, and anything else shows no duration at all
+// rather than a made-up, out-of-range or raw one.
+export type WaitEventPresentation = { kind: "wait_event"; timeout_secs?: number };
+
+export const WAIT_EVENT_MAX_TIMEOUT_SECS = 1800;
+
+export function waitEventPresentation(action: string, input: unknown): WaitEventPresentation | undefined {
+  if (action !== "wait_event") return;
+  const raw = record(input) ? input.timeout_secs : undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > WAIT_EVENT_MAX_TIMEOUT_SECS) {
+    return { kind: "wait_event" };
+  }
+  return { kind: "wait_event", timeout_secs: raw };
+}
+
+/** Exact whole-second durations: `Nmin` for whole minutes, `Ns` under a
+ * minute, `Nmin Ms` otherwise. Never rounds or invents a duration. */
+export function formatWaitTimeout(secs: number): string {
+  const minutes = Math.floor(secs / 60);
+  const seconds = secs % 60;
+  if (minutes === 0) return `${seconds}s`;
+  if (seconds === 0) return `${minutes}min`;
+  return `${minutes}min ${seconds}s`;
+}
+
 export type BuiltInToolBannerKind =
   | "timer_new" | "timer_delete"
   | "memo_create" | "memo_update" | "memo_delete"

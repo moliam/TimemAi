@@ -6,6 +6,7 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileKind {
     Markdown,
+    Html,
     Csv,
     Image(&'static str),
     Source,
@@ -23,6 +24,7 @@ pub(super) fn kind(path: &Path) -> FileKind {
     }
     match extension(path).as_deref() {
         Some("md" | "markdown") => FileKind::Markdown,
+        Some("html" | "htm") => FileKind::Html,
         Some("csv" | "tsv") => FileKind::Csv,
         _ => FileKind::Source,
     }
@@ -39,7 +41,7 @@ pub(super) fn view(query: &FilePreviewQuery, kind: FileKind) -> View {
                 View::Source
             } else {
                 match kind {
-                    FileKind::Markdown | FileKind::Csv => View::Rendered,
+                    FileKind::Markdown | FileKind::Html | FileKind::Csv => View::Rendered,
                     _ => View::Source,
                 }
             }
