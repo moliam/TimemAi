@@ -194,6 +194,15 @@ struct ShellJobState {
     exit_published: bool,
 }
 
+impl ShellJobState {
+    fn pending_completion(&self) -> Option<&FinishedShellJob> {
+        match (&self.delivery, &self.lifecycle) {
+            (ShellJobDelivery::Background, ShellJobLifecycle::Finished(finished)) => Some(finished),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ManagedShellJob {
     pid: u32,
@@ -930,6 +939,26 @@ impl ShellJobManager {
         running
     }
 
+    /// Observe the same pending terminal records as harvest, without taking them.
+    pub(crate) fn has_pending_completion_for_session(&self, session_id: &str) -> bool {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return false;
+        }
+        let Ok(_publication) = self.state.completion_publication.lock() else {
+            return false;
+        };
+        self.state.jobs.lock().is_ok_and(|jobs| {
+            jobs.values().any(|job| {
+                job.session_id == session_id
+                    && job
+                        .state
+                        .lock()
+                        .is_ok_and(|state| state.pending_completion().is_some())
+            })
+        })
+    }
+
     /// Atomically observes one Session and consumes each new terminal update once.
     /// Use `query_running_for_session` for a non-consuming query.
     pub fn consume_completed_for_session(
@@ -962,23 +991,22 @@ impl ShellJobManager {
             let Ok(mut state) = job.state.lock() else {
                 continue;
             };
-            match (&state.delivery, &state.lifecycle) {
+            if let Some(finished) = state.pending_completion() {
+                let completion_sequence = finished.completion_sequence;
+                let topic_published = state.exit_published;
+                let mut update = job.exit_update(finished);
+                update.topic_published = topic_published;
+                state.delivery = ShellJobDelivery::Delivered;
+                exited.push((completion_sequence, update));
+                remove.push(Arc::clone(&job));
+            } else if matches!(
+                (&state.delivery, &state.lifecycle),
                 (
                     ShellJobDelivery::Direct | ShellJobDelivery::Background,
-                    ShellJobLifecycle::Running,
-                ) => {
-                    running.push(job.running());
-                }
-                (ShellJobDelivery::Background, ShellJobLifecycle::Finished(finished)) => {
-                    let completion_sequence = finished.completion_sequence;
-                    let topic_published = state.exit_published;
-                    let mut update = job.exit_update(finished);
-                    update.topic_published = topic_published;
-                    state.delivery = ShellJobDelivery::Delivered;
-                    exited.push((completion_sequence, update));
-                    remove.push(Arc::clone(&job));
-                }
-                _ => {}
+                    ShellJobLifecycle::Running
+                )
+            ) {
+                running.push(job.running());
             }
         }
         for job in remove {

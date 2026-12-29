@@ -14,7 +14,9 @@ use agent_core::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{
+    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -509,6 +511,71 @@ struct SupplementMailbox {
     queue: Vec<QueuedSupplement>,
 }
 
+impl SupplementMailbox {
+    /// Read-only membership check: is there a queued input the next request
+    /// boundary will apply? The NeedModel drain takes the WHOLE queue under
+    /// this lock, so anything still queued was admitted after the last
+    /// request's input capture and has never been seen by the model — no
+    /// clock comparison is needed (and none would be exact: two samples can
+    /// read equal). Revoked inputs are dropped at drain and manual
+    /// compaction never becomes an input, so neither counts. Nothing is
+    /// taken, acked or reordered.
+    fn has_pending_input(&self) -> bool {
+        self.queue
+            .iter()
+            .any(QueuedSupplement::has_pending_prompt_input)
+    }
+}
+
+/// One latched notification per wait, not an input queue. The slot lock
+/// serializes publication, delivery and close; the mailbox owns inputs.
+#[derive(Default)]
+struct WaitEventSlot {
+    active: Option<ActiveWait>,
+    #[cfg(test)]
+    job_attempt: Option<Sender<WakeOutcome>>,
+}
+
+struct ActiveWait {
+    tx: SyncSender<()>,
+    signaled: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUPPLEMENT_PRE_PUSH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static WAIT_AFTER_PROBE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeOutcome {
+    Signaled,
+    AlreadySignaled,
+    NotWaiting,
+}
+
+impl WaitEventSlot {
+    fn deliver(&mut self) -> WakeOutcome {
+        use WakeOutcome as O;
+        let Some(active) = &mut self.active else {
+            return O::NotWaiting;
+        };
+        if active.signaled {
+            return O::AlreadySignaled;
+        }
+        match active.tx.try_send(()) {
+            Ok(()) => {
+                active.signaled = true;
+                O::Signaled
+            }
+            Err(TrySendError::Full(_)) => O::AlreadySignaled,
+            Err(TrySendError::Disconnected(_)) => O::NotWaiting,
+        }
+    }
+}
+
 /// A manual compaction request should not wait behind long local work as
 /// long as a normal supplement: 10s is enough for a user-visible hint.
 const MANUAL_CONTEXT_COMPRESS_DISPATCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -543,6 +610,17 @@ struct QueuedSupplement {
     /// dispatch, then flips the manual compact flag instead of becoming
     /// prompt text.
     manual_context_compress: bool,
+}
+
+impl QueuedSupplement {
+    fn has_pending_prompt_input(&self) -> bool {
+        !self.manual_context_compress
+            && agent_core::host::user_supplement_prompt_text(&self.text).is_some()
+            && !self
+                .revoked
+                .as_ref()
+                .is_some_and(|token| token.is_revoked())
+    }
 }
 
 enum PendingRuntimeUpdate {
@@ -689,6 +767,7 @@ pub struct CoreSessionWorkerHandle {
     /// request that ignores the cancel signal.
     event_tx: Sender<CoreSessionWorkerEvent>,
     supplement_mailbox: Arc<Mutex<SupplementMailbox>>,
+    wait_event_slot: Arc<Mutex<WaitEventSlot>>,
     command_ids: Arc<Mutex<CoreCommandIdTracker>>,
     cancel_requested: Arc<AtomicBool>,
     manual_compact_requested: Arc<AtomicBool>,
@@ -1262,6 +1341,14 @@ impl CoreSessionWorkerHandle {
         result
     }
 
+    /// Whether a `wait_event` call is currently blocking this worker.
+    pub fn wait_event_active(&self) -> bool {
+        self.wait_event_slot
+            .lock()
+            .map(|slot| slot.active.is_some())
+            .unwrap_or(false)
+    }
+
     pub fn try_add_user_supplement(&self, supplement: impl Into<String>) -> bool {
         self.supplement_mailbox
             .lock()
@@ -1478,6 +1565,27 @@ impl CoreSessionWorkerHandle {
     where
         F: FnOnce() -> Result<(), String>,
     {
+        // Signal-on-deliver: while a `wait_event` is blocking this worker,
+        // plain runtime input (user text, mail prompts, timer prompts) wakes
+        // it with a body-free signal; the input itself is still queued and
+        // applied by the next request boundary like any other input.
+        //
+        // ONE mailbox critical section, the parent's extent: closed check →
+        // command-id reserve → Host durable append → push → (optional) wake.
+        // Admission and the old Turn's mailbox closure are serialized at
+        // this boundary, and so are admission and a wait's registration
+        // (`wait_for_wake` takes the same lock, then the slot). Two valid
+        // orders, each with its own effects:
+        //   admit → close: the callback ran, the record is queued, the
+        //     existing handoff owns whatever is still pending at closure;
+        //   close → admit: no old-Turn callback runs, the reserved id goes
+        //     back, `Ok(false)` sends the caller down its normal path.
+        // Either order appends before it notifies: the wake is delivered
+        // only after the push, inside the same section, so a waiter that
+        // returns on it always finds the record queued for its next drain.
+        // When no wait is armed (or already signaled) the wake is a no-op
+        // and the queued record is simply applied at the next boundary.
+        let supplement = supplement.into();
         let mut mailbox = self
             .supplement_mailbox
             .lock()
@@ -1494,6 +1602,11 @@ impl CoreSessionWorkerHandle {
                 return Ok(true);
             }
         }
+        // A closed-mailbox check before the persistence callback needs no
+        // separate step: closure can only happen while another thread holds
+        // this lock, i.e. never while the callback runs. After a closure
+        // that raced ahead of this section, the entry check above already
+        // answered `Ok(false)` without running the callback.
         if let Err(error) = before_enqueue() {
             if let Some(command_id) = command_id.as_ref() {
                 if let Ok(mut command_ids) = self.command_ids.lock() {
@@ -1502,8 +1615,14 @@ impl CoreSessionWorkerHandle {
             }
             return Err(error);
         }
+        #[cfg(test)]
+        SUPPLEMENT_PRE_PUSH_HOOK.with(|hook| {
+            if let Some(f) = hook.take() {
+                f();
+            }
+        });
         mailbox.queue.push(QueuedSupplement {
-            text: supplement.into(),
+            text: supplement,
             additional_context,
             images,
             command_id,
@@ -1513,6 +1632,18 @@ impl CoreSessionWorkerHandle {
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
+        // A scoped external request uses the same post-push signal, even
+        // with attachments. Keep the existing live-wake exclusion for local
+        // images. Revocation is still checked again by the ordinary drain.
+        let queued = mailbox.queue.last().expect("supplement just pushed");
+        if queued.external_request_id.is_some() || queued.images.is_empty() {
+            let _ = self.wait_event_slot.lock().map(|mut slot| {
+                if queued.has_pending_prompt_input() {
+                    let _ = slot.deliver();
+                }
+            });
+        }
+        drop(mailbox);
         Ok(true)
     }
 
@@ -1557,6 +1688,12 @@ impl CoreSessionWorkerHandle {
         (self.background_cancel)();
     }
 
+    fn notify_wait_of_cancel(&self) {
+        if let Ok(mut slot) = self.wait_event_slot.lock() {
+            let _ = slot.deliver();
+        }
+    }
+
     fn signal_turn_cancel(&self) {
         self.cancel_generation.fetch_add(1, Ordering::SeqCst);
         self.cancel_requested.store(true, Ordering::SeqCst);
@@ -1577,6 +1714,7 @@ impl CoreSessionWorkerHandle {
                 .event_tx
                 .send(CoreSessionWorkerEvent::UnconsumedSupplements { supplements });
         }
+        self.notify_wait_of_cancel();
     }
 
     pub fn reply_to_request(&self, reply: TopicReply) -> Result<(), String> {
@@ -1679,6 +1817,7 @@ impl CoreSessionWorkerHandle {
             self.shutdown_requested.store(true, Ordering::SeqCst);
         }
         self.cancel_requested.store(true, Ordering::SeqCst);
+        self.notify_wait_of_cancel();
         self.command_tx
             .send(CoreSessionWorkerCommand::Shutdown)
             .map_err(|_| "core_session_worker_stopped".to_string())
@@ -2622,6 +2761,10 @@ impl CoreSessionWorker {
         let (event_tx, event_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
         let supplement_mailbox = Arc::new(Mutex::new(SupplementMailbox::default()));
+        let wait_event_slot = Arc::new(Mutex::new(WaitEventSlot::default()));
+        // Held by the shell-job exit listener below: a background job that
+        // exits while this worker is blocked in `wait_event` wakes it.
+        let exit_wait_event_slot = Arc::clone(&wait_event_slot);
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let manual_compact_requested = Arc::new(AtomicBool::new(false));
         let cancel_generation = Arc::new(AtomicU64::new(0));
@@ -2635,6 +2778,7 @@ impl CoreSessionWorker {
             command_tx,
             event_tx: event_tx.clone(),
             supplement_mailbox: Arc::clone(&supplement_mailbox),
+            wait_event_slot: Arc::clone(&wait_event_slot),
             cancel_requested: Arc::clone(&cancel_requested),
             manual_compact_requested: Arc::clone(&manual_compact_requested),
             cancel_generation: Arc::clone(&cancel_generation),
@@ -2689,6 +2833,7 @@ impl CoreSessionWorker {
                 context_id: identity.context_id.clone(),
                 worker_id: identity.worker_id.clone(),
                 supplement_mailbox,
+                wait_event_slot,
                 command_ids: Arc::clone(&command_ids),
                 cancel_requested: Arc::clone(&cancel_requested),
                 manual_compact_requested: Arc::clone(&manual_compact_requested),
@@ -2718,10 +2863,22 @@ impl CoreSessionWorker {
             // stream UI stops timing without waiting for worker harvest
             // (model-request prompt build or the idle 100ms poll).
             let exit_event_tx = event_tx.clone();
+            let exit_session_id = identity.session_id.clone();
             core.set_shell_job_exit_listener(move |update| {
                 let event = agent_core::running_shell_job_exit_topic_event(update)
                     .with_worker_scope(&context_id, &worker_id);
                 let _ = exit_event_tx.send(CoreSessionWorkerEvent::Topics(vec![event]));
+                // Finished is already published to the ordinary job store.
+                if update.session_id != exit_session_id {
+                    return;
+                }
+                if let Ok(mut slot) = exit_wait_event_slot.lock() {
+                    let _outcome = slot.deliver();
+                    #[cfg(test)]
+                    if let Some(tx) = slot.job_attempt.take() {
+                        let _ = tx.send(_outcome);
+                    }
+                }
             });
 
             // Ordered failover chain snapshot; replaced with each
@@ -3300,6 +3457,9 @@ struct WorkerTurnUi {
     context_id: String,
     worker_id: String,
     supplement_mailbox: Arc<Mutex<SupplementMailbox>>,
+    /// Shared with the Host-facing handle: the handle delivers wakes, this
+    /// side blocks on the receiver inside `wait_for_wake`.
+    wait_event_slot: Arc<Mutex<WaitEventSlot>>,
     command_ids: Arc<Mutex<CoreCommandIdTracker>>,
     cancel_requested: Arc<AtomicBool>,
     manual_compact_requested: Arc<AtomicBool>,
@@ -3770,6 +3930,103 @@ impl WorkerTurnUi {
 }
 
 impl TurnUi for WorkerTurnUi {
+    fn supports_wait_event(&self) -> bool {
+        true
+    }
+
+    fn wait_for_wake(
+        &mut self,
+        request: agent_core::WaitEventRequest,
+        pending_job: &dyn Fn() -> bool,
+        effective_context: &dyn Fn(agent_core::WaitEventContext<'_>) -> bool,
+    ) -> agent_core::WaitEventResult {
+        use agent_core::{WaitEventContext as Context, WaitEventResult as Result};
+        let started = Instant::now();
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            // Same lock order as append → signal. Preexisting input and
+            // live admission cannot both signal for the same record.
+            let Ok(mailbox) = self.supplement_mailbox.lock() else {
+                return Result::Concurrent;
+            };
+            // Compare the current resident candidate while holding its owner,
+            // but never parse while holding the wait slot.
+            let resident_changed = mailbox
+                .resident_work_refresh
+                .as_deref()
+                .is_some_and(|work| effective_context(Context::ResidentWork(work)));
+            let Ok(mut slot) = self.wait_event_slot.lock() else {
+                return Result::Concurrent;
+            };
+            if slot.active.is_some() {
+                return Result::Concurrent;
+            }
+            slot.active = Some(ActiveWait {
+                tx,
+                signaled: false,
+            });
+            // Revocation is independent of the mailbox lock. Observe queued
+            // input eligibility at selection, not before taking the slot.
+            if mailbox.has_pending_input() || resident_changed {
+                let _ = slot.deliver();
+            }
+        }
+        // Settings are entry-only. Keep the pending owner through selection so
+        // a replacement that wins this lock is the one checked. The normal
+        // request build still takes whatever is latest; the latch pins nothing.
+        if let Ok(updates) = self.pending_runtime_updates.lock() {
+            let changed = updates.iter().any(|update| {
+                let candidate = match update {
+                    PendingRuntimeUpdate::UserSystemPrompt(text) => Context::UserSystemPrompt(text),
+                    PendingRuntimeUpdate::TeamSystemPrompt(text) => Context::TeamSystemPrompt(text),
+                    PendingRuntimeUpdate::RoleSystemPrompt(text) => Context::RoleSystemPrompt(text),
+                    PendingRuntimeUpdate::ExternalReplyGuidance(guidance) => {
+                        Context::ExternalReplyGuidance(*guidance)
+                    }
+                    _ => return false,
+                };
+                effective_context(candidate)
+            });
+            if changed {
+                if let Ok(mut slot) = self.wait_event_slot.lock() {
+                    let _ = slot.deliver();
+                }
+            }
+        }
+        // Completion publication can hold its gate while notifying the slot.
+        // Probe only after releasing both pending owners and the slot.
+        if !self.cancel_requested.load(Ordering::SeqCst) && pending_job() {
+            if let Ok(mut slot) = self.wait_event_slot.lock() {
+                let _ = slot.deliver();
+            }
+        }
+        #[cfg(test)]
+        WAIT_AFTER_PROBE_HOOK.with(|hook| {
+            if let Some(f) = hook.take() {
+                f();
+            }
+        });
+        let observed = if self.cancel_requested.load(Ordering::SeqCst) {
+            None
+        } else {
+            rx.recv_timeout(request.timeout.saturating_sub(started.elapsed()))
+                .ok()
+        };
+        // A delivery that wins the close lock is visible even at timeout.
+        // Otherwise the producer continues normally with no active wait.
+        let at_close = self.wait_event_slot.lock().ok().and_then(|mut slot| {
+            slot.active.take();
+            rx.try_recv().ok()
+        });
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            Result::Cancelled
+        } else if observed.or(at_close).is_some() {
+            Result::EventReceived
+        } else {
+            Result::Timeout
+        }
+    }
+
     fn apply_pending_model_service_route(
         &mut self,
         core: &mut AgentCore,
@@ -3925,7 +4182,15 @@ impl TurnUi for WorkerTurnUi {
         }
         self.supplement_mailbox
             .lock()
-            .map(|mut mailbox| self.accept_queued_supplements(std::mem::take(&mut mailbox.queue)))
+            .map(|mut mailbox| {
+                // The request-input capture boundary (T0 for `wait_event`)
+                // is THIS take, under the mailbox lock: every record pushed
+                // before it is applied here, every record pushed after it
+                // stays in the queue and is what a later wait reports as
+                // pending input. No timestamp is stored — the queue's
+                // membership under the same lock IS the baseline.
+                self.accept_queued_supplements(std::mem::take(&mut mailbox.queue))
+            })
             .unwrap_or_default()
     }
 

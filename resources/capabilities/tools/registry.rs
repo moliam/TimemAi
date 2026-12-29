@@ -1,7 +1,7 @@
 use crate::response_protocol::ParsedAction;
 use crate::{
     capmgr, mailbox, memmgr, memo, readfile, self_tool, shell_exec, task_finished, timer_after,
-    timer_cancel, timer_every, timer_on, toolgen,
+    timer_cancel, timer_every, timer_on, toolgen, wait_event,
 };
 use crate::{ActionExecution, ActionRuntime, AgentCore};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -14,6 +14,7 @@ pub(crate) const BUILTIN_TOOL_BINDINGS: &[&str] = &[
     "timer_every",
     "timer_on",
     "timer_cancel",
+    "wait_event",
     "mailbox",
     "endpoint",
     "reason_effort",
@@ -67,6 +68,7 @@ fn builtin_tool_callback(binding_name: &str) -> Option<BuiltinToolCallback> {
         "timer_every" => Some(execute_timer_every),
         "timer_on" => Some(execute_timer_on),
         "timer_cancel" => Some(execute_timer_cancel),
+        "wait_event" => Some(execute_wait_event),
         "context_compress" => Some(execute_context_compress),
         "memmgr" => Some(execute_memmgr),
         "emit_content" => Some(crate::emit_content::execute_action),
@@ -143,6 +145,14 @@ fn execute_timer_after(
     runtime: &mut dyn crate::ActionRuntime,
 ) -> crate::ActionExecution {
     timer_after::execute_action(core, action, runtime)
+}
+
+fn execute_wait_event(
+    core: &mut crate::AgentCore,
+    action: &crate::response_protocol::ParsedAction,
+    runtime: &mut dyn crate::ActionRuntime,
+) -> crate::ActionExecution {
+    wait_event::execute_action(core, action, runtime)
 }
 
 fn execute_timer_every(

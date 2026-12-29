@@ -274,6 +274,40 @@ fn synthetic_managed_job(delivery: ShellJobDelivery) -> ManagedShellJob {
 }
 
 #[test]
+fn pending_job_probe_matches_harvest_scope_and_eligibility() {
+    let dir = tmp_memory_dir("pending_job_probe");
+    let store = ShellJobManager::new(&dir);
+    let job = Arc::new(synthetic_managed_job(ShellJobDelivery::Direct));
+    store
+        .state
+        .jobs
+        .lock()
+        .unwrap()
+        .insert(job.pid, Arc::clone(&job));
+    let session = &job.session_id;
+    assert!(!store.has_pending_completion_for_session(session));
+    job.state.lock().unwrap().lifecycle = ShellJobLifecycle::Finished(FinishedShellJob {
+        completion_sequence: 1,
+        finished_at_ms: now_ms(),
+        status: "0".into(),
+        capture_error: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        stdout_truncation: None,
+        stderr_truncation: None,
+        output: String::new(),
+    });
+    assert!(!store.has_pending_completion_for_session(session));
+    job.state.lock().unwrap().delivery = ShellJobDelivery::Background;
+    assert!(!store.has_pending_completion_for_session("wrong-session"));
+    assert!(store.has_pending_completion_for_session(session));
+    assert!(store.has_pending_completion_for_session(session));
+    assert_eq!(store.consume_completed_for_session(session).1.len(), 1);
+    assert!(!store.has_pending_completion_for_session(session));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn completion_and_timeout_handoff_have_one_state_lock_winner() {
     let promoted = synthetic_managed_job(ShellJobDelivery::Direct);
     assert!(matches!(

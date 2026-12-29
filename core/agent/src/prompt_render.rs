@@ -700,6 +700,10 @@ fn remove_first(haystack: &str, needle: &str) -> String {
     }
 }
 
+pub(crate) fn visible_resident_body(body: Option<&str>) -> Option<&str> {
+    body.filter(|text| !text.is_empty())
+}
+
 // Keep the team together, then guidance, project rules, skills and working notes.
 // Checkpoint restatements belong after their summary, not in the opening prefix.
 const OPENING_SLOTS: usize = 8;
@@ -721,7 +725,7 @@ impl ResidentDeltas {
         ];
         RESIDENT_SLOTS
             .into_iter()
-            .zip(bodies.map(|body| body.filter(|s| !s.is_empty())))
+            .zip(bodies.map(visible_resident_body))
     }
 }
 

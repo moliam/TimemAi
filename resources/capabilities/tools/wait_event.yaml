@@ -1,0 +1,19 @@
+kind: tool
+id: wait_event
+binding_type: builtin
+binding_name: wait_event
+summary: Wait without ending the turn.
+description: |
+  Wait inside the current turn for the next event instead of ending the turn.
+  Events include user text input and managed background job completion.
+input_schema: |
+  {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "timeout_secs": {"type":"integer","minimum":1,"maximum":1800,"description":"How long to wait, in seconds."}
+    },
+    "required": ["timeout_secs"]
+  }
+example_json: |
+  {"wait_event":{"timeout_secs":600}}

@@ -96,6 +96,8 @@ pub mod timer_every;
 pub mod timer_on;
 #[path = "../../../resources/capabilities/tools/timer_shared.rs"]
 pub(crate) mod timer_shared;
+#[path = "../../../resources/capabilities/tools/wait_event.rs"]
+pub mod wait_event;
 pub use timem_platform as os;
 pub mod profiler;
 pub mod prompt_cache;
@@ -195,10 +197,11 @@ pub use host::{
     HostDecisionRequest, LongRunningCommandContinueRequest, MailSendReply, NoopTurnUi,
     OutputExpansionRequest, OutputExpansionResolution, RoundLimitDecisionRequest,
     RoundLimitResolution, StoppedTurn, TopicReply, TopicReplyError, TurnInput, TurnOutcome,
-    TurnStopDetail, TurnStopReason, TurnStopSummary, TurnUi, UserSupplement, CORE_TOPIC_ACTION,
-    CORE_TOPIC_CHOICE, CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_EXTERNAL_REPLY,
-    CORE_TOPIC_LIFECYCLE, CORE_TOPIC_LONG_RUNNING_COMMAND_REQUEST, CORE_TOPIC_MAILBOX,
-    CORE_TOPIC_MEMO, CORE_TOPIC_MODEL_CAPABILITY_NEGOTIATION, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
+    TurnStopDetail, TurnStopReason, TurnStopSummary, TurnUi, UserSupplement, WaitEventContext,
+    WaitEventRequest, WaitEventResult, CORE_TOPIC_ACTION, CORE_TOPIC_CHOICE,
+    CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_EXTERNAL_REPLY, CORE_TOPIC_LIFECYCLE,
+    CORE_TOPIC_LONG_RUNNING_COMMAND_REQUEST, CORE_TOPIC_MAILBOX, CORE_TOPIC_MEMO,
+    CORE_TOPIC_MODEL_CAPABILITY_NEGOTIATION, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE, CORE_TOPIC_OUTPUT_EXPAND_REQUEST,
     CORE_TOPIC_ROUND_LIMIT_REQUEST, CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP,
     CORE_TOPIC_STALE_CONTEXT_REQUEST, CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN,
@@ -1630,6 +1633,16 @@ pub trait ActionRuntime {
         None
     }
 
+    /// Blocks until a wake, Stop or the timeout, if supported.
+    fn wait_for_wake(
+        &mut self,
+        _request: host::WaitEventRequest,
+        _pending_job: &dyn Fn() -> bool,
+        _effective_context: &dyn Fn(WaitEventContext<'_>) -> bool,
+    ) -> host::WaitEventResult {
+        host::WaitEventResult::Unavailable
+    }
+
     /// Mid-execution bounded output snapshot of the running action (display
     /// tail only). Implementations project it as an authoritative
     /// `core.action` "output" event and return `true` while further snapshots
@@ -2532,6 +2545,25 @@ pub fn validate_user_system_prompt(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+struct ResidentWorkRefresh {
+    instructions: Option<Option<String>>,
+    file: Option<String>,
+    note: Option<String>,
+}
+
+impl ResidentWorkRefresh {
+    fn changes_prompt(&self, core: &AgentCore) -> bool {
+        use prompt_render::visible_resident_body as visible;
+        self.note.is_some()
+            || self.instructions.as_ref().is_some_and(|value| {
+                visible(value.as_deref()) != visible(core.residents.work_instructions.as_deref())
+            })
+            || self.file.as_deref().is_some_and(|value| {
+                visible(Some(value)) != visible(core.residents.work_file.as_deref())
+            })
+    }
+}
+
 #[derive(Debug)]
 pub struct AgentCore {
     memory_dir: PathBuf,
@@ -3417,6 +3449,7 @@ impl AgentCore {
         // Runtime guidance is shared, but a request key belongs only to the
         // worker and Turn that admitted it. Do not copy its tool into a fork.
         fork.capabilities.set_external_reply_tool(false);
+        fork.capabilities.set_wait_event_tool(false);
         fork.reasoning_levels = self.reasoning_levels.clone();
         fork.skill_library = self.skill_library.clone();
         fork.diagram_renderer = self.diagram_renderer;
@@ -4295,22 +4328,29 @@ impl AgentCore {
     pub const TEAM_MEMBER_GUIDE: &'static str =
         "timem://skills/timem-aboutme/guides/team-member.md";
 
-    /// Projects the three additional system prompts into the opening resident
-    /// slots. Each is present only when its source has content.
+    fn system_prompt_section(text: &str) -> Option<&str> {
+        prompt_render::visible_resident_body(Some(text.trim()))
+    }
+
+    fn role_system_prompt_section<'a>(&self, text: &'a str) -> Option<&'a str> {
+        self.session_team_role
+            .and(Self::system_prompt_section(text))
+    }
+
+    /// Projects runtime-owned opening resident slots.
     fn refresh_resident_prompts(&mut self) {
-        let section = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
-        self.residents.user_system_prompt = section(&self.user_system_prompt);
-        self.residents.team_system_prompt = section(&self.team_system_prompt);
+        self.residents.user_system_prompt =
+            Self::system_prompt_section(&self.user_system_prompt).map(str::to_owned);
+        self.residents.team_system_prompt =
+            Self::system_prompt_section(&self.team_system_prompt).map(str::to_owned);
         // A role prompt belongs to a member only: without a role of its own
         // the Session renders none, whatever was projected before (an
         // orphan restored from a lost team, a member archived or a team
         // unmapped). The text is dropped with the role in
         // `update_session_team`, so this is the second lock, not the first.
         self.residents.role_system_prompt = self
-            .session_team_role
-            .is_some()
-            .then(|| section(&self.role_system_prompt))
-            .flatten();
+            .role_system_prompt_section(&self.role_system_prompt)
+            .map(str::to_owned);
         // The team block opens with the four-role introduction (product
         // wording, Core-owned) and then carries the roster exactly as the
         // Host projected it. No guide pointer is appended any more: the
@@ -4319,6 +4359,11 @@ impl AgentCore {
             .session_team
             .as_ref()
             .map(|roster| format!("{TEAM_ROLE_INTRO}\n{roster}"));
+        self.residents.runtime_guidance =
+            self.runtime_guidance_section(self.external_reply_guidance);
+    }
+
+    fn runtime_guidance_section(&self, guidance: ExternalReplyGuidance) -> Option<String> {
         // The reader's own role prompt comes first in the runtime guidance,
         // verbatim, from the very first request of a confirmed member. The
         // external-reception guidance follows when channels are on.
@@ -4326,7 +4371,6 @@ impl AgentCore {
         if let Some(role) = self.session_team_role {
             text.push_str(role.prompt());
         }
-        let guidance = self.external_reply_guidance;
         if guidance.any() {
             if !text.is_empty() {
                 text.push('\n');
@@ -4344,7 +4388,36 @@ impl AgentCore {
                 text.push_str(EXTERNAL_RECEPTION_GUIDE_POINTER);
             }
         }
-        self.residents.runtime_guidance = section(&text);
+        Self::system_prompt_section(&text).map(str::to_owned)
+    }
+
+    fn wait_context_changes_prompt(&self, pending: WaitEventContext<'_>) -> bool {
+        let changed_section = |text, proposed, current| {
+            validate_user_system_prompt(text).is_ok() && proposed != current
+        };
+        match pending {
+            WaitEventContext::UserSystemPrompt(text) => changed_section(
+                text,
+                Self::system_prompt_section(text),
+                self.residents.user_system_prompt.as_deref(),
+            ),
+            WaitEventContext::TeamSystemPrompt(text) => changed_section(
+                text,
+                Self::system_prompt_section(text),
+                self.residents.team_system_prompt.as_deref(),
+            ),
+            WaitEventContext::RoleSystemPrompt(text) => changed_section(
+                text,
+                self.role_system_prompt_section(text),
+                self.residents.role_system_prompt.as_deref(),
+            ),
+            WaitEventContext::ExternalReplyGuidance(guidance) => {
+                self.runtime_guidance_section(guidance) != self.residents.runtime_guidance
+            }
+            WaitEventContext::ResidentWork(context) => {
+                self.resident_work_refresh(context).changes_prompt(self)
+            }
+        }
     }
 
     pub fn set_capability_registry(&mut self, capabilities: CapabilityRegistry) {
@@ -4353,7 +4426,15 @@ impl AgentCore {
         self.refresh_rendered_static_prompt();
     }
 
+    pub(crate) fn set_wait_event_available(&mut self, available: bool) {
+        if self.capabilities.contains_tool("wait_event") != available {
+            self.capabilities.set_wait_event_tool(available);
+            self.refresh_rendered_static_prompt();
+        }
+    }
+
     fn install_capability_registry(&mut self, mut capabilities: CapabilityRegistry) {
+        capabilities.set_wait_event_tool(self.capabilities.contains_tool("wait_event"));
         // Overlay and MCP rebuilds preserve Interface and endpoint capabilities.
         capabilities.set_choice_tool(self.interface_preferences.choice_support);
         capabilities.set_reason_effort_tool(self.reasoning_adjust_available);
@@ -5060,57 +5141,93 @@ impl AgentCore {
     /// Post-compaction snapshots are authoritative for work guidance only.
     /// The host never has to submit a synthetic user/system message to update it.
     fn refresh_resident_work(&mut self, context: &str) -> bool {
-        let old_instructions = self.residents.work_instructions.take();
-        let old_file = self.residents.work_file.take();
-        let remaining = self.extract_work_instructions(context, true);
-        let note = self.extract_work_file(&remaining);
-        if self.residents.work_file.is_none() {
-            self.residents.work_file = old_file.clone();
+        let refresh = self.resident_work_refresh(context);
+        let changed = refresh.changes_prompt(self);
+        if let Some(instructions) = refresh.instructions {
+            self.residents.work_instructions = instructions;
         }
-        if !note.trim().is_empty() {
-            if note.starts_with(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
-                self.residents.work_instructions = old_instructions;
-            }
+        if let Some(file) = refresh.file {
+            self.residents.work_file = Some(file);
+        }
+        if let Some(note) = refresh.note {
             self.submit_prompt_component(
                 PromptComponentRole::system(),
                 "runtime_note",
                 note,
                 "runtime",
             );
-            return true;
         }
-        old_instructions != self.residents.work_instructions || old_file != self.residents.work_file
+        changed
+    }
+
+    fn resident_work_refresh(&self, context: &str) -> ResidentWorkRefresh {
+        let (instructions, remaining) = Self::parse_work_instructions(context, true);
+        let (file, note) = Self::parse_work_file(&remaining);
+        let note = (!note.trim().is_empty()).then_some(note);
+        let instructions = if note
+            .as_deref()
+            .is_some_and(|note| note.starts_with(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX))
+        {
+            None
+        } else if instructions.is_none() && context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
+            // The ordinary refresh starts from an empty instructions slot;
+            // only the explicit unavailable note above restores the old one.
+            Some(None)
+        } else {
+            instructions
+        };
+        ResidentWorkRefresh {
+            instructions,
+            file,
+            note,
+        }
     }
 
     fn extract_work_instructions(&mut self, context: &str, authoritative: bool) -> String {
+        let (replacement, remaining) = Self::parse_work_instructions(context, authoritative);
+        if let Some(value) = replacement {
+            self.residents.work_instructions = value;
+        }
+        remaining
+    }
+
+    // Outer None means a partial/unavailable context leaves the slot alone.
+    fn parse_work_instructions(
+        context: &str,
+        authoritative: bool,
+    ) -> (Option<Option<String>>, String) {
         if let Some((start, end, block)) =
             work_instruction_context_block(work_anchor_prefix(context))
         {
             // The loader marker is for locating the block, not part of the instructions.
-            self.residents.work_instructions = Some(
-                block
-                    .strip_prefix("work_directory_instructions:\n")
-                    .unwrap_or(block)
-                    .trim_start()
-                    .to_owned(),
-            );
-            return remove_context_range(context, start, end);
+            let value = block
+                .strip_prefix("work_directory_instructions:\n")
+                .unwrap_or(block)
+                .trim_start()
+                .to_owned();
+            return (Some(Some(value)), remove_context_range(context, start, end));
         }
         // A failed read or partial supplement is not an explicit deselection.
-        if authoritative && !context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX) {
-            self.residents.work_instructions = None;
-        }
-        context.trim().to_owned()
+        let clear = authoritative && !context.contains(WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX);
+        (clear.then_some(None), context.trim().to_owned())
     }
 
     fn extract_work_file(&mut self, context: &str) -> String {
+        let (value, remaining) = Self::parse_work_file(context);
+        if value.is_some() {
+            self.residents.work_file = value;
+        }
+        remaining
+    }
+
+    fn parse_work_file(context: &str) -> (Option<String>, String) {
         let prefix = work_anchor_prefix(context);
         let block = session_work_file_context_block(prefix);
         let pointer = session_work_file_pointer_span(prefix, block.map_or(prefix.len(), |b| b.0))
             .filter(|&(start, end)| session_work_file_pointer_path(&context[start..end]).is_some());
         let Some((start, end)) = pointer.or_else(|| block.map(|(start, end, _)| (start, end)))
         else {
-            return context.to_owned();
+            return (None, context.to_owned());
         };
         let mut value = context[start..end].trim().to_string();
         let mut rest = context.to_owned();
@@ -5119,8 +5236,7 @@ impl AgentCore {
             value.push_str(text);
             rest.replace_range(from..to, "");
         }
-        self.residents.work_file = Some(value);
-        remove_context_range(&rest, start, end)
+        (Some(value), remove_context_range(&rest, start, end))
     }
 
     fn filter_repeated_tool_repo_hint(
@@ -5851,10 +5967,9 @@ impl AgentCore {
             if seals_own_delta {
                 self.flush_pending_prompt_components();
             }
-            let text = supplement.text.trim();
-            if text.is_empty() {
+            let Some(text) = host::user_supplement_prompt_text(&supplement.text) else {
                 continue;
-            }
+            };
             let _ = append_audit_event(
                 audit_file,
                 &user_supplement_audit_event(session, turn_id, text),
@@ -9152,7 +9267,19 @@ Runtime tool_call ids:",
 
     fn format_action_outcome(&mut self, action: &ParsedAction, outcome: &ActionOutcome) -> String {
         let runtime_notes = self.action_runtime_notes(action, outcome);
-        let runtime_metadata = self.action_runtime_metadata(outcome, runtime_notes);
+        let mut runtime_metadata = self.action_runtime_metadata(outcome, runtime_notes);
+        if self
+            .capabilities
+            .binding(&action.action)
+            .is_some_and(|binding| {
+                binding.binding_type == "builtin" && binding.name == "wait_event"
+            })
+        {
+            // The normal envelope identifies the call; do not echo wait duration.
+            if let Some(metadata) = runtime_metadata.as_object_mut() {
+                metadata.remove("elapsed_ms");
+            }
+        }
         let max_bytes = self.model_tool_result_bytes;
         let mut low = 0usize;
         let mut high = max_bytes;

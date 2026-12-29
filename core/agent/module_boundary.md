@@ -535,6 +535,18 @@ presented and timed.
 If a host does not override a `TurnUi` request callback, core's default trait
 implementation is still the behavior contract for that missing UI capability.
 
+`TurnUi::wait_for_wake` is a blocking tool callback inside the current Turn.
+The built-in validates `timeout_secs` (1–1800). Its bounded, model-facing
+result keeps protocol correlation/status; content is exactly `event received`
+for a selected eligible event or `timeout` when nothing qualifies. It carries
+no event data, source or timing. Internal action timing and Turn cancellation
+remain unchanged. The runtime must explicitly support waiting to expose it.
+Core owns the read-only entry predicate for pending settings/resident values:
+it uses ordinary validation, rendered slot visibility and the same work
+refresh decision as application. The callback is synchronous and never
+retained. Input, job updates and context still apply at the normal request
+boundary; wait never transfers or pins any of them.
+
 Naming rule: use `Input` for host-provided data passed into a core function
 (`TurnInput`), and reserve `Request` for a core-originated decision that asks
 the host/UI for a response (`HostDecisionRequest`, `WorkInstructionLoadRequest`,

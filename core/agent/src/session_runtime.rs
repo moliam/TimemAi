@@ -646,6 +646,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
     failover: &mut Vec<ModelServiceConfig>,
 ) -> TurnOutcome {
     core.set_response_protocol(config.response_protocol);
+    core.set_wait_event_available(ui.supports_wait_event());
     let turn_token = allocate_turn_token(request.session, epoch_millis());
     let turn_id = turn_token.turn_id.clone();
     let (mut turn_projection, started_projection) = TurnProjectionState::start(turn_token);
@@ -799,6 +800,11 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 let supplements = normalize_user_supplements_with_context(
                     ui.drain_user_supplements_with_context(),
                 );
+                // This drain IS the `wait_event` request baseline (I3): it
+                // takes the whole queue under the mailbox lock, so whatever
+                // is queued afterwards is "input the model has not seen" and
+                // the next wait reports it. No boundary hook and no stored
+                // timestamp: the queue's membership is the baseline.
                 // Draining the mailbox can turn a compact marker into a request
                 // without returning any user text. Consume it before dispatch.
                 if ui.take_manual_context_compress_request() {
@@ -1510,6 +1516,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
     core.record_turn_final_audit(request.audit_file, request.session, &turn_id, &outcome);
     core.finish_action_audit_turn();
     core.reset_turn_reasoning();
+    core.set_wait_event_available(false);
     publish_turn_projection(ui, turn_projection.close_input());
     let projection_outcome = projection_outcome_from_turn_outcome(&outcome);
     publish_turn_projection(ui, turn_projection.finish(projection_outcome));
@@ -1611,6 +1618,20 @@ impl ActionRuntime for TurnActionRuntime<'_> {
 
     fn should_cancel(&mut self) -> bool {
         self.ui.is_cancel_requested()
+    }
+
+    fn wait_for_wake(
+        &mut self,
+        request: crate::WaitEventRequest,
+        pending_job: &dyn Fn() -> bool,
+        effective_context: &dyn Fn(crate::WaitEventContext<'_>) -> bool,
+    ) -> crate::WaitEventResult {
+        if self.ui.supports_wait_event() {
+            self.ui
+                .wait_for_wake(request, pending_job, effective_context)
+        } else {
+            crate::WaitEventResult::Unavailable
+        }
     }
 
     fn should_force_handoff(&mut self) -> bool {

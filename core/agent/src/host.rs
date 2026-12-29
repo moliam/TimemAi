@@ -2141,7 +2141,46 @@ fn host_decision_request_from_payload(kind: &str, payload: &Value) -> Option<Hos
     }
 }
 
+/// Pending context owned by the Turn runtime, borrowed only during an entry probe.
+#[derive(Clone, Copy)]
+pub enum WaitEventContext<'a> {
+    UserSystemPrompt(&'a str),
+    TeamSystemPrompt(&'a str),
+    RoleSystemPrompt(&'a str),
+    ExternalReplyGuidance(crate::ExternalReplyGuidance),
+    ResidentWork(&'a str),
+}
+
+#[derive(Debug, Clone)]
+pub struct WaitEventRequest {
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitEventResult {
+    EventReceived,
+    Timeout,
+    Cancelled,
+    Concurrent,
+    Unavailable,
+}
+
 pub trait TurnUi {
+    /// Whether this Turn runtime can perform a real blocking wait.
+    fn supports_wait_event(&self) -> bool {
+        false
+    }
+
+    /// Blocks until a wake, Stop, or the timeout, if supported.
+    fn wait_for_wake(
+        &mut self,
+        _request: WaitEventRequest,
+        _pending_job: &dyn Fn() -> bool,
+        _effective_context: &dyn Fn(WaitEventContext<'_>) -> bool,
+    ) -> WaitEventResult {
+        WaitEventResult::Unavailable
+    }
+
     /// Receives the complete Core-owned lifecycle projection for the accepted turn.
     /// Activity/topic callbacks are subordinate and must never override this projection.
     fn on_turn_projection(&mut self, _projection: &crate::TurnProjection) {}
@@ -2592,6 +2631,13 @@ pub fn normalize_user_supplements(supplements: Vec<String>) -> Vec<String> {
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .collect()
+}
+
+/// The text that ordinary prompt application accepts from a supplement.
+/// Attachments and contextual notes alone do not produce a supplement delta.
+pub fn user_supplement_prompt_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
 }
 
 pub fn normalize_user_supplements_with_context(

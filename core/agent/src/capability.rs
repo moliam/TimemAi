@@ -24,6 +24,8 @@ const SELF_TOOL_MANIFEST: &str =
 const MEMO_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/memo.yaml");
 const TIMER_AFTER_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/timer_after.yaml");
+const WAIT_EVENT_MANIFEST: &str =
+    include_str!("../../../resources/capabilities/tools/wait_event.yaml");
 const TIMER_EVERY_MANIFEST: &str =
     include_str!("../../../resources/capabilities/tools/timer_every.yaml");
 const TIMER_ON_MANIFEST: &str = include_str!("../../../resources/capabilities/tools/timer_on.yaml");
@@ -559,6 +561,18 @@ impl CapabilityRegistry {
             self.tools.remove("external_reply");
         }
         crate::emit_content::project_schema(&mut self.tools);
+    }
+
+    /// A real wait runtime is required to expose this tool.
+    pub(crate) fn set_wait_event_tool(&mut self, enabled: bool) {
+        if enabled {
+            let manifest =
+                parse_tool_manifest(WAIT_EVENT_MANIFEST).expect("built-in wait_event manifest");
+            validate_manifest(&manifest).expect("valid wait_event tool");
+            self.tools.insert(manifest.id.clone(), manifest);
+        } else {
+            self.tools.remove("wait_event");
+        }
     }
 
     /// The `choice` tool exists only for Interfaces that declared
@@ -2461,6 +2475,9 @@ fn normalize_provider_schema(value: &Value) -> Value {
 }
 
 fn validate_manifest(manifest: &ToolManifest) -> Result<(), String> {
+    if (manifest.id == "wait_event") != (manifest.binding.name == "wait_event") {
+        return Err("wait_event_reserved_builtin".to_string());
+    }
     if manifest.kind != "tool" {
         return Err(format!("{}:kind_must_be_tool", manifest.id));
     }
@@ -2508,6 +2525,11 @@ fn validate_overlay_manifest(
     manifest: &mut ToolManifest,
     overlay_dir: &Path,
 ) -> Result<(), String> {
+    if manifest.id == "wait_event"
+        || (manifest.binding.binding_type == "builtin" && manifest.binding.name == "wait_event")
+    {
+        return Err("wait_event_reserved_builtin".to_string());
+    }
     if manifest.kind != "tool" {
         return Err(format!("{}:kind_must_be_tool", manifest.id));
     }

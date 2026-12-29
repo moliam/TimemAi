@@ -68,6 +68,7 @@ fn manual_compact_ui(
     }));
     let manual_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ui = WorkerTurnUi {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
         event_tx,
         session_id: session_id.to_string(),
         context_id: "context_0".to_string(),
@@ -157,6 +158,7 @@ fn manual_compact_marker_uses_short_dispatch_timeout() {
 fn manual_compact_queue_rejects_closed_mailbox() {
     let (command_tx, _command_rx) = std::sync::mpsc::channel();
     let handle = CoreSessionWorkerHandle {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
         command_tx,
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
@@ -182,6 +184,7 @@ fn failed_durable_supplement_append_releases_command_id_for_retry() {
     let (command_tx, _command_rx) = std::sync::mpsc::channel();
     let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
     let handle = CoreSessionWorkerHandle {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
         command_tx,
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
@@ -228,6 +231,7 @@ fn failed_runtime_update_notification_rolls_back_pending_update() {
     let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
     let pending_runtime_updates = Arc::new(Mutex::new(Vec::new()));
     let handle = CoreSessionWorkerHandle {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
         command_tx,
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
@@ -271,6 +275,7 @@ fn recovered_turn_batch_rejects_duplicate_ids_and_rolls_back_closed_send() {
     drop(command_rx);
     let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
     let handle = CoreSessionWorkerHandle {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
         command_tx,
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
@@ -747,6 +752,997 @@ fn check_idle_background_exit(final_delay: Duration) {
         }
     }
     panic!("idle worker did not publish the background process terminal topic");
+}
+
+/// Scripted model for the `wait_event` job wake: the first call starts a
+/// short background job, the second call waits on it, the third call
+/// captures the prompt (which carries the `wait_event` result) and finishes.
+#[cfg(unix)]
+struct BackgroundWaitThenCaptureModel {
+    calls: u32,
+    before_wait: Option<(Sender<()>, Receiver<()>)>,
+    /// Gate for the background job: it exits (with code 3) once this file
+    /// exists, so the test releases it while `wait_event` is blocking.
+    command: String,
+    prompt: Arc<Mutex<String>>,
+}
+
+#[cfg(unix)]
+impl ModelClient for BackgroundWaitThenCaptureModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.calls += 1;
+        if self.calls == 2 {
+            if let Some((entered, resume)) = self.before_wait.take() {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
+        let content = match self.calls {
+            1 => serde_json::json!({
+                "status": "working",
+                "working_still_action": [{"run_bash": {
+                    "cmd": self.command,
+                    "background": true
+                }}]
+            })
+            .to_string(),
+            2 => serde_json::json!({
+                "status": "working",
+                "working_still_action": [{"wait_event": {"timeout_secs": 5}}]
+            })
+            .to_string(),
+            _ => {
+                *self.prompt.lock().unwrap() = prompt.to_string();
+                r#"{"status":"ALL_FINISHED","final_answer":"WAITED_FOR_JOB"}"#.to_string()
+            }
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content,
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+/// A background job that exits while this worker is blocked in `wait_event`
+/// signals a reason; the ordinary next request carries the exit details.
+#[cfg(unix)]
+#[test]
+fn a_background_job_exit_wakes_wait_and_reaches_the_next_request_normally() {
+    let dir = tmp_dir("wait_event_job_wake");
+    let release = dir.join("release job while waiting");
+    let quoted = release.to_string_lossy().replace('\'', "'\"'\"'");
+    let command = format!(
+        "i=0; while [ ! -f '{quoted}' ]; do i=$((i + 1)); [ \"$i\" -lt 1000 ] || exit 124; sleep 0.01; done; exit 3"
+    );
+    let mut core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
+    let prompt = Arc::new(Mutex::new(String::new()));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "wait_event_job_wake", 1),
+        BackgroundWaitThenCaptureModel {
+            calls: 0,
+            before_wait: None,
+            command,
+            prompt: Arc::clone(&prompt),
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker lifecycle");
+    handle
+        .run_turn("wait for the job", None)
+        .expect("turn should enqueue");
+    let mut finished = None;
+    let mut released = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while finished.is_none() {
+        // Release the job only once the worker is blocked in `wait_event`:
+        // the exit must land inside the wait window, never before it.
+        if !released && handle.wait_event_active() {
+            std::fs::write(&release, b"release").unwrap();
+            released = true;
+        }
+        match worker.events().recv_timeout(Duration::from_millis(50)) {
+            Ok(CoreSessionWorkerEvent::TurnFinished { outcome, .. }) => finished = Some(outcome),
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "turn did not finish");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let outcome = finished.expect("turn finished");
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        released,
+        "the wait never became active; nothing was released"
+    );
+    let prompt = prompt.lock().unwrap().clone();
+    assert_eq!(outcome.text, "WAITED_FOR_JOB");
+    assert_eq!(wait_event_receipt(&prompt), "event received");
+    assert_eq!(prompt.matches("RUNNING_JOB_UPDATE:").count(), 1);
+    assert!(prompt.contains("Exit status: 3"));
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_job_between_request_and_wait_is_reported_and_applied_once() {
+    let dir = tmp_dir("wait_event_pending_job");
+    let release = dir.join("release-job");
+    let quoted = release.to_string_lossy().replace('\'', "'\"'\"'");
+    let command = format!(
+        "i=0; while [ ! -f '{quoted}' ]; do i=$((i + 1)); [ \"$i\" -lt 1000 ] || exit 124; sleep 0.01; done; exit 3"
+    );
+    let mut core = AgentCore::new(
+        "STATIC",
+        CoreProfile {
+            model: "test-model".into(),
+        },
+        &dir,
+    );
+    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
+    let prompt = Arc::new(Mutex::new(String::new()));
+    let (entered, t0) = mpsc::channel();
+    let (release_model, resume) = mpsc::channel();
+    let (job_attempt, attempt) = mpsc::channel();
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "wait_event_pending_job", 1),
+        BackgroundWaitThenCaptureModel {
+            calls: 0,
+            command,
+            prompt: Arc::clone(&prompt),
+            before_wait: Some((entered, resume)),
+        },
+    );
+    let h = worker.handle();
+    h.wait_event_slot.lock().unwrap().job_attempt = Some(job_attempt);
+    h.run_turn("wait for the job", None).unwrap();
+    t0.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::fs::write(&release, b"release").unwrap();
+    assert_eq!(
+        attempt.recv_timeout(Duration::from_secs(5)).unwrap(),
+        WakeOutcome::NotWaiting
+    );
+    release_model.send(()).unwrap();
+    assert_eq!(wait_turn_finished(&worker).text, "WAITED_FOR_JOB");
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    let prompt = prompt.lock().unwrap();
+    assert_eq!(prompt.matches("RUNNING_JOB_UPDATE:").count(), 1);
+    assert!(prompt.contains("Exit status: 3"));
+    assert_eq!(wait_event_receipt(&prompt), "event received");
+}
+
+/// Without an active wait, a job exit must leave the wait path untouched:
+/// the worker never reports a wait, and the terminal topic is the only
+/// trace of the job (the existing idle-exit tests cover the topic itself).
+#[cfg(unix)]
+#[test]
+fn a_background_job_exit_without_an_active_wait_has_no_wait_side_effect() {
+    let dir = tmp_dir("wait_event_job_no_wait");
+    let mut core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "wait_event_job_no_wait", 1),
+        BackgroundThenFinalModel {
+            calls: 0,
+            command: "true".to_string(),
+            final_delay: Duration::ZERO,
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker lifecycle");
+    assert!(!handle.wait_event_active(), "idle worker has no wait");
+    handle
+        .run_turn("start and finish", None)
+        .expect("turn should enqueue");
+    let mut finished = None;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while finished.is_none() {
+        assert!(!handle.wait_event_active(), "no wait was ever active");
+        match worker.events().recv_timeout(Duration::from_millis(200)) {
+            Ok(CoreSessionWorkerEvent::TurnFinished { outcome, .. }) => finished = Some(outcome),
+            Ok(CoreSessionWorkerEvent::Topics(events)) => {
+                for event in &events {
+                    assert_ne!(event.payload["action"], "wait_event", "{events:?}");
+                }
+            }
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "turn did not finish");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let outcome = finished.expect("turn finished");
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!handle.wait_event_active(), "no wait left behind");
+    assert_eq!(outcome.text, "BACKGROUND_STARTED");
+}
+
+struct WaitCatalogModel(Sender<(bool, bool)>);
+
+impl ModelClient for WaitCatalogModel {
+    fn call_model(
+        &mut self,
+        _: &ModelServiceConfig,
+        _: &str,
+        _: &std::path::Path,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        unreachable!("inspect the actual interaction request")
+    }
+
+    fn call_model_interaction(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &agent_core::ModelInteractionRequest,
+        _: &std::path::Path,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.0
+            .send((
+                request.rendered_prompt.contains("#### `wait_event`"),
+                request.tools.iter().any(|tool| tool.name == "wait_event"),
+            ))
+            .unwrap();
+        let native = request.resolved_mode == agent_core::ToolCallMode::Native;
+        Ok(LlmResponse {
+            tool_calls: if native {
+                vec![agent_core::NativeToolCall {
+                    assistant_continuation: None,
+                    id: "catalog_finish".into(),
+                    name: "task_finished".into(),
+                    arguments: serde_json::json!({"summary":"CATALOG_OK"}),
+                    raw_arguments: r#"{"summary":"CATALOG_OK"}"#.into(),
+                }]
+            } else {
+                vec![]
+            },
+            content: if native {
+                String::new()
+            } else {
+                r#"{"status":"ALL_FINISHED","final_answer":"CATALOG_OK"}"#.into()
+            },
+            model_name: config.model.clone(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+#[test]
+fn wait_event_catalog_matches_worker_and_synchronous_entry_capabilities() {
+    use agent_core::ToolCallMode::{Inline, Native};
+    let dir = tmp_dir("wait_event_catalog_gated");
+    let new_core = || {
+        AgentCore::new(
+            "{{ response_protocol }}\n{{TOOL_CATALOG}}",
+            CoreProfile {
+                model: "test-model".into(),
+            },
+            &dir,
+        )
+    };
+    for mode in [Inline, Native] {
+        let mut config = test_config();
+        config.interaction.tool_call_mode = mode;
+        let (tx, rx) = mpsc::channel();
+        let worker = CoreSessionWorker::spawn_with_model_client(
+            new_core(),
+            config.clone(),
+            test_worker_config(&dir, "wait_catalog_worker", 1),
+            WaitCatalogModel(tx),
+        );
+        worker.handle().run_turn("catalog", None).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (mode == Inline, mode == Native)
+        );
+        assert_eq!(wait_turn_finished(&worker).text, "CATALOG_OK");
+        worker.shutdown().unwrap();
+        for resume in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let run = if resume {
+                resume_synchronous_turn_with_model_client
+            } else {
+                run_synchronous_turn_with_model_client
+            };
+            let outcome = run(
+                &mut new_core(),
+                &mut config,
+                TurnInput {
+                    input: "catalog",
+                    session: "wait_catalog_direct",
+                    audit_file: &dir.join("audit.json"),
+                    runtime: "test",
+                    run_bash_target: "test",
+                    additional_context: None,
+                    images: &[],
+                },
+                &mut agent_core::NoopTurnUi,
+                None,
+                &mut WaitCatalogModel(tx),
+            );
+            assert_eq!(rx.try_recv().unwrap(), (false, false));
+            assert_eq!(outcome.text, "CATALOG_OK");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Scripted model for the persist-then-wake tests: the first call blocks the
+/// turn in `wait_event`, the second one captures the prompt the model sees
+/// after the wait and finishes the turn.
+struct WaitThenCaptureModel {
+    calls: u32,
+    after_probe: Option<(Sender<()>, Receiver<()>)>,
+    prompt: Arc<Mutex<String>>,
+}
+
+impl ModelClient for WaitThenCaptureModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        if let Some((entered, release)) = self.after_probe.take() {
+            WAIT_AFTER_PROBE_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(10)).unwrap();
+                })));
+            });
+        }
+        self.calls += 1;
+        let content = match self.calls {
+            1 => serde_json::json!({
+                "status": "working",
+                "working_still_action": [{"wait_event": {"timeout_secs": 2}}]
+            })
+            .to_string(),
+            _ => {
+                *self.prompt.lock().unwrap() = prompt.to_string();
+                r#"{"status":"ALL_FINISHED","final_answer":"AFTER_WAIT"}"#.to_string()
+            }
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content,
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+/// Runs a turn that blocks in `wait_event`, calls `admit` once the wait is
+/// active, and returns (admission result, captured follow-up prompt).
+fn admit_supplement_during_wait(
+    name: &str,
+    admit: &dyn Fn(&CoreSessionWorkerHandle) -> Result<bool, String>,
+) -> (Result<bool, String>, String) {
+    let dir = tmp_dir(name);
+    let mut core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
+    let prompt = Arc::new(Mutex::new(String::new()));
+    let (entered, observed) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, name, 1),
+        WaitThenCaptureModel {
+            calls: 0,
+            after_probe: Some((entered, resume)),
+            prompt: Arc::clone(&prompt),
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker lifecycle");
+    handle
+        .run_turn("wait for input", None)
+        .expect("turn should enqueue");
+    observed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("wait completed its entry probe");
+    let admitted = admit(&handle);
+    release.send(()).unwrap();
+    wait_turn_finished(&worker);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let captured = prompt.lock().unwrap().clone();
+    (admitted, captured)
+}
+
+/// v2.2 ①: an input whose Host durable append is refused must not wake the
+/// wait. The wait is still active right after the refused admission, the
+/// turn ends by the wait's own timeout, and the follow-up prompt never
+/// carries the refused text.
+#[test]
+fn a_refused_durable_append_does_not_wake_the_wait() {
+    let wait_still_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&wait_still_active);
+    let (admitted, prompt) = admit_supplement_during_wait("wait_event_refused_append", &|h| {
+        let r = h.try_add_user_supplement_with_command_id_after(
+            "REFUSED_DURABLE_APPEND",
+            Some("cmd_refused".to_string()),
+            || Err("QA_DURABLE_APPEND_REFUSED".to_string()),
+        );
+        observed.store(h.wait_event_active(), std::sync::atomic::Ordering::SeqCst);
+        r
+    });
+    assert_eq!(
+        admitted,
+        Err("QA_DURABLE_APPEND_REFUSED".to_string()),
+        "the refusal is the Host's answer, unchanged"
+    );
+    assert!(
+        wait_still_active.load(std::sync::atomic::Ordering::SeqCst),
+        "a refused input must leave the wait untouched"
+    );
+    assert!(
+        !prompt.contains("REFUSED_DURABLE_APPEND"),
+        "the model must never see an input the Host refused: {prompt}"
+    );
+}
+
+/// Scripted model for the T0 tests. Call 1 plays "the model is generating
+/// the wait_event call": before it returns the call, an input is queued on
+/// the worker (the wait is not active yet, so the input lands in the
+/// supplement queue after T0 — the model has never seen it). Call 2
+/// captures the prompt the model sees after the wait.
+struct QueueDuringGenerationModel {
+    calls: u32,
+    handle: Arc<Mutex<Option<CoreSessionWorkerHandle>>>,
+    /// Inputs to queue while "generating" call 1.
+    to_queue: Vec<&'static str>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    prompt: Arc<Mutex<String>>,
+}
+
+impl ModelClient for QueueDuringGenerationModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.calls += 1;
+        let content = match self.calls {
+            1 => {
+                let handle = self.handle.lock().unwrap().clone();
+                if let Some(handle) = handle {
+                    for text in self.to_queue.clone() {
+                        assert!(
+                            !handle.wait_event_active(),
+                            "the wait must not be active while the model generates its call"
+                        );
+                        assert!(
+                            handle.try_add_user_supplement(text),
+                            "queue accepts the input while the turn runs"
+                        );
+                        self.queued
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                serde_json::json!({
+                    "status": "working",
+                    "working_still_action": [{"wait_event": {"timeout_secs": 3}}]
+                })
+                .to_string()
+            }
+            _ => {
+                *self.prompt.lock().unwrap() = prompt.to_string();
+                r#"{"status":"ALL_FINISHED","final_answer":"AFTER_WAIT"}"#.to_string()
+            }
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content,
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+/// Runs a turn whose model queues `to_queue` while generating the
+/// `wait_event` call (the T0–T1 window) and returns the captured follow-up
+/// prompt together with how many inputs were queued.
+fn run_t0_window(name: &str, to_queue: Vec<&'static str>) -> (usize, String) {
+    let dir = tmp_dir(name);
+    let mut core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        &dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
+    let handle_slot: Arc<Mutex<Option<CoreSessionWorkerHandle>>> = Arc::new(Mutex::new(None));
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prompt = Arc::new(Mutex::new(String::new()));
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, name, 1),
+        QueueDuringGenerationModel {
+            calls: 0,
+            handle: Arc::clone(&handle_slot),
+            to_queue,
+            queued: Arc::clone(&queued),
+            prompt: Arc::clone(&prompt),
+        },
+    );
+    *handle_slot.lock().unwrap() = Some(worker.handle());
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker lifecycle");
+    worker
+        .handle()
+        .run_turn("wait for input", None)
+        .expect("turn should enqueue");
+    let mut finished = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !finished {
+        match worker.events().recv_timeout(Duration::from_millis(20)) {
+            Ok(CoreSessionWorkerEvent::TurnFinished { .. }) => finished = true,
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "turn did not finish");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(finished, "turn finished");
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let captured = prompt.lock().unwrap().clone();
+    (queued.load(std::sync::atomic::Ordering::SeqCst), captured)
+}
+
+/// Parses every embedded `action_result` line of a prompt and returns the
+/// `wait_event` reports (the parsed `tool_output.content`) in order.
+fn wait_event_receipt(prompt: &str) -> String {
+    let [receipt]: [String; 1] = wait_event_receipts(prompt)
+        .try_into()
+        .expect("one wait receipt");
+    receipt
+}
+
+fn wait_event_receipts(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|value| {
+            let result = &value["action_result"];
+            let text = result["tool_output"]["content"].as_str()?;
+            let status = match text {
+                "event received" => "completed",
+                "timeout" => "timeout",
+                _ => return None,
+            };
+            assert_eq!(result["tool_output"], serde_json::json!({"content":text}));
+            assert_eq!(
+                result["runtime_metadata"],
+                serde_json::json!({"status":status})
+            );
+            Some(text.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn two_inputs_queued_during_generation_wake_once_and_both_apply_in_order() {
+    let (queued, prompt) = run_t0_window(
+        "wait_event_t0_two",
+        vec!["FIRST_DURING_GENERATION", "SECOND_DURING_GENERATION"],
+    );
+    assert_eq!(queued, 2);
+    assert_eq!(wait_event_receipt(&prompt), "event received");
+    let first = "FIRST_DURING_GENERATION";
+    let second = "SECOND_DURING_GENERATION";
+    assert_eq!(prompt.matches(first).count(), 1);
+    assert_eq!(prompt.matches(second).count(), 1);
+    assert!(prompt.find(first).unwrap() < prompt.find(second).unwrap());
+}
+
+#[test]
+fn an_empty_queue_after_t0_lets_the_wait_block_until_timeout() {
+    let (queued, prompt) = run_t0_window("wait_event_t0_empty", vec![]);
+    assert_eq!(queued, 0);
+    assert_eq!(wait_event_receipt(&prompt), "timeout");
+}
+
+struct EntryContextWaitModel {
+    call: usize,
+    requests: Sender<String>,
+    release_entry: Option<Receiver<()>>,
+    after_probe: Option<(Sender<()>, Receiver<()>)>,
+}
+
+impl ModelClient for EntryContextWaitModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.call += 1;
+        self.requests.send(prompt.into()).unwrap();
+        if let Some(release) = self.release_entry.take() {
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if let Some((entered, release)) = self.after_probe.take() {
+            WAIT_AFTER_PROBE_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                })));
+            });
+        }
+        let content = if self.call <= 2 {
+            r#"{"status":"working","working_still_action":[{"wait_event":{"timeout_secs":1}}]}"#
+        } else {
+            r#"{"status":"ALL_FINISHED","final_answer":"ENTRY_CONTEXT_DONE"}"#
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content: content.into(),
+            model_name: "test-model".into(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+const ENTRY_WORK: &str = "Session work file: Timem.md. You SHOULD update it.\n\n[BEGIN SESSION INSTRUCTION file=\"Timem.md\"]\nENTRY_WORK_BASE\n[END SESSION INSTRUCTION]";
+
+fn context_entry_requests(
+    name: &str,
+    at_entry: impl FnOnce(&CoreSessionWorkerHandle),
+    after_selection: Option<fn(&CoreSessionWorkerHandle)>,
+) -> [String; 3] {
+    let dir = tmp_dir(name);
+    let mut core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".into(),
+        },
+        &dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    core.set_user_system_prompt("ENTRY_USER_BASE".into())
+        .unwrap();
+    core.set_external_reply_guidance(agent_core::ExternalReplyGuidance {
+        external: false,
+        feishu: true,
+    });
+    let (request_tx, request_rx) = mpsc::channel();
+    let (entry_tx, entry_rx) = mpsc::channel();
+    let (selected_tx, selected_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, name, 1),
+        EntryContextWaitModel {
+            call: 0,
+            requests: request_tx,
+            release_entry: Some(entry_rx),
+            after_probe: after_selection.map(|_| (selected_tx, resume_rx)),
+        },
+    );
+    let h = worker.handle();
+    h.run_turn("wait for pending context", Some(ENTRY_WORK.into()))
+        .unwrap();
+    let request = || request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let first = request();
+    assert!(!h.wait_event_active());
+    at_entry(&h);
+    entry_tx.send(()).unwrap();
+    if let Some(update) = after_selection {
+        selected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            h.wait_event_slot
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .signaled
+        );
+        update(&h);
+        resume_tx.send(()).unwrap();
+    }
+    let requests = [first, request(), request()];
+    assert_eq!(wait_turn_finished(&worker).text, "ENTRY_CONTEXT_DONE");
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    requests
+}
+
+#[test]
+fn changed_setting_and_resident_wake_at_entry_apply_once_and_do_not_replay() {
+    let [first, next, last] = context_entry_requests(
+        "wait_effective_setting",
+        |h| {
+            h.update_user_system_prompt("ENTRY_USER_CHANGED".into())
+                .unwrap();
+        },
+        None,
+    );
+    assert_eq!(wait_event_receipt(&next), "event received");
+    assert!(first.contains("ENTRY_USER_BASE"));
+    assert!(!next.contains("ENTRY_USER_BASE"));
+    assert_eq!(next.matches("ENTRY_USER_CHANGED").count(), 1);
+    assert_eq!(wait_event_receipts(&last), ["event received", "timeout"]);
+
+    let [first, next, last] = context_entry_requests(
+        "wait_effective_resident",
+        |h| {
+            assert!(h
+                .refresh_resident_work(ENTRY_WORK.replace("ENTRY_WORK_BASE", "ENTRY_WORK_CHANGED"))
+                .unwrap());
+        },
+        None,
+    );
+    assert!(first.contains("ENTRY_WORK_BASE"));
+    assert_eq!(wait_event_receipt(&next), "event received");
+    assert!(!next.contains("ENTRY_WORK_BASE"));
+    assert_eq!(next.matches("ENTRY_WORK_CHANGED").count(), 1);
+    assert_eq!(wait_event_receipts(&last), ["event received", "timeout"]);
+}
+
+#[test]
+fn isolated_effective_entry_noops_and_blank_attachment_time_out() {
+    for control in ["trim", "hidden_role", "guidance", "work", "blank_scoped"] {
+        let [first, next, _] = context_entry_requests(
+            control,
+            |h| match control {
+                "trim" => h
+                    .update_user_system_prompt("  ENTRY_USER_BASE\n".into())
+                    .unwrap(),
+                "hidden_role" => h
+                    .update_role_system_prompt("ENTRY_HIDDEN_ROLE".into())
+                    .unwrap(),
+                "guidance" => h
+                    .update_external_reply_guidance(agent_core::ExternalReplyGuidance {
+                        external: true,
+                        feishu: true,
+                    })
+                    .unwrap(),
+                "work" => assert!(h.refresh_resident_work(ENTRY_WORK.into()).unwrap()),
+                "blank_scoped" => assert!(queue_blank_scoped_image(h).unwrap()),
+                _ => unreachable!(),
+            },
+            None,
+        );
+        assert_eq!(wait_event_receipt(&next), "timeout", "{control}");
+        assert!(first.contains("ENTRY_WORK_BASE"));
+        assert_eq!(next.matches("ENTRY_WORK_BASE").count(), 1);
+        assert!(first.contains(agent_core::EXTERNAL_REPLY_FEISHU_GUIDANCE));
+        assert_eq!(
+            next.matches(agent_core::EXTERNAL_REPLY_FEISHU_GUIDANCE)
+                .count(),
+            1
+        );
+        assert!(!next.contains("ENTRY_HIDDEN_ROLE"));
+        assert!(!next.contains("BLANK_ATTACH_CONTEXT"));
+    }
+}
+
+fn queue_blank_scoped_image(h: &CoreSessionWorkerHandle) -> Result<bool, String> {
+    h.try_add_external_request_with_images_context_command_id_and_revocation_after(
+        "blank-scope",
+        " \t\n",
+        Some("BLANK_ATTACH_CONTEXT".into()),
+        vec![agent_core::ModelImagePart::with_id(
+            "image/png",
+            "QUJD",
+            "blank-image",
+        )],
+        Some("blank-attachment".into()),
+        agent_core::ExternalRequestRevocation::new(),
+        || Ok(()),
+    )
+}
+
+#[test]
+fn blank_scoped_image_does_not_wake_a_live_wait_or_apply_context() {
+    let (accepted, next) =
+        admit_supplement_during_wait("wait_blank_scoped_live", &queue_blank_scoped_image);
+    assert_eq!(accepted, Ok(true));
+    assert_eq!(wait_event_receipt(&next), "timeout");
+    assert!(!next.contains("BLANK_ATTACH_CONTEXT"));
+}
+
+#[test]
+fn settings_supersession_before_and_after_selection_respects_request_authority() {
+    let original = |h: &CoreSessionWorkerHandle| {
+        h.update_user_system_prompt("ENTRY_USER_BASE".into())
+            .unwrap()
+    };
+    for replace_after in [false, true] {
+        let [first, next, last] = context_entry_requests(
+            "wait_setting_supersession",
+            |h| {
+                h.update_user_system_prompt("ENTRY_NEVER_REPLAY".into())
+                    .unwrap();
+                if !replace_after {
+                    original(h);
+                }
+            },
+            replace_after.then_some(original as fn(&CoreSessionWorkerHandle)),
+        );
+        let receipt = if replace_after {
+            "event received"
+        } else {
+            "timeout"
+        };
+        assert_eq!(wait_event_receipt(&next), receipt);
+        assert!(first.contains("ENTRY_USER_BASE"));
+        assert_eq!(next.matches("ENTRY_USER_BASE").count(), 1);
+        assert!(!next.contains("ENTRY_NEVER_REPLAY"));
+        assert_eq!(wait_event_receipts(&last), [receipt, "timeout"]);
+    }
+}
+
+/// Pending-input membership (replaces the former T0 timestamp peek): the
+/// queue's membership under the mailbox lock IS the request baseline. The
+/// NeedModel drain takes the whole queue, so whatever is still queued was
+/// admitted after the last request's capture — no clock comparison, exact
+/// at equal readings. Only real inputs count: a manual-compaction marker
+/// and a revoked external request are not input; nothing is consumed.
+#[test]
+fn pending_input_is_queue_membership_not_a_clock_comparison() {
+    let (ui, _slot, _cancel) = wait_event_ui_fixture();
+    let mut mailbox = ui.supplement_mailbox.lock().unwrap();
+    assert!(
+        !mailbox.has_pending_input(),
+        "an empty queue after the drain has nothing pending"
+    );
+    // Same clock reading as the (removed) baseline would have been: a
+    // record stamped "now" still counts, equal or not.
+    let now = Instant::now();
+    mailbox.queue.push(QueuedSupplement {
+        text: "MANUAL_COMPACT".into(),
+        additional_context: None,
+        images: Vec::new(),
+        command_id: None,
+        system_input: true,
+        external_request_id: None,
+        revoked: None,
+        queued_at: now,
+        manual_context_compress: true,
+    });
+    assert!(
+        !mailbox.has_pending_input(),
+        "a manual compaction marker is not an input"
+    );
+    let revoked = agent_core::ExternalRequestRevocation::new();
+    revoked.revoke();
+    mailbox.queue.push(QueuedSupplement {
+        text: "REVOKED".into(),
+        additional_context: None,
+        images: Vec::new(),
+        command_id: None,
+        system_input: false,
+        external_request_id: Some("req_revoked".into()),
+        revoked: Some(revoked),
+        queued_at: now,
+        manual_context_compress: false,
+    });
+    assert!(
+        !mailbox.has_pending_input(),
+        "a revoked external request is dropped at drain and is not input"
+    );
+    mailbox.queue.push(QueuedSupplement {
+        text: "REAL_INPUT".into(),
+        additional_context: None,
+        images: Vec::new(),
+        command_id: None,
+        system_input: true,
+        external_request_id: None,
+        revoked: None,
+        queued_at: now,
+        manual_context_compress: false,
+    });
+    assert!(
+        mailbox.has_pending_input(),
+        "a real queued record is pending input, at any clock reading"
+    );
+    assert_eq!(mailbox.queue.len(), 3, "the check consumed nothing");
+}
+
+/// v2.2 ①: a persisted input still wakes the wait at once, and the durable
+/// append runs BEFORE the wake: inside the Host closure the wait is still
+/// active (nothing has consumed it yet).
+#[test]
+fn a_persisted_input_wakes_the_wait_only_after_the_durable_append() {
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let order_in_closure = Arc::clone(&order);
+    let (admitted, prompt) = admit_supplement_during_wait("wait_event_persisted_wake", &|h| {
+        let r = h.try_add_user_supplement_with_command_id_after(
+            "PERSISTED_THEN_WAKE",
+            Some("cmd_persisted".to_string()),
+            || {
+                order_in_closure
+                    .lock()
+                    .unwrap()
+                    .push(format!("append:wait_active={}", h.wait_event_active()));
+                Ok(())
+            },
+        );
+        order.lock().unwrap().push(format!("admitted={r:?}"));
+        r
+    });
+    assert_eq!(
+        admitted,
+        Ok(true),
+        "persisted input is consumed by the wait"
+    );
+    let order = order.lock().unwrap().clone();
+    assert_eq!(
+        order,
+        vec![
+            "append:wait_active=true".to_string(),
+            "admitted=Ok(true)".to_string(),
+        ],
+        "durable append runs first, while the wait is still unconsumed"
+    );
+    assert_eq!(prompt.matches("PERSISTED_THEN_WAKE").count(), 1);
+    assert_eq!(wait_event_receipt(&prompt), "event received");
 }
 
 #[cfg(unix)]
@@ -1693,6 +2689,7 @@ fn external_reply_ui_fixture() -> (
     let (event_tx, event_rx) = std::sync::mpsc::channel();
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let ui = WorkerTurnUi {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
         event_tx,
         session_id: "session_external_reply".to_string(),
         context_id: "context_0".to_string(),
@@ -1723,6 +2720,648 @@ fn external_reply_ui_fixture() -> (
         starting_command_id: None,
     };
     (ui, event_rx, reply_tx)
+}
+
+/// A `WorkerTurnUi` whose only live parts are the wait slot and the cancel
+/// flag; `wait_for_wake` reads nothing else.
+fn wait_event_ui_fixture() -> (
+    WorkerTurnUi,
+    Arc<Mutex<WaitEventSlot>>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (ui, slot, cancel, _events) = wait_event_ui_fixture_with_events();
+    (ui, slot, cancel)
+}
+
+/// Same fixture, plus the worker event receiver so a test can observe the
+/// Host handoff events (`UnconsumedSupplements`, `CommandAccepted`).
+fn wait_event_ui_fixture_with_events() -> (
+    WorkerTurnUi,
+    Arc<Mutex<WaitEventSlot>>,
+    Arc<std::sync::atomic::AtomicBool>,
+    std::sync::mpsc::Receiver<CoreSessionWorkerEvent>,
+) {
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let (_reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let ui = WorkerTurnUi {
+        event_tx,
+        session_id: "session_wait_event".to_string(),
+        context_id: "context_0".to_string(),
+        worker_id: "worker_0".to_string(),
+        supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
+            resident_work_refresh: None,
+            accepting: true,
+            queue: Vec::new(),
+        })),
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
+        command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
+        cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        manual_compact_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        reply_rx,
+        runtime: CoreSessionWorkerRuntime::new(),
+        current_turn_active: None,
+        phase: Some("turn".to_string()),
+        accept_supplements: true,
+        user_supplement_model_dispatch_timeout: agent_core::USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT,
+        supplement_dispatch_timeout: None,
+        continue_supplements_after_final_answer: true,
+        pending_bash_always_allow: false,
+        pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
+        interaction_profile: None,
+        pending_debug_reasoning: None,
+        pending_prompt_composition: None,
+        active_core_turn_id: None,
+        starting_command_id: None,
+    };
+    let slot = Arc::clone(&ui.wait_event_slot);
+    let cancel = Arc::clone(&ui.cancel_requested);
+    (ui, slot, cancel, event_rx)
+}
+
+fn wait_request(secs: u64) -> agent_core::WaitEventRequest {
+    agent_core::WaitEventRequest {
+        timeout: Duration::from_secs(secs),
+    }
+}
+
+#[test]
+fn wait_admission_and_close_have_one_latched_winner() {
+    use agent_core::WaitEventResult as W;
+    let (mut ui, slot, _) = wait_event_ui_fixture();
+    let producer = Arc::clone(&slot);
+    WAIT_AFTER_PROBE_HOOK.with(|hook| {
+        hook.replace(Some(Box::new(move || {
+            let mut slot = producer.lock().unwrap();
+            assert_eq!(slot.deliver(), WakeOutcome::Signaled);
+            assert_eq!(slot.deliver(), WakeOutcome::AlreadySignaled);
+        })))
+    });
+    assert_eq!(
+        ui.wait_for_wake(wait_request(0), &|| false, &|_| false),
+        W::EventReceived
+    );
+    assert_eq!(slot.lock().unwrap().deliver(), WakeOutcome::NotWaiting);
+    assert_eq!(
+        ui.wait_for_wake(wait_request(0), &|| false, &|_| false),
+        W::Timeout
+    );
+}
+
+#[test]
+fn wait_cancel_before_registration_and_after_full_latch() {
+    use agent_core::WaitEventResult as W;
+    for cancel_first in [true, false] {
+        let (mut ui, slot, _) = wait_event_ui_fixture();
+        let (h, _) = handle_sharing_ui(&mut ui);
+        if cancel_first {
+            h.cancel_current_turn();
+        } else {
+            let slot = Arc::clone(&slot);
+            WAIT_AFTER_PROBE_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move || {
+                    assert_eq!(slot.lock().unwrap().deliver(), WakeOutcome::Signaled);
+                    h.cancel_current_turn();
+                })))
+            });
+        }
+        assert_eq!(
+            ui.wait_for_wake(wait_request(10), &|| false, &|_| false),
+            W::Cancelled
+        );
+        assert!(slot.lock().unwrap().active.is_none());
+    }
+}
+
+#[test]
+fn shutdown_notifies_registered_wait_and_keeps_terminal_outcome() {
+    let dir = tmp_dir("wait_shutdown");
+    let (worker, handle) = spawn_context_worker(
+        &dir,
+        "wait_shutdown",
+        60,
+        &Arc::new(Mutex::new(String::new())),
+    );
+    handle.run_turn("wait for shutdown", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !handle.wait_event_active() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    handle.request_shutdown().unwrap();
+    assert_eq!(
+        wait_turn_finished(&worker).stop_reason,
+        Some(agent_core::TurnStopReason::CancelledByUser)
+    );
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The text the Host feeds a mail through its normal system-supplement
+/// path when no wait can take it: the same typed JSON a wait report would
+/// carry (one rendering of the wake), stamped as a runtime input.
+fn host_mail_input(mail_id: &str, body: &str) -> String {
+    serde_json::json!({
+        "kind": "mail",
+        "mail_id": mail_id,
+        "from": "id_sender",
+        "also_sent_to": [],
+        "body": body,
+        "truncated": false,
+    })
+    .to_string()
+}
+
+/// A `CoreSessionWorkerHandle` sharing this UI's state (mailbox, slot,
+/// command ids, cancel flag, pending updates), so a test can drive the real
+/// public entry points against a `wait_for_wake` running on the fixture UI.
+fn handle_sharing_ui(
+    ui: &mut WorkerTurnUi,
+) -> (
+    CoreSessionWorkerHandle,
+    std::sync::mpsc::Receiver<CoreSessionWorkerEvent>,
+) {
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    ui.event_tx = event_tx.clone();
+    let handle = CoreSessionWorkerHandle {
+        command_tx: std::sync::mpsc::channel().0,
+        event_tx,
+        reply_tx: std::sync::mpsc::channel().0,
+        supplement_mailbox: Arc::clone(&ui.supplement_mailbox),
+        wait_event_slot: Arc::clone(&ui.wait_event_slot),
+        model_route_slot: Arc::clone(&ui.model_route_slot),
+        command_ids: Arc::clone(&ui.command_ids),
+        cancel_requested: Arc::clone(&ui.cancel_requested),
+        manual_compact_requested: Arc::clone(&ui.manual_compact_requested),
+        cancel_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        shutdown_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        pending_runtime_updates: Arc::clone(&ui.pending_runtime_updates),
+        background_cancel: Arc::new(|| {}),
+    };
+    (handle, event_rx)
+}
+
+/// I6 (user ruling 2026-12-29 02:08): a mail that reaches the worker at
+/// ANY moment is serialized to exactly one authoritative position and
+/// delivered exactly once in some later Turn; cancelling a Turn does not
+/// change that. The forbidden case is "wait → stop → mail, and the mail is
+/// then nobody's". Real worker: the Turn blocks in `wait_event`, the public
+/// `cancel_current_turn()` stops it (Core hands nothing back — a stopped
+/// Turn is over), THEN a mail arrives: the slot is closed so
+/// no wait owns the input, and the Host's normal path
+/// carries it — the supplement route answers `Ok(false)` for the closed
+/// mailbox without running the persistence callback (v7), the id is rolled
+/// back, and the Host opens the next Turn under the same id — and the next
+/// Turn's first model request shows the body exactly once, with no handback
+/// event on the way.
+#[test]
+fn a_mail_delivered_after_stop_reaches_the_next_turn_exactly_once() {
+    let dir = tmp_dir("wait_event_i6_mail_after_stop");
+    let capture = Arc::new(Mutex::new(String::new()));
+    let (worker, h) = spawn_context_worker(&dir, "wait_event_i6_mail_after_stop", 10, &capture);
+    h.run_turn("wait for authoritative input", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.wait_event_active() {
+        assert!(Instant::now() < deadline, "never reached the blocking wait");
+        thread::yield_now();
+    }
+    // Public Stop retains the authoritative flag and closes the mailbox.
+    h.cancel_current_turn();
+    assert!(!h.is_accepting_user_supplements());
+    let mut handbacks = 0;
+    let mut accepted = 0;
+    let outcome = loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled turn")
+        {
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
+                handbacks += supplements.len()
+            }
+            CoreSessionWorkerEvent::CommandAccepted { .. } => accepted += 1,
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => break outcome,
+            _ => {}
+        }
+    };
+    assert_eq!(
+        outcome.stop_reason,
+        Some(agent_core::TurnStopReason::CancelledByUser)
+    );
+    assert_eq!(handbacks, 0, "a stopped turn hands nothing back");
+    assert_eq!(accepted, 0, "no handback command id is announced");
+    // The mail arrives AFTER the stop. The slot is closed, and
+    // the Host keeps its normal path.
+    assert!(!h.wait_event_active());
+    // Host normal path step 1: the supplement route. The cancelled Turn's
+    // mailbox is closed, so the route answers `Ok(false)` BEFORE running
+    // the persistence callback (lead, v7: a stopped Turn persists nothing
+    // it cannot queue) — nothing is persisted for the dead Turn; the Host
+    // carries the input as the next Turn and persists it there.
+    let durable = Arc::new(Mutex::new(false));
+    let durable_flag = Arc::clone(&durable);
+    let queued = h
+        .try_add_system_supplement_with_context_and_command_id_after(
+            host_mail_input("i6-after-stop", "I6_MAIL_AFTER_STOP_BODY"),
+            None,
+            Some("i6-mail-after-stop".to_string()),
+            move || {
+                *durable_flag.lock().unwrap() = true;
+                Ok(())
+            },
+        )
+        .expect("the supplement route answers");
+    assert!(
+        !*durable.lock().unwrap(),
+        "a closed mailbox is answered before the persistence callback runs"
+    );
+    assert!(
+        !queued,
+        "the cancelled turn's mailbox refuses: carry it as the next turn"
+    );
+    // Host normal path step 2: the next Turn.
+    h.run_system_turn_with_command_id_and_host_turn_id(
+        host_mail_input("i6-after-stop", "I6_MAIL_AFTER_STOP_BODY"),
+        None,
+        Some("i6-mail-after-stop".to_string()),
+        Some("i6-next-turn".to_string()),
+    )
+    .unwrap();
+    let mut requests = Vec::new();
+    loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("next turn")
+        {
+            CoreSessionWorkerEvent::ModelRequest { prompt, .. } => requests.push(prompt),
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => {
+                assert!(
+                    supplements.is_empty(),
+                    "nothing is handed back on a normal turn"
+                )
+            }
+            CoreSessionWorkerEvent::TurnFinished { .. } => break,
+            _ => {}
+        }
+    }
+    let prompt = &requests[0];
+    let body_count = prompt.matches("I6_MAIL_AFTER_STOP_BODY").count();
+    println!(
+        "next_turn_requests={} body_count={body_count} handbacks={handbacks} accepted={accepted}",
+        requests.len()
+    );
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        body_count, 1,
+        "the mail is delivered exactly once in the next Turn"
+    );
+}
+
+/// I7 (user ruling 2026-12-29 02:10): when an Agent stops, its LAST event
+/// is the terminal one (`stop`, `task_finished`, or `interrupted` for the
+/// wait's own report) and nothing that belongs to THAT Turn follows it. A
+/// mail that arrives after the stop belongs to the next Turn (I6): the
+/// slot answers `NotWaiting` and no event of the stopped Turn carries it.
+/// Real worker: the Turn blocks in `wait_event`, the public stop lands,
+/// the Turn finishes `CancelledByUser`; a mail delivered afterwards
+/// produces no further event on this Turn's stream.
+#[test]
+fn an_interrupted_wait_is_the_turn_s_last_event() {
+    let dir = tmp_dir("wait_event_i7_interrupted_last");
+    let capture = Arc::new(Mutex::new(String::new()));
+    let (worker, h) = spawn_context_worker(&dir, "wait_event_i7_interrupted_last", 10, &capture);
+    h.run_turn("wait for authoritative input", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.wait_event_active() {
+        assert!(Instant::now() < deadline, "never reached the blocking wait");
+        thread::yield_now();
+    }
+    h.cancel_current_turn();
+    let mut turn_events = Vec::new();
+    let outcome = loop {
+        match worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled turn")
+        {
+            CoreSessionWorkerEvent::TurnFinished { outcome, .. } => {
+                turn_events.push("TurnFinished");
+                break outcome;
+            }
+            CoreSessionWorkerEvent::TurnStarted { .. } => turn_events.push("TurnStarted"),
+            CoreSessionWorkerEvent::ModelRequest { .. } => turn_events.push("ModelRequest"),
+            CoreSessionWorkerEvent::UnconsumedSupplements { .. } => {
+                turn_events.push("UnconsumedSupplements")
+            }
+            CoreSessionWorkerEvent::CommandAccepted { .. } => turn_events.push("CommandAccepted"),
+            other => {
+                if format!("{other:?}").contains("I7_MAIL_AFTER_STOP") {
+                    turn_events.push("MAIL_LEAKED_BEFORE_FINISH");
+                }
+            }
+        }
+    };
+    assert_eq!(
+        outcome.stop_reason,
+        Some(agent_core::TurnStopReason::CancelledByUser)
+    );
+    assert_eq!(turn_events.last().copied(), Some("TurnFinished"));
+    assert!(!turn_events.contains(&"UnconsumedSupplements"));
+    // The mail arrives after the Turn finished, and the
+    // stopped Turn's stream stays closed — nothing follows its terminal
+    // event.
+    assert!(!h.wait_event_active());
+    std::thread::sleep(Duration::from_millis(150));
+    let mut after = Vec::new();
+    while let Ok(ev) = worker.events().try_recv() {
+        after.push(format!("{ev:?}").chars().take(60).collect::<String>());
+    }
+    println!("turn_events={turn_events:?} events_after_terminal={after:?}");
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(
+        after.is_empty(),
+        "nothing that belongs to the stopped Turn follows its terminal event: {after:?}"
+    );
+}
+
+/// Two independent normal inputs after the wait registers; no fixture replay.
+#[test]
+fn live_wait_reason_does_not_replace_normal_input_and_prompt_context() {
+    let (admitted, prompt) = admit_supplement_during_wait("wait_live_two_sources", &|h| {
+        h.update_team_system_prompt("LIVE_TEAM_CONTEXT".into())?;
+        h.try_add_user_supplement_with_context_images_and_command_id_after(
+            "LIVE_SUPPLEMENT_TEXT",
+            Some("LIVE_SUPPLEMENT_CONTEXT".into()),
+            vec![],
+            Some("live-supplement".into()),
+            || Ok(()),
+        )
+    });
+    assert_eq!(admitted, Ok(true));
+    assert_eq!(wait_event_receipt(&prompt), "event received");
+    for marker in [
+        "LIVE_TEAM_CONTEXT",
+        "LIVE_SUPPLEMENT_TEXT",
+        "LIVE_SUPPLEMENT_CONTEXT",
+    ] {
+        assert_eq!(prompt.matches(marker).count(), 1, "{marker}");
+    }
+}
+
+#[test]
+fn pending_context_during_block_does_not_replace_timeout() {
+    let start = Instant::now();
+    let (admitted, prompt) = admit_supplement_during_wait("wait_timeout_context", &|h| {
+        h.update_user_system_prompt("PENDING_THROUGH_TIMEOUT".into())?;
+        Ok(true)
+    });
+    assert_eq!(admitted, Ok(true));
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(wait_event_receipt(&prompt), "timeout");
+    assert_eq!(prompt.matches("PENDING_THROUGH_TIMEOUT").count(), 1);
+}
+
+/// C1 (lead: "test-owned armed slot with exactly one receiver; the exact
+/// premature send must land on the completed side of the pre-push
+/// barrier"). The slot is armed by the TEST with its own receiver — no
+/// waiter thread, no `finish_wait`, no drain can mask the observation. The
+/// producer runs the real route; it parks at the test-only pre-push hook
+/// (inside the mailbox section, after the Host callback returned). While
+/// parked the receiver must be EMPTY; after release it holds exactly one
+/// body-free signal and the record is on the queue.
+#[test]
+fn c1_no_signal_between_callback_and_push() {
+    let (ui, slot, _cancel) = wait_event_ui_fixture();
+    let mailbox_arc = Arc::clone(&ui.supplement_mailbox);
+    let (h, _events) = handle_sharing_ui(&mut { ui });
+    let producer_handle = h.clone();
+    // Arm the slot with a test-owned receiver.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    slot.lock().unwrap().active = Some(ActiveWait {
+        tx,
+        signaled: false,
+    });
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let producer = thread::spawn(move || {
+        crate::SUPPLEMENT_PRE_PUSH_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().expect("release");
+            })))
+        });
+        producer_handle
+            .try_add_user_supplement_with_context_images_and_command_id_after(
+                "C1_TEXT".to_string(),
+                None,
+                Vec::new(),
+                None,
+                || Ok(()),
+            )
+            .expect("admission answers")
+    });
+    // Completed side of the barrier: callback done, push not yet.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("producer reached the pre-push park");
+    assert!(
+        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "premature signal: the slot received a wake before the push"
+    );
+    assert!(h.wait_event_active(), "the test-owned slot is still armed");
+    release_tx.send(()).unwrap();
+    assert!(producer.join().unwrap(), "queued");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("exactly one wake after the push");
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let texts: Vec<String> = mailbox_arc
+        .lock()
+        .unwrap()
+        .queue
+        .iter()
+        .map(|q| q.text.clone())
+        .collect();
+    assert_eq!(texts, vec!["C1_TEXT"]);
+}
+
+/// C2 (user 03:38 UTC: either serialization is valid; effects must agree
+/// with the order actually established at the mailbox boundary). Both
+/// orders are forced deterministically by parking the callback on a barrier.
+///
+/// admit → close: the callback ran, the record is queued; the EXISTING
+/// handoff (`signal_turn_cancel` → `close_supplements_for_host_handoff_into`)
+/// owns what is still pending at closure → `UnconsumedSupplements` carries it.
+#[test]
+fn c2_admit_then_close_hands_the_pending_record_back() {
+    let (mut ui, _slot, _cancel) = wait_event_ui_fixture();
+    let (h, events) = handle_sharing_ui(&mut ui);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let durable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let durable_flag = Arc::clone(&durable);
+    let cancel_handle = h.clone();
+    let producer = thread::spawn(move || {
+        h.try_add_user_supplement_with_context_images_and_command_id_after(
+            "C2_ADMIT_FIRST".to_string(),
+            None,
+            Vec::new(),
+            Some("c2-admit-first".to_string()),
+            move || {
+                durable_flag.store(true, Ordering::SeqCst);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().expect("release");
+                Ok(())
+            },
+        )
+        .expect("admission answers")
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("callback entered");
+    assert!(
+        matches!(
+            ui.supplement_mailbox.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ),
+        "the callback holds the admission boundary"
+    );
+    let closer = thread::spawn(move || cancel_handle.signal_turn_cancel());
+    release_tx.send(()).unwrap();
+    assert!(producer.join().unwrap(), "queued: admission won");
+    closer.join().unwrap();
+    assert!(durable.load(Ordering::SeqCst), "the callback ran");
+    let handed: Vec<_> = events
+        .try_iter()
+        .filter_map(|event| match event {
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => Some(supplements),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let texts: Vec<String> = handed.iter().map(|u| u.text.clone()).collect();
+    assert_eq!(
+        texts,
+        vec!["C2_ADMIT_FIRST"],
+        "the existing handoff owns the pending record"
+    );
+}
+
+/// close → admit: no old-Turn callback runs; the id is rolled back and the
+/// caller takes its normal path (`Ok(false)`).
+#[test]
+fn c2_close_then_admit_runs_no_callback() {
+    let (ui, _slot, _cancel) = wait_event_ui_fixture();
+    let mailbox_arc = Arc::clone(&ui.supplement_mailbox);
+    let (h, _events) = handle_sharing_ui(&mut { ui });
+    h.signal_turn_cancel();
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_flag = Arc::clone(&ran);
+    let accepted = h
+        .try_add_user_supplement_with_context_images_and_command_id_after(
+            "C2_CLOSE_FIRST".to_string(),
+            None,
+            Vec::new(),
+            Some("c2-close-first".to_string()),
+            move || {
+                ran_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("admission answers");
+    assert!(!accepted, "Ok(false): the normal path");
+    assert!(!ran.load(Ordering::SeqCst), "no old-Turn callback");
+    let mailbox = mailbox_arc.lock().unwrap();
+    assert!(mailbox.queue.is_empty(), "nothing queued");
+}
+
+/// Scripted model for the context end-to-end: call 1 waits (`wait_event`),
+/// call 2 captures the prompt the model sees after the wait and finishes.
+struct ContextWaitCaptureModel {
+    calls: u32,
+    prompt: Arc<Mutex<String>>,
+    wait_secs: u64,
+}
+
+impl ModelClient for ContextWaitCaptureModel {
+    fn call_model(
+        &mut self,
+        _config: &ModelServiceConfig,
+        prompt: &str,
+        _audit_file: &std::path::Path,
+        _should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        self.calls += 1;
+        let content = match self.calls {
+            1 => serde_json::json!({
+                "status": "working",
+                "working_still_action": [{"wait_event": {"timeout_secs": self.wait_secs}}]
+            })
+            .to_string(),
+            _ => {
+                *self.prompt.lock().unwrap() = prompt.to_string();
+                r#"{"status":"ALL_FINISHED","final_answer":"CONTEXT_APPLIED"}"#.to_string()
+            }
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            content,
+            model_name: "test-model".to_string(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        })
+    }
+}
+
+fn spawn_context_worker(
+    dir: &std::path::Path,
+    name: &str,
+    wait_secs: u64,
+    prompt: &Arc<Mutex<String>>,
+) -> (CoreSessionWorker, CoreSessionWorkerHandle) {
+    let mut core = AgentCore::new(
+        "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".to_string(),
+        },
+        dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(dir, name, 1),
+        ContextWaitCaptureModel {
+            calls: 0,
+            prompt: Arc::clone(prompt),
+            wait_secs,
+        },
+    );
+    let handle = worker.handle();
+    let _lifecycle = worker
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker lifecycle");
+    (worker, handle)
+}
+
+fn wait_turn_finished(worker: &CoreSessionWorker) -> TurnOutcome {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match worker.events().recv_timeout(Duration::from_millis(50)) {
+            Ok(CoreSessionWorkerEvent::TurnFinished { outcome, .. }) => return outcome,
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "turn did not finish");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("worker exited"),
+        }
+    }
 }
 
 #[test]
@@ -2716,6 +4355,8 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
     let (event_tx, event_rx) = std::sync::mpsc::channel();
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let mut ui = WorkerTurnUi {
+        wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         event_tx,
         session_id: "session_toolgen_approval".to_string(),
         context_id: "context_0".to_string(),
@@ -2738,7 +4379,6 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         continue_supplements_after_final_answer: true,
         pending_bash_always_allow: false,
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
-        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
@@ -6858,6 +8498,7 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let (_reply_tx, reply_rx) = std::sync::mpsc::channel();
         let ui = WorkerTurnUi {
+            wait_event_slot: Arc::new(Mutex::new(WaitEventSlot::default())),
             event_tx,
             session_id: "session_debug_reasoning".to_string(),
             context_id: "context_0".to_string(),
@@ -6950,6 +8591,7 @@ fn resident_refresh_is_consumed_once_and_never_triggers_a_followup_turn() {
 /// the interaction request.
 struct ExternalAttachmentCaptureModel {
     requests: Arc<Mutex<Vec<CapturedImageRequest>>>,
+    wait_on_first_call: bool,
     /// When set, the first call announces itself on `entered` and parks until
     /// `release` is raised (honouring cancellation), so the test can enqueue a
     /// busy request while the model is working.
@@ -7015,11 +8657,159 @@ impl ModelClient for ExternalAttachmentCaptureModel {
         }
         Ok(LlmResponse {
             tool_calls: Vec::new(),
-            content: r#"{"status":"ALL_FINISHED","final_answer":"EXTERNAL_IMAGES_OK"}"#.to_string(),
+            content: if self.wait_on_first_call && call_no == 1 {
+                r#"{"status":"working","working_still_action":[{"wait_event":{"timeout_secs":5}}]}"#
+                    .into()
+            } else {
+                r#"{"status":"ALL_FINISHED","final_answer":"EXTERNAL_IMAGES_OK"}"#.into()
+            },
             model_name: "test-model".to_string(),
             usage: UsageStats::zero(),
             truncated: false,
         })
+    }
+}
+
+#[test]
+fn scoped_external_attachment_wakes_and_reaches_actual_model_request_once() {
+    let dir = tmp_dir("wait_external_attachment");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut core = AgentCore::new(
+        "{{ response_protocol }}\n{{ capability_catalog }}",
+        CoreProfile {
+            model: "test-model".into(),
+        },
+        &dir,
+    );
+    core.set_response_protocol(ResponseProtocolKind::Json);
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        core,
+        test_config(),
+        test_worker_config(&dir, "wait_external_attachment", 1),
+        ExternalAttachmentCaptureModel {
+            requests: Arc::clone(&requests),
+            wait_on_first_call: true,
+            block_first_call: None,
+        },
+    );
+    let h = worker.handle();
+    h.run_turn("wait for input", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.wait_event_active() {
+        assert!(Instant::now() < deadline, "wait did not register");
+        thread::yield_now();
+    }
+    assert!(h
+        .try_add_user_supplement_with_context_images_and_command_id_after(
+            "LOCAL_IMAGE_TEXT",
+            None,
+            vec![agent_core::ModelImagePart::with_id(
+                "image/png",
+                "TE9D",
+                "local"
+            )],
+            None,
+            || Ok(())
+        )
+        .unwrap());
+    assert!(
+        !h.wait_event_slot
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .signaled
+    );
+    assert!(h
+        .try_add_external_request_with_images_context_command_id_and_revocation_after(
+            "scope-image",
+            "EXTERNAL_IMAGE_TEXT",
+            Some("attached file: scope-file.pdf".into()),
+            vec![agent_core::ModelImagePart::with_id(
+                "image/png",
+                "QUJD",
+                "scoped"
+            )],
+            Some("scope-command".into()),
+            agent_core::ExternalRequestRevocation::new(),
+            || Ok(())
+        )
+        .unwrap());
+    assert_eq!(wait_turn_finished(&worker).text, "EXTERNAL_IMAGES_OK");
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let next = &captured[1];
+    assert_eq!(wait_event_receipt(&next.prompt), "event received");
+    for text in ["LOCAL_IMAGE_TEXT", "EXTERNAL_IMAGE_TEXT", "scope-file.pdf"] {
+        assert_eq!(next.prompt.matches(text).count(), 1);
+    }
+    assert!(
+        next.prompt.find("LOCAL_IMAGE_TEXT").unwrap()
+            < next.prompt.find("EXTERNAL_IMAGE_TEXT").unwrap()
+    );
+    assert!(next
+        .prompt
+        .contains("EXTERNAL_REQUEST_WHILE_WORKING request_id=scope-image"));
+    assert_eq!(
+        next.supplement_groups
+            .iter()
+            .flat_map(|(_, images)| images.iter().map(String::as_str))
+            .collect::<Vec<_>>(),
+        ["local", "scoped"]
+    );
+    drop(captured);
+    worker.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn revoked_external_input_never_applies_even_if_it_signaled_first() {
+    use agent_core::WaitEventResult as W;
+    for revoke_first in [true, false] {
+        let (mut ui, slot, _) = wait_event_ui_fixture();
+        let (h, _) = handle_sharing_ui(&mut ui);
+        WAIT_AFTER_PROBE_HOOK.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let token = agent_core::ExternalRequestRevocation::new();
+                assert!(h
+                    .try_add_external_request_with_images_context_command_id_and_revocation_after(
+                        "scope",
+                        "revocable",
+                        Some("file context".into()),
+                        vec![agent_core::ModelImagePart::with_id(
+                            "image/png",
+                            "QUJD",
+                            "revoked"
+                        )],
+                        Some("revoke-cmd".into()),
+                        token.clone(),
+                        || {
+                            if revoke_first {
+                                token.revoke();
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap());
+                assert_eq!(
+                    slot.lock().unwrap().active.as_ref().unwrap().signaled,
+                    !revoke_first
+                );
+                token.revoke();
+            })))
+        });
+        let expected = if revoke_first {
+            W::Timeout
+        } else {
+            W::EventReceived
+        };
+        assert_eq!(
+            ui.wait_for_wake(wait_request(0), &|| false, &|_| false),
+            expected
+        );
+        assert!(ui.drain_user_supplements_with_context().is_empty());
+        assert!(ui.drain_user_supplements_with_context().is_empty());
     }
 }
 
@@ -7044,6 +8834,7 @@ fn idle_external_request_keeps_its_images_and_context_in_the_first_model_request
         test_config(),
         test_worker_config(&dir, "external_request_idle_images", 1),
         ExternalAttachmentCaptureModel {
+            wait_on_first_call: false,
             requests: Arc::clone(&requests),
             block_first_call: None,
         },
@@ -7152,6 +8943,7 @@ fn busy_external_request_with_images_and_context_rides_the_supplement_shuttle() 
         test_config(),
         test_worker_config(&dir, "external_request_busy_images", 1),
         ExternalAttachmentCaptureModel {
+            wait_on_first_call: false,
             requests: Arc::clone(&requests),
             block_first_call: Some((Arc::clone(&entered), Arc::clone(&release))),
         },
@@ -7281,6 +9073,7 @@ fn a_mixed_handoff_keeps_both_the_local_turn_images_and_the_external_request_ima
         test_config(),
         test_worker_config(&dir, "mixed_handoff_images", 1),
         ExternalAttachmentCaptureModel {
+            wait_on_first_call: false,
             requests: Arc::clone(&requests),
             block_first_call: None,
         },
