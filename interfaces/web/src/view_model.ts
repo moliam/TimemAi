@@ -1186,6 +1186,8 @@ export function boundSessionHistory(session: Session): Session {
     // stream by authoritative creation time so an earlier submitted question
     // never renders below a later one. Stable sort keeps equal-time order.
     messages: trimMessages(sortMessagesStable(session.messages)),
+    // A snapshot Turn's end stamp is whatever the Host projected into
+    // `completion.finished_at_ms`; nothing is re-derived from `events`.
     turns: trimTurns(session.turns).map((turn) => ({
       ...turn,
       events: boundedTurnEvents(turn.events),
@@ -1351,6 +1353,21 @@ const HOST_USER_ENTRY_KINDS: ReadonlySet<string> = new Set([
   "choice_timeout", "external_request", "team_notice",
 ]);
 
+/** Attach the Host's end stamp (a typed `stats` history record's own
+ * `created_at_ms`) to that record's completion; never invents one. */
+function withFinishedAt(
+  completion: unknown,
+  finishedAtMs: number | null | undefined,
+): TurnCompletion {
+  const base =
+    typeof completion === "object" && completion !== null
+      ? (completion as TurnCompletion)
+      : {};
+  return typeof finishedAtMs === "number" && Number.isFinite(finishedAtMs)
+    ? { ...base, finished_at_ms: finishedAtMs }
+    : base;
+}
+
 export function turnsFromHistoryRecords(
   records: ChatHistoryRecord[],
 ): WebTurn[] {
@@ -1390,6 +1407,17 @@ export function turnsFromHistoryRecords(
         turn.final_answer = record.content;
       }
     } else if (record.type === "event") {
+      // The Host writes one `stats` record per finished Turn, stamped with
+      // the Turn's end. Its `completion` (flattened onto the record) is the
+      // authoritative completion; the record time is the authoritative end.
+      if (
+        record.kind === "stats" &&
+        typeof record.completion === "object" &&
+        record.completion !== null
+      ) {
+        turn.state = "completed";
+        turn.completion = withFinishedAt(record.completion, record.created_at_ms);
+      }
       const payload =
         typeof record.payload === "object" && record.payload !== null
           ? (record.payload as Record<string, unknown>)
@@ -1663,6 +1691,10 @@ export function finishTurn(
   completion: TurnCompletion,
   outcomeText?: string,
   summaries?: Pick<WebTurn, "work_diagrams" | "file_changes">,
+  /** The Host's `turn_finished.created_at_ms`: the same wall-clock moment it
+   * persisted with the Turn's stats record. Absent on an older Host; the
+   * client never fills it with a local time. */
+  finishedAtMs?: number | null,
 ): Session {
   const workers = session.workers.map((worker) =>
     worker.state === "working" ? { ...worker, state: "ready" } : worker,
@@ -1673,6 +1705,10 @@ export function finishTurn(
   // turn_finished outcome; the answer area renders turn.final_answer, so
   // materialize it here when no streamed final answer arrived.
   const summary = outcomeText?.trim() ?? "";
+  const finished =
+    typeof finishedAtMs === "number" && Number.isFinite(finishedAtMs)
+      ? { ...completion, finished_at_ms: finishedAtMs }
+      : completion;
   return {
     ...session,
     workers,
@@ -1688,7 +1724,7 @@ export function finishTurn(
         ? {
             ...turn,
             state: "finished",
-            completion,
+            completion: finished,
             final_answer: turn.final_answer ?? (summary || undefined),
             work_diagrams: summaries?.work_diagrams ?? turn.work_diagrams,
             file_changes: summaries?.file_changes ?? turn.file_changes,

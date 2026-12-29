@@ -293,6 +293,14 @@ It may contain:
   Use the matching Turn's Host-projected `file_changes` from completion or
   snapshot, never the event tail. An empty list replaces earlier changes;
   omission by an older Host leaves the snapshot intact.
+- The completion card's end clock renders only the Host's own end stamp,
+  from exactly two Host-authored sources: the live `turn_finished.created_at_ms`
+  (stored as `completion.finished_at_ms`) and the typed `stats` history record's
+  `created_at_ms` on a `history_page`. A snapshot Turn is read only through
+  the `completion.finished_at_ms` the Host projected; nothing is re-derived by
+  scanning `turn.events` for a shape. The client never substitutes a local
+  receive time and never rewrites the value; it only formats it in the viewer's
+  zone. An older Host without the field shows no clock segment.
 - Session selection and rename controls, composer behavior, file-picker UI,
   session-scoped inline decision queues, activity rendering, completion telemetry, and context
   compaction presentation. Destructive MEM-switch confirmation is isolated in

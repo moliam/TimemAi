@@ -328,6 +328,137 @@ describe("interrupted session state", () => {
   });
 });
 
+describe("Turn end stamp (Host's turn_finished.created_at_ms / restored stats record)", () => {
+  const END_MS = Date.UTC(2026, 11, 28, 0, 21, 0);
+
+  it("finishTurn stores the Host's created_at_ms as completion.finished_at_ms", () => {
+    const working = session("session_end");
+    working.turns = [turn("turn_end", "working")];
+    working.active_turn_id = "turn_end";
+    const finished = finishTurn(
+      working,
+      "turn_end",
+      { elapsed_ms: 67_000, stop_reason: "TurnFinished" },
+      undefined,
+      undefined,
+      END_MS,
+    );
+    expect(finished.turns[0].completion?.finished_at_ms).toBe(END_MS);
+    expect(finished.turns[0].completion?.elapsed_ms).toBe(67_000);
+  });
+
+  it("finishTurn never invents an end stamp when the Host sent none", () => {
+    const working = session("session_end");
+    working.turns = [turn("turn_end", "working")];
+    working.active_turn_id = "turn_end";
+    const finished = finishTurn(
+      working,
+      "turn_end",
+      { elapsed_ms: 67_000 },
+      undefined,
+      undefined,
+      null,
+    );
+    expect(finished.turns[0].completion).not.toHaveProperty("finished_at_ms");
+  });
+
+  it("a restored stats record backfills finished_at_ms from the record's created_at_ms", () => {
+    const [restored] = turnsFromHistoryRecords([
+      { type: "message", role: "user", turn_id: "turn_stats", created_at_ms: 5, content: "hi" },
+      {
+        type: "event",
+        role: "system",
+        turn_id: "turn_stats",
+        created_at_ms: END_MS,
+        kind: "stats",
+        content: "Turn completed.",
+        completion: { elapsed_ms: 1_000, stop_reason: "TurnFinished" },
+      },
+    ]);
+    expect(restored.state).toBe("completed");
+    expect(restored.completion).toEqual({
+      elapsed_ms: 1_000,
+      stop_reason: "TurnFinished",
+      finished_at_ms: END_MS,
+    });
+  });
+
+  it("a snapshot Turn is read only through the Host's completion.finished_at_ms, never by scanning events", () => {
+    // Any event whose payload merely carries a `completion` object (here a
+    // RuntimeNotice) must not become a second source of the end stamp.
+    const withStamp = turn("turn_snap", "finished");
+    withStamp.completion = { elapsed_ms: 1_000, finished_at_ms: END_MS };
+    withStamp.events = [
+      {
+        event_id: "e1",
+        source: "history",
+        payload: { kind: "RuntimeNotice", completion: { elapsed_ms: 1_000 } },
+        created_at_ms: END_MS + 7,
+      },
+    ];
+    const [kept] = boundSessionHistory({
+      ...session("session_snap"),
+      turns: [withStamp],
+    }).turns;
+    expect(kept.completion).toEqual({ elapsed_ms: 1_000, finished_at_ms: END_MS });
+
+    const withoutStamp = turn("turn_snap2", "finished");
+    withoutStamp.completion = { elapsed_ms: 1_000 };
+    withoutStamp.events = [
+      {
+        event_id: "e1",
+        source: "history",
+        payload: { kind: "Stats", completion: { elapsed_ms: 1_000 } },
+        created_at_ms: END_MS,
+      },
+      {
+        event_id: "e2",
+        source: "history",
+        payload: { kind: "RuntimeNotice", completion: { elapsed_ms: 1_000 } },
+        created_at_ms: END_MS + 7,
+      },
+    ];
+    const [untouched] = boundSessionHistory({
+      ...session("session_snap2"),
+      turns: [withoutStamp],
+    }).turns;
+    expect(untouched.completion).toEqual({ elapsed_ms: 1_000 });
+  });
+
+  it("a Turn without a completion never gains one from a stray stats event", () => {
+    const restored = turn("turn_nocomp", "restored");
+    restored.events = [
+      {
+        event_id: "e1",
+        source: "history",
+        payload: { kind: "Stats", completion: { elapsed_ms: 1_000 } },
+        created_at_ms: END_MS,
+      },
+    ];
+    const bounded = boundSessionHistory({
+      ...session("session_nocomp"),
+      turns: [restored],
+    });
+    expect(bounded.turns[0].completion).toBeNull();
+    expect(bounded.turns[0].state).toBe("restored");
+  });
+
+  it("a history_page stats record with a non-finite time stamps nothing", () => {
+    const [restored] = turnsFromHistoryRecords([
+      {
+        type: "event",
+        role: "system",
+        turn_id: "turn_bad",
+        created_at_ms: Number.NaN,
+        kind: "stats",
+        content: "Turn completed.",
+        completion: { elapsed_ms: 1_000 },
+      },
+    ]);
+    expect(restored.completion).toEqual({ elapsed_ms: 1_000 });
+  });
+});
+
 describe("user message clipboard normalization", () => {
   it("removes only trailing line breaks added by DOM selection serialization", () => {
     expect(normalizeCopiedUserMessageText("hello\n\n\n")).toBe("hello");

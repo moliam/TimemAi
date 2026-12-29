@@ -77,6 +77,10 @@ export type TurnCompletion = {
   stats?: UsageStats;
   latest_usage?: UsageStats | null;
   elapsed_ms?: number;
+  /** Host wall-clock moment the Turn finished (the same `now` the Host
+   * persisted with the Turn's stats record). Absent on records written before
+   * it existed; the client never substitutes a local time. */
+  finished_at_ms?: number | null;
   repair_issue?: string | null;
   stop_reason?: string | null;
   toolgen_retrospect?: string | null;
@@ -1175,6 +1179,9 @@ export type WireEvent =
       type: "turn_finished";
       session_id: string;
       turn_id?: string | null;
+      /** Host wall-clock moment the Turn finished; null/absent on an older
+       * Host. Same value as the persisted stats record's `created_at_ms`. */
+      created_at_ms?: number | null;
       outcome: {
         text?: string;
         message_id?: string | null;

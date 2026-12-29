@@ -33,6 +33,7 @@ import { FlippingTime } from "./flipping_time";
 import { UserText } from "./user_text";
 import { CollapsibleSystemEntryText } from "./collapsible_system_entry";
 import { formatUserEntryTime } from "./user_entry_time";
+import { completedClockTitle, formatCompletedClock } from "./turn_completion_time";
 import { isOutgoingMailEntry, isStreamMailEntry, isVisibleUserEntry, systemEntryKind, userMessageHistoryItems } from "./user_message_history";
 import {
   AssistantRuntimeProvider,
@@ -3999,6 +4000,7 @@ function TimemApp() {
                   event.outcome.completion ?? {},
                   event.outcome.text,
                   event.outcome,
+                  event.created_at_ms,
                 )
               : session,
           ),
@@ -21873,6 +21875,9 @@ function CompletionCard({
   useT();
   const stats = completion.stats ?? {};
   const cancelled = completion.stop_reason?.toLowerCase() === "cancelledbyuser";
+  // The Host's own end stamp only; absent (older Host / trimmed restore) →
+  // no clock segment, never a client-side time.
+  const finishedClock = formatCompletedClock(completion.finished_at_ms);
   const toolGenLabel = toolGenPending
     ? "Starting ToolGen"
     : toolGenBlocked
@@ -21886,7 +21891,7 @@ function CompletionCard({
   const facts = [
     [
       cancelled ? "Cancelled" : "Completed",
-      formatDuration(completion.elapsed_ms),
+      `${formatDuration(completion.elapsed_ms) ?? ""}${finishedClock ? ` (${finishedClock})` : ""}`,
     ],
     ["KVC created", formatOptionalTokens(stats.cache_created_tokens)],
     ["Repair", stats.repair_calls],
@@ -21985,10 +21990,13 @@ function completionFactTitle(
   completion: NonNullable<ChatMessage["completion"]>,
   stats: Record<string, number | undefined>,
 ) {
-  if (label === "Completed" || label === "Cancelled")
-    return completion.elapsed_ms === undefined
-      ? undefined
-      : `${completion.elapsed_ms} ms`;
+  if (label === "Completed" || label === "Cancelled") {
+    const parts = [
+      completion.elapsed_ms === undefined ? undefined : `${completion.elapsed_ms} ms`,
+      completedClockTitle(completion.finished_at_ms),
+    ].filter((part): part is string => part !== undefined);
+    return parts.length > 0 ? parts.join(" · ") : undefined;
+  }
   if (label === "KVC created")
     return stats.cache_created_tokens === undefined
       ? undefined
