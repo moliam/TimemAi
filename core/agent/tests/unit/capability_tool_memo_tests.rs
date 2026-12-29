@@ -49,11 +49,17 @@ fn run(core: &mut AgentCore, op: &str, text: &str) -> String {
 fn memo_create_overwrites_and_delete_clears() {
     let (mut core, _dir) = setup("lifecycle");
     let first = run(&mut core, "create", "first memo");
-    assert!(!first.contains("error"));
+    assert_eq!(first, "Memo saved for this turn.");
     assert_eq!(core.active_memo(), Some("first memo"));
-    run(&mut core, "create", "second memo");
+    assert_eq!(
+        run(&mut core, "create", "second memo"),
+        "Memo saved for this turn."
+    );
     assert_eq!(core.active_memo(), Some("second memo"));
-    run(&mut core, "update", "third memo");
+    assert_eq!(
+        run(&mut core, "update", "third memo"),
+        "Memo saved for this turn."
+    );
     assert_eq!(core.active_memo(), Some("third memo"));
     run(&mut core, "delete", "");
     assert_eq!(core.active_memo(), None);

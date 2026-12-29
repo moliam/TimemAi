@@ -2,26 +2,10 @@ kind: tool
 id: choice
 binding_type: builtin
 binding_name: choice
-summary: Ask a user in to pick one of the options you list in local UI; the pick arrives later as a new user message. Not suitable for agent cooperating scenario.
+summary: Ask the local user to choose from options.
 description: |
-  Use this when the work requires decision from the local UI user and the
-  options are clear enough to list.
-
-  You can:
-
-  choice --> keep doing other thing --> later --> user picks
-  choice --> final answer, wait --> user picks
-
-  You can issue 'choice' at any point before `final_answer`.
-  The pick is not a tool result: it arrives later as a new user message, so
-  do not poll for it and do not answer on the user's behalf.
-
-  `timeout_secs` is how long the question stays answerable; -1 (default)
-  keeps it open until the user answers.
-
-  The result is {"status":"posted","choice_id":...} once the question has
-  been handed to the user's Interface; `posted` does not mean the user has
-  seen or answered it.
+  Use this when the local user needs to make a decision, not to hand work off to another Agent.
+  The user's choice arrives later as a user message. Continue any work that doesn't depend on it; don't poll or choose for the user.
 input_schema: |
   {
     "type":"object","additionalProperties":false,
