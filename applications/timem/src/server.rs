@@ -2004,10 +2004,14 @@ enum WireEvent {
         created_at_ms: Option<u128>,
         event: Value,
     },
+    /// `created_at_ms` is the single Host time taken once when the Turn
+    /// ended; the persisted `stats` history record carries the same value, so
+    /// a live client and a restored one see byte-identical finish times.
     TurnFinished {
         session_id: String,
         turn_id: Option<String>,
         outcome: Value,
+        created_at_ms: Option<u128>,
     },
     TurnProjection {
         session_id: String,
@@ -12640,8 +12644,14 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                     core_turn_id: None,
                 });
                 turn.created_at_ms = turn.created_at_ms.min(created_at_ms as u128);
-                if let Some(completion) = completion {
+                if let Some(mut completion) = completion {
                     turn.state = "completed".to_string();
+                    // The finish time is this record's own timestamp: the same
+                    // Host reading the live `turn_finished` carried. Projected
+                    // here so no client has to find the stats event again.
+                    if let Some(object) = completion.as_object_mut() {
+                        object.insert("finished_at_ms".into(), json!(created_at_ms));
+                    }
                     turn.completion = Some(completion);
                 }
                 turn.work_diagrams.observe(&source, &raw_payload);
@@ -19491,7 +19501,12 @@ fn pre_dispatch_completion(reason: &str) -> Value {
 // This Host reservation is already durable and may have been seen by a
 // concurrent retry. Preserve the entry and close it without inventing a Core run.
 fn finish_failed_scoped_start(state: &AppState, session_id: &str, turn_id: &str) {
-    let completion = pre_dispatch_completion("ModelError");
+    // One Host clock reading for the whole terminal fact: the Turn's
+    // completion projection, the persisted `stats` record, and the wire
+    // `turn_finished` are all this single value.
+    let finished_at_ms = now_ms_i64();
+    let mut completion = pre_dispatch_completion("ModelError");
+    completion["finished_at_ms"] = json!(finished_at_ms);
     {
         let Ok(mut sessions) = state.sessions.lock() else {
             return;
@@ -19524,7 +19539,7 @@ fn finish_failed_scoped_start(state: &AppState, session_id: &str, turn_id: &str)
     let record = ChatHistoryRecord::Event {
         role: ChatHistoryRole::System,
         turn_id: turn_id.into(),
-        created_at_ms: now_ms_i64(),
+        created_at_ms: finished_at_ms,
         kind: ChatHistoryEventKind::Stats,
         content: "External request could not start.".into(),
         extra: BTreeMap::from([("completion".into(), completion.clone())]),
@@ -19541,6 +19556,7 @@ fn finish_failed_scoped_start(state: &AppState, session_id: &str, turn_id: &str)
             session_id: session_id.into(),
             turn_id: Some(turn_id.into()),
             outcome: json!({"text":"", "message_id":Value::Null,"completion":completion}),
+            created_at_ms: Some(finished_at_ms.max(0) as u128),
         },
     );
 }
@@ -19550,7 +19566,12 @@ fn cancel_pending_work_instruction_turn(
     session_id: &str,
     target_command_id: Option<&str>,
 ) -> Result<bool, String> {
-    let completion = pre_dispatch_completion("CancelledByUser");
+    // One Host clock reading for the whole terminal fact: the Turn's
+    // completion projection, the persisted `stats` record, and the wire
+    // `turn_finished` are all this single value.
+    let finished_at_ms = now_ms_i64();
+    let mut completion = pre_dispatch_completion("CancelledByUser");
+    completion["finished_at_ms"] = json!(finished_at_ms);
     let turn_id = {
         let mut sessions = state
             .sessions
@@ -19592,7 +19613,7 @@ fn cancel_pending_work_instruction_turn(
         &ChatHistoryRecord::Event {
             role: ChatHistoryRole::System,
             turn_id: turn_id.clone(),
-            created_at_ms: now_ms_i64(),
+            created_at_ms: finished_at_ms,
             kind: ChatHistoryEventKind::Stats,
             content: "Turn completed.".to_string(),
             extra,
@@ -19606,6 +19627,7 @@ fn cancel_pending_work_instruction_turn(
             session_id: session_id.to_string(),
             turn_id: Some(turn_id),
             outcome: json!({ "text": "", "message_id": Value::Null, "completion": completion }),
+            created_at_ms: Some(finished_at_ms.max(0) as u128),
         },
     );
     Ok(true)
@@ -26279,6 +26301,11 @@ fn handle_scoped_worker_event(
             // includes this primary worker. Remove that stale primary contribution
             // before deriving the authoritative session state.
             let stopped_while_primary_was_active = was_active && outcome.stop_reason.is_some();
+            // One Host clock reading for the whole terminal fact: the wire
+            // `turn_finished`, the persisted `stats` record, and the
+            // `finished_at_ms` inside the completion projection on the Turn
+            // are all this single value, never a second reading.
+            let finished_at_ms = now_ms_i64();
             let completion = json!({
                 "stats": outcome.stats,
                 "latest_usage": outcome.latest_usage,
@@ -26286,6 +26313,7 @@ fn handle_scoped_worker_event(
                 "repair_issue": outcome.repair_issue,
                 "stop_reason": outcome.stop_reason.map(|reason| format!("{reason:?}")),
                 "toolgen_retrospect": outcome.toolgen_retrospect,
+                "finished_at_ms": finished_at_ms,
             });
             // The task_finished summary rides on outcome.text as the
             // authoritative final answer. Persist it as an Assistant history
@@ -26418,7 +26446,7 @@ fn handle_scoped_worker_event(
                 &ChatHistoryRecord::Event {
                     role: ChatHistoryRole::System,
                     turn_id: finished_turn_id.clone(),
-                    created_at_ms: now_ms_i64(),
+                    created_at_ms: finished_at_ms,
                     kind: ChatHistoryEventKind::Stats,
                     content: "Turn completed.".to_string(),
                     extra: BTreeMap::from([("completion".to_string(), completion.clone())]),
@@ -26433,6 +26461,7 @@ fn handle_scoped_worker_event(
                     session_id: session_id.to_string(),
                     turn_id: Some(finished_turn_id.clone()),
                     outcome: terminal_outcome,
+                    created_at_ms: Some(finished_at_ms.max(0) as u128),
                 },
             );
             // Accepted-but-unconsumed supplements belong to the just-finished

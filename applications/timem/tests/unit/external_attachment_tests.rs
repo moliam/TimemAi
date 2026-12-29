@@ -319,6 +319,7 @@ async fn immediate_scoped_bind_failure_closes_the_recorded_turn() {
                 session_id,
                 turn_id,
                 outcome,
+                ..
             } if session_id == id => {
                 assert_eq!(turn_id.as_deref(), Some(turn.turn_id.as_str()));
                 assert_eq!(outcome["completion"]["stop_reason"], "ModelError");

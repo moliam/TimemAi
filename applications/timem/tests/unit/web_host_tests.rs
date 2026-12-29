@@ -6984,6 +6984,95 @@ fn stored_session_restores_after_web_host_restart_with_fresh_worker() {
     assert!(!context_after_first_use.contains("This session was restored"));
 }
 
+/// The finish time is one fact with one source. A client that reconnects
+/// (Host restart, history restore) reads the persisted `stats` record; it
+/// must see exactly the value the live `turn_finished` carried.
+#[test]
+fn restored_turn_keeps_the_live_turn_finished_timestamp() {
+    let _home_sandbox = home_sandbox_guard();
+    let mut state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_web_finish_stamp"));
+    std::fs::create_dir_all(&root).unwrap();
+    let data_dir = root.join("data");
+    let space = "finish_stamp_mem";
+    set_test_mem(&state, data_dir.clone(), space);
+    let mut template = (*state.template).clone();
+    template.current_dir = root.clone();
+    template.workspace_dirs = vec![root.clone()];
+    template.data_dir = data_dir.clone();
+    template.initial_space = space.to_string();
+    state.template = Arc::new(template.clone());
+    // The fixture session (`session_a`) has a primary worker, so the Host
+    // handles its TurnFinished on the production primary path.
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .retain(|_, session| session.session_id == "session_a");
+    let session_id = "session_a".to_string();
+
+    let mut events = state.events.subscribe();
+    let turn = start_web_turn(&state, &session_id, "finish before restart").unwrap();
+    handle_worker_event(
+        &state,
+        &session_id,
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, &session_id),
+            outcome: TurnOutcome::final_response(
+                "final answer",
+                UsageStats::zero(),
+                None,
+                None,
+                Duration::from_millis(7),
+            ),
+        },
+    );
+    let wire = drain_wire_events(&mut events)
+        .into_iter()
+        .find_map(|event| match event {
+            WireEvent::TurnFinished {
+                turn_id,
+                created_at_ms,
+                ..
+            } if turn_id.as_deref() == Some(turn.turn_id.as_str()) => created_at_ms,
+            _ => None,
+        })
+        .expect("live TurnFinished");
+    drop(events);
+
+    let mut restarted = routing_test_state();
+    restarted.sessions.lock().unwrap().clear();
+    restarted.template = Arc::new(template);
+    set_test_mem(&restarted, data_dir, space);
+    let restored = restore_stored_sessions(&restarted).unwrap();
+    assert_eq!(restored, 1);
+    let sessions = restarted.sessions.lock().unwrap();
+    let restored_turn = sessions[&session_id]
+        .turns
+        .iter()
+        .find(|candidate| candidate.turn_id == turn.turn_id)
+        .expect("the finished turn is restored from history");
+    assert_eq!(restored_turn.state, "completed");
+    let stats = restored_turn
+        .events
+        .iter()
+        .filter(|event| event.payload["kind"] == "Stats")
+        .collect::<Vec<_>>();
+    assert_eq!(stats.len(), 1, "exactly one stats record per finished turn");
+    assert_eq!(
+        Some(stats[0].created_at_ms),
+        Some(wire),
+        "restored stats record time equals the live wire value"
+    );
+    // The restore projection hands the same reading to the client directly,
+    // so it never depends on the stats event surviving the history window.
+    assert_eq!(
+        restored_turn.completion.as_ref().unwrap()["finished_at_ms"].as_u64(),
+        Some(wire as u64),
+        "restored completion.finished_at_ms equals the live wire value"
+    );
+}
+
 /// One restore test's sandbox: a temporary HOME (the one-time spool sweep
 /// in the scan touches `$HOME/.timem/mailboxes`) and a fresh MEM with an
 /// empty session table, so `finish_session_restore` runs the production
@@ -7800,9 +7889,15 @@ fn restored_web_turns_recover_terminal_completion_without_an_assistant_message()
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].state, "completed");
     assert_eq!(turns[0].final_answer, None);
+    // The restore projection stamps the stats record's own time as the
+    // finish time; the client need not find the stats event again.
     assert_eq!(
         turns[0].completion,
-        Some(json!({"stop_reason": "model_error", "rounds": 3}))
+        Some(json!({
+            "stop_reason": "model_error",
+            "rounds": 3,
+            "finished_at_ms": 11,
+        }))
     );
 }
 
@@ -16601,6 +16696,83 @@ fn live_model_usage_is_retained_in_the_active_turn_and_correct_session() {
 }
 
 #[test]
+fn turn_finished_wire_timestamp_is_the_persisted_stats_timestamp() {
+    let state = routing_test_state();
+    let mut events = state.events.subscribe();
+    let before = now_ms_i64();
+    let turn = start_web_turn(&state, "session_a", "stamp the finish").unwrap();
+    handle_worker_event(
+        &state,
+        "session_a",
+        CoreSessionWorkerEvent::TurnFinished {
+            turn_id: core_turn_id_of_current(&state, "session_a"),
+            outcome: TurnOutcome::final_response(
+                "final answer",
+                UsageStats::zero(),
+                None,
+                None,
+                // Core's own measurement: deliberately unlike the wall clock
+                // so the wire cannot be derived from it.
+                Duration::from_millis(7),
+            ),
+        },
+    );
+    let after = now_ms_i64();
+
+    let published = drain_wire_events(&mut events);
+    let wire = published
+        .iter()
+        .find_map(|event| match event {
+            WireEvent::TurnFinished {
+                turn_id,
+                created_at_ms,
+                ..
+            } if turn_id.as_deref() == Some(turn.turn_id.as_str()) => *created_at_ms,
+            _ => None,
+        })
+        .expect("the live TurnFinished carries the Host finish time");
+    assert!(
+        (before as u128..=after as u128).contains(&wire),
+        "wire {wire}"
+    );
+    let live_completion = state.sessions.lock().unwrap()["session_a"]
+        .turns
+        .iter()
+        .find(|candidate| candidate.turn_id == turn.turn_id)
+        .unwrap()
+        .completion
+        .clone()
+        .expect("finished turn has a completion projection");
+    assert_eq!(
+        live_completion["finished_at_ms"].as_i64(),
+        Some(wire as i64),
+        "the live Turn's completion projection is the same reading"
+    );
+
+    // One fact, one source: the persisted `stats` record carries the same
+    // value a reconnecting client restores from, byte for byte.
+    let history = read_all_history_records(
+        &current_session_store(&state)
+            .unwrap()
+            .history_path_for_session("session_a"),
+    )
+    .unwrap();
+    let stats_times = history
+        .iter()
+        .filter_map(|record| match record {
+            ChatHistoryRecord::Event {
+                kind: ChatHistoryEventKind::Stats,
+                created_at_ms,
+                turn_id,
+                ..
+            } if turn_id == &turn.turn_id => Some(*created_at_ms),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(stats_times, vec![wire as i64]);
+}
+
+#[test]
 fn lifecycle_updates_the_session_specific_context_limit() {
     let state = routing_test_state();
     let lifecycle = core_initialized_topic_event(
@@ -19889,6 +20061,7 @@ async fn targeted_cancel_finishes_a_turn_waiting_for_work_instruction_permission
             session_id: event_session_id,
             turn_id,
             outcome,
+            ..
         } if event_session_id == &session_id => Some((turn_id, outcome)),
         _ => None,
     });
