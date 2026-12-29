@@ -11308,6 +11308,11 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
     >
       <SessionTimelineActiveContext.Provider value={active}>
       <MailboxSelfNameContext.Provider value={mailboxSelfName}>
+        {/* A real box around the pane's content: the pane itself is
+            `display: contents`, so it has no size a ResizeObserver could
+            report. This wrapper's height follows the content and is the
+            follow-latest watch's geometry signal (see armFollowSettleWatch). */}
+        <div className="session-timeline-content">
         {/* The dock carries the active session's working-turn cards; the
             turn frames inside this timeline must not duplicate them. */}
         <PendingCardsDockedContext.Provider value={active && dockEnabled}>
@@ -11347,6 +11352,7 @@ const SessionTimelinePane = memo(function SessionTimelinePane({
           onRequestMessageDelete={onRequestMessageDelete}
         />
       </PendingCardsDockedContext.Provider>
+        </div>
       </MailboxSelfNameContext.Provider>
       </SessionTimelineActiveContext.Provider>
     </section>
@@ -11657,7 +11663,7 @@ function TimemThread({
   const renderedSessionIdRef = useRef<string | undefined>(undefined);
   const restoredSessionIdRef = useRef<string | undefined>(undefined);
   const restoredFollowFrameRef = useRef<number | null>(null);
-  const restoredFollowWatchRef = useRef<{ mutation: MutationObserver | { disconnect(): void }; resize: ResizeObserver | { disconnect(): void }; deadline: number } | null>(null);
+  const restoredFollowWatchRef = useRef<{ resize: ResizeObserver | { disconnect(): void }; deadline: number } | null>(null);
   // 最近一次程序贴底的位置。排队的 scroll 事件可能在内容增长或视口变矮后才到达。
   // 仍停在这个位置的跟随者没有主动离开底部。
   const lastFollowPinRef = useRef<number | null>(null);
@@ -12866,18 +12872,24 @@ function TimemThread({
   // browser itself can pull scrollTop back when the content shrinks before
   // the final frame lands). The bottom follower's version key does not
   // change for most of that, so the viewport rests short of the latest
-  // content while the UI already reports "at latest". Watch the active pane
-  // for the settling window and re-pin after each DOM or size change
-  // (coalesced to one check per frame). Observers only fire on real changes
-  // (no polling), the watch observes one pane (no timeline traversal), and
-  // it always ends at the hard deadline, so large sessions pay a bounded
-  // constant cost.
+  // content while the UI already reports "at latest".
+  //
+  // The watch is driven by real geometry only: a ResizeObserver on the
+  // pane's content box (the pane is `display: contents`, so the wrapper
+  // inside it carries the size) and on the scrollport itself (composer
+  // growth). ResizeObserver notifications arrive after layout with a clean
+  // tree, so the one `scrollHeight` read per check does not force a
+  // synchronous re-layout. DOM mutations are deliberately not a trigger:
+  // while a Session works the tree mutates every second (elapsed timers,
+  // digit flips) without changing any size, and reading scrollHeight on
+  // each of those forced a full-tree layout of a large timeline. Changes
+  // that move the scroll range without moving content height (gap reserve
+  // and consume) do not move the content bottom, so they need no check.
   const stopFollowSettleWatch = useCallback(() => {
     if (restoredFollowFrameRef.current !== null) {
       if (restoredFollowFrameRef.current !== -1)
         window.cancelAnimationFrame(restoredFollowFrameRef.current);
       window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);
-      restoredFollowWatchRef.current?.mutation.disconnect();
       restoredFollowWatchRef.current?.resize.disconnect();
       restoredFollowFrameRef.current = null;
       restoredFollowWatchRef.current = null;
@@ -12897,6 +12909,7 @@ function TimemThread({
     const pane = viewport.querySelector<HTMLElement>(
       '[data-session-timeline-active="true"]',
     );
+    const content = pane?.querySelector<HTMLElement>(".session-timeline-content") ?? null;
     let scheduled = 0;
     const rePin = () => {
       scheduled = 0;
@@ -12915,38 +12928,20 @@ function TimemThread({
       if (scheduled) return;
       scheduled = window.requestAnimationFrame(rePin);
     };
-    const mutation = typeof MutationObserver === "undefined"
-      ? null
-      : new MutationObserver(scheduleRePin);
     const resize = typeof ResizeObserver === "undefined"
       ? null
       : new ResizeObserver(scheduleRePin);
     restoredFollowFrameRef.current = -1; // marks "watch armed"
     restoredFollowWatchRef.current = {
-      mutation: mutation ?? { disconnect() {} },
       resize: resize ?? { disconnect() {} },
       deadline: deadlineMs === null ? 0 : window.setTimeout(stopFollowSettleWatch, deadlineMs),
     };
-    if (pane) {
-      mutation?.observe(pane, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        characterData: true,
-      });
-      resize?.observe(pane);
-    }
+    if (content) resize?.observe(content);
     // Composer growth can resize only the scrollport, not its content.
     resize?.observe(viewport);
     // First correction after the whole commit (layout + passive).
     restoredFollowFrameRef.current = window.requestAnimationFrame(rePin);
   }, []);
-  // While the Session works, the bounded watch stays armed for a follower
-  // (every real DOM/size change re-pins downward, one check per frame, never
-  // polling). A turn ending is a structural commit with the same settling as
-  // a session activation — the gap clears, the work stream archives, the final
-  // answer and the stats line render in later commits — so it gets the same
-  // bounded window; after that the watch ends and large sessions pay nothing.
   const turnSettling = activeSession?.state === "working";
   useLayoutEffect(() => {
     if (!followThreadLatest.current) {

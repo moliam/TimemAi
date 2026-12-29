@@ -60,6 +60,7 @@ button:disabled { cursor: not-allowed; }
 /* One task is rendered as one user input frame, one bounded work stream, and one final delivery. */
 .session-timeline-pane { display: contents; }
 .session-timeline-pane[hidden] { display: none; }
+.session-timeline-content { display: block; }
 .turn-interaction { width: 100%; max-width: none; margin: 0 auto 34px; }
 .turn-interaction.completed { contain: layout style; }
 .turn-user-frame { margin: 0 0 14px auto; max-width: min(82%, 650px); }

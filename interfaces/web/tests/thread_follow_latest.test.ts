@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 
 describe("thread latest-content following", () => {
   it("refreshes portaled answer outline geometry when the enclosing turn shrinks", () => {
@@ -116,13 +117,18 @@ describe("thread latest-content following", () => {
     expect(armAt).toBeGreaterThan(stopAt);
     const arm = source.slice(armAt, source.indexOf("  }, []);", armAt));
     const stop = source.slice(stopAt, source.indexOf("  }, []);", stopAt));
-    // The watch covers the active pane and independent viewport resizes,
-    // coalesced to one check per frame, and never polls.
-    expect(arm).toContain("new MutationObserver(scheduleRePin)");
+    // The watch is driven by real geometry only: the pane's content box
+    // (the pane itself is `display: contents`) and independent viewport
+    // resizes, coalesced to one check per frame, and never polls. DOM
+    // mutations are not a trigger: elapsed timers and digit flips mutate
+    // the tree every second without changing any size, and each
+    // mutation-driven scrollHeight read forced a full-tree layout.
+    expect(arm).not.toContain("MutationObserver");
     expect(arm).toContain("new ResizeObserver(scheduleRePin)");
-    expect(arm).toContain("mutation?.observe(pane, {");
-    expect(arm).toContain("resize?.observe(pane);");
+    expect(arm).toContain('const content = pane?.querySelector<HTMLElement>(".session-timeline-content") ?? null;');
+    expect(arm).toContain("if (content) resize?.observe(content);");
     expect(arm).toContain("resize?.observe(viewport);");
+    expect(arm).not.toContain("resize?.observe(pane);");
     expect(arm).toContain("scheduled = window.requestAnimationFrame(rePin);");
     expect(arm).toContain("if (scheduled) return;");
     // Arming tears the previous watch down first: re-activation and a turn
@@ -145,8 +151,11 @@ describe("thread latest-content following", () => {
     expect(arm).toContain("deadline: deadlineMs === null ? 0 : window.setTimeout(stopFollowSettleWatch, deadlineMs)");
     expect(arm).not.toContain("setInterval");
     // Stop tears everything down (observers, timer, frame) and is idempotent.
-    expect(stop).toContain("restoredFollowWatchRef.current?.mutation.disconnect();");
     expect(stop).toContain("restoredFollowWatchRef.current?.resize.disconnect();");
+    // The pane carries a real content box so the size watch has something
+    // to observe; it is a plain block that does not change the pane layout.
+    expect(styles).toContain(".session-timeline-content { display: block; }");
+    expect(source).toContain('<div className="session-timeline-content">');
     expect(stop).toContain("window.clearTimeout(restoredFollowWatchRef.current?.deadline ?? 0);");
     expect(stop).toContain("window.cancelAnimationFrame(");
     expect(stop).toContain("restoredFollowWatchRef.current = null;");
