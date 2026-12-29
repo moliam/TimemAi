@@ -74,7 +74,7 @@ const model = createServer(async (req, res) => {
     if (m?.role !== "tool" || typeof m.content !== "string") continue;
     const mt = /^call_(req_[0-9a-f]{32})_final$/.exec(String(m.tool_call_id ?? ""));
     if (mt && m.content.includes("Action result: external_reply") && m.content.includes("unknown_request_id")) {
-      if (!revokedKeys.has(mt[1])) { revokedKeys.set(mt[1], tagOf(mt[1])); record("revoked_receipt", { key: mt[1].slice(0, 12), tag: tagOf(mt[1]) }); }
+      if (!revokedKeys.has(mt[1])) { revokedKeys.set(mt[1], tagOf(mt[1])); answered.add(`${mt[1]}:final`); record("revoked_receipt", { key: mt[1].slice(0, 12), tag: tagOf(mt[1]) }); }
     }
   }
   record("model_round", { keys: keys.map((k) => [k.slice(0, 12), tagOf(k)]) });
@@ -94,7 +94,13 @@ const model = createServer(async (req, res) => {
   const gateNow = [...holds.values()].find((g) => g.used && !g.released);
   if (gateNow) { record("gate", { note: "subsequent response held until release" }); await flush(); await gateNow.promise; }
   // Generic terminal case: the model ends the Turn with task_finished only.
-  if (keys.some((id) => tagOf(id) === "w3-generic")) {
+  // Only while that generic request is still unanswered: its key stays in
+  // every later frame of the Agent's history, so a later round (e.g. the
+  // phase-3 sentinel) must not be hijacked into another task_finished.
+  if (keys.some((id) => tagOf(id) === "w3-generic" && !answered.has(`${id}:generic`))) {
+    // The terminal IS that request's answer: mark it final too, so no later
+    // round ever sends an external_reply for the generic message.
+    keys.filter((id) => tagOf(id) === "w3-generic" && !answered.has(`${id}:generic`)).forEach((id) => { answered.add(`${id}:generic`); answered.add(`${id}:final`); });
     genericSent = true; record("generic_sent_by_model", { summary: GENERIC });
     return sse({ tool_calls: [{ index: 0, id: "call_generic_finish", type: "function", function: { name: "task_finished", arguments: JSON.stringify({ summary: GENERIC }) } }] }, "tool_call");
   }

@@ -50,3 +50,20 @@ const live = [{ role: "tool", tool_call_id: "call_req_ccccccccddddeeeeffff000011
 hit = null; for (const m of live) { const mt = /^call_(req_[0-9a-f]{32})_final$/.exec(String(m.tool_call_id ?? "")); if (mt && m.content.includes("Action result: external_reply") && m.content.includes("unknown_request_id")) hit = mt[1]; }
 assert.equal(hit, null);
 console.log("DRIVER LOGIC SELF-TEST PASS: settled stale-terminal rejection, exact-key admission, structured revoked receipt");
+
+// --- model mock decision: a generic-terminal request is answered ONCE ---------
+// Reproduces feature-v2 phase 3: the sentinel round still carries the already
+// answered `w3-generic` key in the Agent's history; the mock must not hijack it.
+const answered = new Set(["req_e39432f111111111111111111111111:generic", "req_e39432f111111111111111111111111:final"]); // the terminal is that request's answer
+const tagOf = (id) => ({ req_e39432f111111111111111111111111: "w3-generic", req_4b5c276122222222222222222222222: "w3-sentinel" })[id] ?? null;
+const decide = (keys) => {
+  if (keys.some((id) => tagOf(id) === "w3-generic" && !answered.has(`${id}:generic`))) return "generic";
+  const open = keys.filter((id) => !answered.has(`${id}:final`) && tagOf(id));
+  return open.length ? `final:${tagOf(open[0])}` : "finish";
+};
+assert.equal(decide(["req_e39432f111111111111111111111111", "req_4b5c276122222222222222222222222"]), "final:w3-sentinel", "sentinel round must answer the sentinel, not re-fire the generic terminal");
+assert.equal(decide(["req_e39432f111111111111111111111111"]), "finish", "nothing open → task_finished");
+const unanswered = new Set(); const answered2 = unanswered;
+// when the generic key is still unanswered it IS the generic round
+{ const a = new Set(); const d = (keys) => keys.some((id) => tagOf(id) === "w3-generic" && !a.has(`${id}:generic`)) ? "generic" : "other"; assert.equal(d(["req_e39432f111111111111111111111111"]), "generic"); }
+console.log("MODEL MOCK DECISION PASS: generic terminal fires once; later rounds answer their own open key");
