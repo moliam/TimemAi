@@ -2,10 +2,11 @@ kind: tool
 id: wait_event
 binding_type: builtin
 binding_name: wait_event
-summary: Wait without ending the turn.
+summary: Wait for an event needed for the next action in this turn.
 description: |
-  Wait inside the current turn for the next event instead of ending the turn.
-  Events include user text input and managed background job completion.
+  Use only when you can identify the event you expect and the specific next
+  action in this turn that depends on it. Do any independent work first.
+  If your part is done, end the turn rather than waiting for review or acknowledgment.
 input_schema: |
   {
     "type": "object",
