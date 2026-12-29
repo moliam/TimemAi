@@ -68,7 +68,7 @@ const groupTurn = () => ({
   ...plainTaskTurn(), turn_id: "mail-group", user_entries: [{
     kind: "mailbox", created_at_ms: now,
     text: `[mailbox] id_a 发来 mail (also sent to: id_plan):\n${groupBody}`,
-    mail_card: { version: 1, mail_id: "mail_group", direction: "in",
+    mail_card: { version: 1, mail_id: "mail_group", direction: "in", opened_turn: true,
       sender: { id: longMailId + "a", name: "小明" }, recipients: [
         { id: longMailId, name: "小明", status: "accepted" },
         { id: "id_c", name: null, status: "failed" },

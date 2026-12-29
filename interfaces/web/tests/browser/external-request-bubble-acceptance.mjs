@@ -75,7 +75,7 @@ function makeSnapshot(lang) {
   ]);
   const mailOnlyTurn = turn("turn-mail-only", [
     { kind: "mailbox", text: t.mail, created_at_ms: now - 10_000,
-      mail_card: { version: 1, mail_id: "mail-2", direction: "in", sender: { id: "id_peer", name: "Peer" },
+      mail_card: { version: 1, mail_id: "mail-2", direction: "in", opened_turn: true, sender: { id: "id_peer", name: "Peer" },
         recipients: [{ id: "id_me", name: "Me", status: "accepted" }] } },
   ]);
   const session = {
