@@ -14321,6 +14321,7 @@ fn failed_unconsumed_handoff_preserves_final_answer_and_pending_supplement() {
                 text: "Q2".to_string(),
                 additional_context: None,
                 command_id: None,
+                mail_card: None,
             }],
         },
     );
@@ -14414,6 +14415,7 @@ fn task_finished_handoff_failure_keeps_unconsumed_supplement_in_memory() {
                 text: "late follow-up".to_string(),
                 additional_context: None,
                 command_id: None,
+                mail_card: None,
             }],
         },
     );
@@ -14517,6 +14519,7 @@ fn normal_completion_hands_unconsumed_supplement_off_before_ordinary_queue() {
                 text: "S priority".to_string(),
                 additional_context: Some("RETURNED_CONTEXT_MARKER".to_string()),
                 command_id: Some("supplement-command".to_string()),
+                mail_card: None,
             }],
         },
     );
@@ -14603,6 +14606,7 @@ fn stopped_primary_turn_preserves_unconsumed_supplements_without_resubmitting() 
             text: "follow-up one".to_string(),
             additional_context: None,
             command_id: None,
+            mail_card: None,
         },
         timem_session::UnconsumedSupplement {
             manual_context_compress: false,
@@ -14611,6 +14615,7 @@ fn stopped_primary_turn_preserves_unconsumed_supplements_without_resubmitting() 
             text: "follow-up two".to_string(),
             additional_context: None,
             command_id: None,
+            mail_card: None,
         },
     ];
 
@@ -25011,6 +25016,7 @@ fn task_finished_hands_manual_compact_off_to_direct_resume() {
                 text: String::new(),
                 additional_context: None,
                 command_id: None,
+                mail_card: None,
             }],
         },
     );
@@ -29989,6 +29995,7 @@ fn unconsumed_supplement_handoff_keeps_runtime_origin() {
         text: "[mailbox] mb-x 发来 mail:\nhello".to_string(),
         additional_context: None,
         command_id: None,
+        mail_card: None,
     }];
     let turn = submit_unconsumed_supplement_handoff(&state, &session_id, &system_batch)
         .expect("system handoff submits");
@@ -30001,10 +30008,32 @@ fn unconsumed_supplement_handoff_keeps_runtime_origin() {
 
 #[test]
 fn unconsumed_supplement_handoff_mixed_batch_keeps_user_origin() {
+    use agent_core::session_store::{
+        ChatHistoryRecord, StoredMailCard, StoredMailDirection, StoredMailParty, StoredMailStatus,
+    };
     let (_guard, state, session_id) = mailbox_e2e_setup("mailbox_e2e_handoff_mixed");
     // A batch mixed with real user input stays on the user channel: the
-    // entries keep the task/supplement origin kinds. One setup per test: the
-    // e2e lock is not re-entrant.
+    // entries keep the task/supplement origin kinds — except that a system
+    // supplement carrying a typed mail card still gets the mailbox kind, or
+    // its card would travel on the wire but never render (the Web draws a
+    // card only for the mailbox kind). One setup per test: the e2e lock is
+    // not re-entrant.
+    let card = StoredMailCard {
+        version: 1,
+        direction: StoredMailDirection::In,
+        mail_id: "mail_mixed_card".to_string(),
+        sender: StoredMailParty {
+            id: "id_sender".to_string(),
+            name: None,
+            status: StoredMailStatus::Accepted,
+        },
+        recipients: vec![StoredMailParty {
+            id: "id_reader".to_string(),
+            name: Some("ROLE_MIXED".to_string()),
+            status: StoredMailStatus::Accepted,
+        }],
+        opened_turn: false,
+    };
     let mixed_batch = vec![
         timem_session::UnconsumedSupplement {
             manual_context_compress: false,
@@ -30013,6 +30042,10 @@ fn unconsumed_supplement_handoff_mixed_batch_keeps_user_origin() {
             text: "[mailbox] mb-x 发来 mail:\nhello".to_string(),
             additional_context: None,
             command_id: None,
+            // A system supplement without a card (e.g. a timer fire) keeps
+            // the ordinary user-channel kind: the card, not `system_input`,
+            // is what makes an entry a mail.
+            mail_card: None,
         },
         timem_session::UnconsumedSupplement {
             manual_context_compress: false,
@@ -30021,12 +30054,149 @@ fn unconsumed_supplement_handoff_mixed_batch_keeps_user_origin() {
             text: "用户手动补充".to_string(),
             additional_context: None,
             command_id: None,
+            mail_card: None,
+        },
+        timem_session::UnconsumedSupplement {
+            manual_context_compress: false,
+            system_input: true,
+            external_request_id: None,
+            text: "[mailbox] id_sender 发来 mail:\nhello from mail".to_string(),
+            additional_context: None,
+            command_id: None,
+            mail_card: Some(card.clone()),
         },
     ];
     let turn = submit_unconsumed_supplement_handoff(&state, &session_id, &mixed_batch)
         .expect("mixed handoff submits");
-    assert_eq!(turn.user_entries[0].kind, "task");
-    assert_eq!(turn.user_entries[1].kind, "supplement");
+    let kinds: Vec<&str> = turn
+        .user_entries
+        .iter()
+        .map(|entry| entry.kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["task", "supplement", "mailbox"],
+        "order and the ordinary user-channel kinds are unchanged; only the card-carrying entry is mail"
+    );
+    assert_eq!(
+        turn.user_entries[2].mail_card.as_ref(),
+        Some(&card),
+        "the mail entry carries its card on the live Turn"
+    );
+    assert!(turn.user_entries[0].mail_card.is_none() && turn.user_entries[1].mail_card.is_none());
+    let last_message_kind = state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&session_id)
+        .and_then(|session| session.messages.last())
+        .and_then(|message| message.kind.clone());
+    assert_eq!(
+        last_message_kind, None,
+        "a mixed batch is still recorded as the user's message, not a mailbox message"
+    );
+    // Reopened from history the same way: the mail line keeps the mailbox
+    // kind and the card; the ordinary lines keep theirs.
+    let store = current_session_store(&state).unwrap();
+    let records = read_all_history_records(&store.history_path_for_session(&session_id)).unwrap();
+    let mut reopened: Vec<(Option<String>, bool)> = records
+        .iter()
+        .filter(|record| record.turn_id() == turn.turn_id)
+        .filter_map(|record| match record {
+            ChatHistoryRecord::Message {
+                kind, mail_card, ..
+            } => Some((kind.clone(), mail_card.is_some())),
+            _ => None,
+        })
+        .collect();
+    reopened.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        reopened,
+        vec![
+            (Some("mailbox".to_string()), true),
+            (Some("supplement".to_string()), false),
+            (Some("task".to_string()), false),
+        ],
+        "persisted kinds and card visibility match the live Turn"
+    );
+}
+
+#[test]
+fn handoff_replay_persists_the_mail_card_on_the_replayed_turn() {
+    use agent_core::session_store::{
+        ChatHistoryRecord, StoredMailCard, StoredMailDirection, StoredMailParty, StoredMailStatus,
+    };
+    let (_guard, state, session_id) = mailbox_e2e_setup("mailbox_e2e_handoff_card");
+    // A mail that joined a busy Turn and was still queued when that Turn
+    // finished is replayed as its own Turn. The replayed entry must carry the
+    // same typed card as the live delivery: before the fix the entry had no
+    // card, so the Web fell back to the body-parsed sender id and rendered
+    // the recipient as unknown.
+    let card = StoredMailCard {
+        version: 1,
+        direction: StoredMailDirection::In,
+        mail_id: "mail_handoff_card".to_string(),
+        sender: StoredMailParty {
+            id: "id_sender".to_string(),
+            name: None,
+            status: StoredMailStatus::Accepted,
+        },
+        recipients: vec![StoredMailParty {
+            id: "id_reader".to_string(),
+            name: Some("ROLE_BUSY".to_string()),
+            status: StoredMailStatus::Accepted,
+        }],
+        opened_turn: false,
+    };
+    let batch = vec![timem_session::UnconsumedSupplement {
+        manual_context_compress: false,
+        system_input: true,
+        external_request_id: None,
+        text: "[mailbox] id_sender 发来 mail:\nbody".to_string(),
+        additional_context: None,
+        command_id: None,
+        mail_card: Some(card.clone()),
+    }];
+    let turn = submit_unconsumed_supplement_handoff(&state, &session_id, &batch)
+        .expect("card-carrying handoff submits");
+    assert_eq!(turn.user_entries.len(), 1);
+    let entry = &turn.user_entries[0];
+    assert_eq!(entry.kind, "mailbox");
+    assert_eq!(
+        entry.mail_card.as_ref(),
+        Some(&card),
+        "the entry keeps the card"
+    );
+    assert_ne!(
+        entry.mail_card.as_ref().map(|card| card.opened_turn),
+        Some(true),
+        "a mail that joined a busy Turn does not become a Turn opener on replay"
+    );
+    // The persisted line carries the same card, so a reload renders the same
+    // route instead of the card-less shape.
+    let store = current_session_store(&state).unwrap();
+    let records = read_all_history_records(&store.history_path_for_session(&session_id)).unwrap();
+    let replayed: Vec<&ChatHistoryRecord> = records
+        .iter()
+        .filter(|record| record.turn_id() == turn.turn_id)
+        .collect();
+    assert_eq!(
+        replayed.len(),
+        1,
+        "exactly one history line for the replayed Turn"
+    );
+    let ChatHistoryRecord::Message {
+        mail_card, kind, ..
+    } = replayed[0]
+    else {
+        panic!("the replayed line is a message record");
+    };
+    assert_eq!(kind.as_deref(), Some("mailbox"));
+    assert_eq!(
+        mail_card.as_ref(),
+        Some(&card),
+        "the persisted line keeps the card"
+    );
 }
 
 #[test]

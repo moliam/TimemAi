@@ -488,6 +488,11 @@ pub struct UnconsumedSupplement {
     pub text: String,
     pub additional_context: Option<String>,
     pub command_id: Option<String>,
+    /// The typed mail receipt of a mailbox delivery still queued at the turn
+    /// boundary. The Host re-submits the supplement as its own Turn and
+    /// renders this card on it; absent on every non-mail and older item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_card: Option<agent_core::session_store::StoredMailCard>,
 }
 
 impl From<QueuedSupplement> for UnconsumedSupplement {
@@ -499,6 +504,7 @@ impl From<QueuedSupplement> for UnconsumedSupplement {
             manual_context_compress: supplement.manual_context_compress,
             system_input: supplement.system_input,
             external_request_id: supplement.external_request_id,
+            mail_card: supplement.mail_card,
         }
     }
 }
@@ -604,6 +610,11 @@ struct QueuedSupplement {
     /// rolls back the command-id reservation and skips the item. There is no
     /// revocation history, table or batch: the token dies with the item.
     revoked: Option<agent_core::ExternalRequestRevocation>,
+    /// The Host's typed mail receipt for one mailbox delivery. Core only
+    /// carries it: a still-queued mail handed back to the Host at a turn
+    /// boundary keeps its card so the replayed entry renders the same route
+    /// as the original delivery. Never inferred from the text.
+    mail_card: Option<agent_core::session_store::StoredMailCard>,
     queued_at: Instant,
     /// Manual context-compression request normalized onto the supplement
     /// shuttle: it rides the dispatch timeout to force the next model
@@ -743,6 +754,7 @@ fn close_supplements_for_host_handoff_into(
             manual_context_compress: true,
             system_input: false,
             external_request_id: None,
+            mail_card: None,
         });
     }
     supplements
@@ -1256,6 +1268,7 @@ impl CoreSessionWorkerHandle {
                         command_id,
                         system_input: supplement.system_input,
                         external_request_id: supplement.external_request_id,
+                        mail_card: None,
                         queued_at: Instant::now(),
                         manual_context_compress: false,
                     })
@@ -1364,6 +1377,7 @@ impl CoreSessionWorkerHandle {
                     system_input: false,
                     external_request_id: None,
                     revoked: None,
+                    mail_card: None,
                     queued_at: Instant::now(),
                     manual_context_compress: false,
                 });
@@ -1399,6 +1413,7 @@ impl CoreSessionWorkerHandle {
             system_input: false,
             external_request_id: None,
             revoked: None,
+            mail_card: None,
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
@@ -1463,6 +1478,7 @@ impl CoreSessionWorkerHandle {
             false,
             None,
             None,
+            None,
             before_enqueue,
         )
     }
@@ -1490,6 +1506,7 @@ impl CoreSessionWorkerHandle {
             command_id,
             false,
             Some(request_id.into()),
+            None,
             None,
             before_enqueue,
         )
@@ -1521,6 +1538,7 @@ impl CoreSessionWorkerHandle {
             false,
             Some(request_id.into()),
             Some(revoked),
+            None,
             before_enqueue,
         )
     }
@@ -1546,6 +1564,34 @@ impl CoreSessionWorkerHandle {
             true,
             None,
             None,
+            None,
+            before_enqueue,
+        )
+    }
+
+    /// One mailbox delivery that joined a busy Turn. Same shuttle, same
+    /// runtime origin and wake as any system supplement; the card is the
+    /// Host's typed receipt, carried untouched so a handoff at the turn
+    /// boundary can render the same route as the original delivery.
+    pub fn try_add_mailbox_supplement_after<F>(
+        &self,
+        supplement: impl Into<String>,
+        additional_context: Option<String>,
+        mail_card: agent_core::session_store::StoredMailCard,
+        before_enqueue: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        self.enqueue_supplement_with_context_and_command_id_after(
+            supplement,
+            additional_context,
+            Vec::new(),
+            None,
+            true,
+            None,
+            None,
+            Some(mail_card),
             before_enqueue,
         )
     }
@@ -1560,6 +1606,7 @@ impl CoreSessionWorkerHandle {
         system_input: bool,
         external_request_id: Option<String>,
         revoked: Option<agent_core::ExternalRequestRevocation>,
+        mail_card: Option<agent_core::session_store::StoredMailCard>,
         before_enqueue: F,
     ) -> Result<bool, String>
     where
@@ -1629,6 +1676,7 @@ impl CoreSessionWorkerHandle {
             system_input,
             external_request_id,
             revoked,
+            mail_card,
             queued_at: Instant::now(),
             manual_context_compress: false,
         });
@@ -1677,6 +1725,7 @@ impl CoreSessionWorkerHandle {
             system_input: false,
             external_request_id: None,
             revoked: None,
+            mail_card: None,
             queued_at: Instant::now(),
             manual_context_compress: true,
         });

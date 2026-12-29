@@ -18462,7 +18462,17 @@ fn try_append_scoped_turn_supplement(
         )?);
         Ok(())
     };
-    let accepted = if system_input {
+    let accepted = if let Some(card) = system_input.then(|| mail_card.clone()).flatten() {
+        // A mailbox delivery keeps its typed receipt on the shuttle so a
+        // still-queued mail handed back at the turn boundary renders the
+        // same route when the Host replays it as its own Turn.
+        worker_handle.try_add_mailbox_supplement_after(
+            text.clone(),
+            additional_context,
+            card,
+            before_enqueue,
+        )?
+    } else if system_input {
         worker_handle.try_add_system_supplement_with_context_and_command_id_after(
             text.clone(),
             additional_context,
@@ -26562,6 +26572,14 @@ fn submit_unconsumed_supplement_handoff(
                     agent_api::EXTERNAL_SUPPLEMENT_KIND.to_string()
                 } else if system_handoff {
                     "mailbox".to_string()
+                } else if supplement.system_input && supplement.mail_card.is_some() {
+                    // A mail queued behind real user input still carries its
+                    // typed receipt: the Web renders a card only for the
+                    // mailbox kind, so a card on a "task"/"supplement" entry
+                    // would travel but never show. The batch itself stays on
+                    // the user channel (`system_handoff` is false) and the
+                    // other entries keep their task/supplement kinds.
+                    "mailbox".to_string()
                 } else if index == 0 {
                     "task".to_string()
                 } else {
@@ -26577,7 +26595,11 @@ fn submit_unconsumed_supplement_handoff(
                 command_id: supplement.command_id.clone(),
                 delivery_state: Some(ChatCommandDeliveryState::CoreAccepted),
                 worker_roles: original.map(|entry| entry.worker_roles).unwrap_or_default(),
-                mail_card: None,
+                // The same delivery, replayed: the card is the Host's own
+                // typed receipt from the original enqueue, never rebuilt
+                // from the text. `opened_turn` is left as it was (false for a
+                // mail that joined a busy Turn).
+                mail_card: supplement.mail_card.clone(),
             });
         }
         turn = WebTurn {
@@ -26626,7 +26648,7 @@ fn submit_unconsumed_supplement_handoff(
         .user_entries
         .iter()
         .try_for_each(|entry| {
-            append_chat_history_message(
+            append_chat_history_message_with_card(
                 state,
                 session_id,
                 &turn.turn_id,
@@ -26635,6 +26657,7 @@ fn submit_unconsumed_supplement_handoff(
                 entry.command_id.as_deref(),
                 entry.created_at_ms as i64,
                 entry.text.clone(),
+                entry.mail_card.clone(),
             )
             .and_then(|()| {
                 append_worker_roles_history(

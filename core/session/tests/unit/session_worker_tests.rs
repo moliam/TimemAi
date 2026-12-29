@@ -110,6 +110,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         system_input: false,
         external_request_id: None,
         revoked: None,
+        mail_card: None,
         queued_at: Instant::now(),
         manual_context_compress: false,
     });
@@ -121,6 +122,7 @@ fn manual_compact_marker_drains_into_flag_not_prompt_text() {
         system_input: false,
         external_request_id: None,
         revoked: None,
+        mail_card: None,
         queued_at: Instant::now(),
         manual_context_compress: true,
     });
@@ -146,6 +148,7 @@ fn manual_compact_marker_uses_short_dispatch_timeout() {
         system_input: false,
         external_request_id: None,
         revoked: None,
+        mail_card: None,
         queued_at: Instant::now() - Duration::from_secs(11),
         manual_context_compress: true,
     });
@@ -1663,6 +1666,7 @@ fn pending_input_is_queue_membership_not_a_clock_comparison() {
         system_input: true,
         external_request_id: None,
         revoked: None,
+        mail_card: None,
         queued_at: now,
         manual_context_compress: true,
     });
@@ -1680,6 +1684,7 @@ fn pending_input_is_queue_membership_not_a_clock_comparison() {
         system_input: false,
         external_request_id: Some("req_revoked".into()),
         revoked: Some(revoked),
+        mail_card: None,
         queued_at: now,
         manual_context_compress: false,
     });
@@ -1695,6 +1700,7 @@ fn pending_input_is_queue_membership_not_a_clock_comparison() {
         system_input: true,
         external_request_id: None,
         revoked: None,
+        mail_card: None,
         queued_at: now,
         manual_context_compress: false,
     });
@@ -2492,6 +2498,7 @@ fn external_request_rides_the_supplement_shuttle_and_keeps_its_origin() {
         system_input: false,
         external_request_id: Some("req_ext_1".to_string()),
         revoked: None,
+        mail_card: None,
         queued_at: Instant::now(),
         manual_context_compress: false,
     });
@@ -3251,6 +3258,70 @@ fn c2_admit_then_close_hands_the_pending_record_back() {
         vec!["C2_ADMIT_FIRST"],
         "the existing handoff owns the pending record"
     );
+}
+
+/// A mail that joined a busy Turn is handed back at closure with its typed
+/// card intact, so the Host replays it as its own Turn with the same route
+/// (sender and recipients) as the original delivery instead of a card-less
+/// entry the Web renders as `来自：<raw id>` / `接收：未知`.
+#[test]
+fn a_mail_supplement_keeps_its_typed_card_across_the_turn_boundary_handoff() {
+    let (mut ui, _slot, _cancel) = wait_event_ui_fixture();
+    let (h, events) = handle_sharing_ui(&mut ui);
+    let card = agent_core::session_store::StoredMailCard {
+        version: 1,
+        direction: agent_core::session_store::StoredMailDirection::In,
+        mail_id: "mail-card-handoff".to_string(),
+        sender: agent_core::session_store::StoredMailParty {
+            id: "id_sender".to_string(),
+            name: None,
+            status: agent_core::session_store::StoredMailStatus::Accepted,
+        },
+        recipients: vec![agent_core::session_store::StoredMailParty {
+            id: "id_reader".to_string(),
+            name: Some("ROLE_BUSY".to_string()),
+            status: agent_core::session_store::StoredMailStatus::Accepted,
+        }],
+        opened_turn: false,
+    };
+    let expected = card.clone();
+    assert!(
+        h.try_add_mailbox_supplement_after(
+            "[mailbox] card-carrying mail".to_string(),
+            None,
+            card,
+            || Ok(()),
+        )
+        .expect("mail admission answers"),
+        "queued: the busy Turn is still accepting"
+    );
+    h.signal_turn_cancel();
+    let mut handed = events
+        .try_iter()
+        .filter_map(|event| match event {
+            CoreSessionWorkerEvent::UnconsumedSupplements { supplements } => Some(supplements),
+            _ => None,
+        })
+        .flatten();
+    let supplement = handed.next().expect("one handed-back mail supplement");
+    assert_eq!(
+        supplement.text, "[mailbox] card-carrying mail",
+        "the text rides the shuttle unchanged"
+    );
+    assert!(
+        supplement.system_input,
+        "a mail is a runtime-triggered supplement, never user text"
+    );
+    assert_eq!(
+        supplement.mail_card.as_ref(),
+        Some(&expected),
+        "the typed card survives the handoff untouched"
+    );
+    assert!(handed.next().is_none(), "exactly one item handed back");
+    // Cancel is a one-way closure for this Turn: without a fresh Turn the
+    // mailbox stays closed, so a second mail cannot re-enter here (F48). The
+    // card-less shape of every non-mail item is pinned by the `mail_card: None`
+    // literals the other admission tests in this file already carry.
 }
 
 /// close → admit: no old-Turn callback runs; the id is rolled back and the
@@ -8473,6 +8544,7 @@ fn manual_compact_at_finish_is_handed_off_without_waiting_for_user_input() {
                 system_input: false,
                 external_request_id: None,
                 revoked: None,
+                mail_card: None,
                 queued_at: Instant::now(),
                 manual_context_compress: true,
             });

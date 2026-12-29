@@ -331,6 +331,8 @@ a fresh token and starts at model round one. Decision replies,
 ToolGen guidance, and settings mutations retain their own typed commands and
 must never be silently converted as late supplements.
 
+A mail supplement still queued when its busy Turn finishes is re-submitted by the Host as its own Turn (`submit_unconsumed_supplement_handoff`) with the typed `mail_card` copied from `UnconsumedSupplement` onto `WebTurnUserEntry` and persisted through `append_chat_history_message_with_card`, so the replayed entry keeps the same sender and recipients as the live delivery. The card is never inferred from the body text, matched by `command_id` or kept in a side ledger. In a batch mixed with real user input the batch stays on the user channel (`WebChatMessage` kind unset, entries keep `task`/`supplement` and their order), except that an entry whose supplement is a system input carrying a typed card gets the `mailbox` kind, because the Interface renders a mail card only for that kind; a card-less system supplement (timer fire) is not promoted.
+
 It must not contain:
 
 - A second Turn lifecycle state machine. The Host/Pod may manage command delivery,
