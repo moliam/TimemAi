@@ -140,7 +140,7 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
   const peers = new Set();
   let eventSeq = 0;
   const state = { recoveryStarts: [], claims: 0, settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [], claimItems: null, connectRunning: true,
-    scopesSupported, groupLists: [], groupPages: {}, groupListFailure: null, nextSaveError: null };
+    scopesSupported, groupLists: [], groupCursors: [], groupPages: {}, groupPageFailures: {}, groupListFailure: null, nextSaveError: null };
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -186,7 +186,10 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
       if (groupsMatch && groupsMatch[1] === SESSION && request.method === "POST") {
         const body = JSON.parse(await readBody(request));
         state.groupLists.push(body);
+        const token = body.page_token ?? null;
+        state.groupCursors.push(token);
         if (state.groupListFailure) return json(response, state.groupListFailure.http ?? 503, { error: state.groupListFailure.code });
+        if (state.groupPageFailures?.[token]) { const f = state.groupPageFailures[token]; delete state.groupPageFailures[token]; return json(response, f.http ?? 503, { error: f.code }); }
         const page = state.groupPages[body.page_token ?? ""] ?? { groups: [], next_page_token: null };
         return json(response, 200, page);
       }
@@ -359,7 +362,7 @@ const menuState = `(() => { const menu = document.querySelector('.session-action
 
 async function openPanel(browser, host) {
   await browser.evaluate(`(${rowFor("External access")}).querySelector('.session-more-button').click()`);
-  await waitFor(async () => (await browser.evaluate(menuState))?.includes("接受外部请求"), "menu shows 接受外部请求");
+  await waitFor(async () => browser.evaluate(`!!(${rowFor("External access")})?.querySelector('.session-external-access-action')`), "menu shows the external access action");
   const before = host.commands.length;
   await browser.evaluate(`(${rowFor("External access")}).querySelector('.session-external-access-action').click()`);
   await waitFor(async () => { const state = await browser.evaluate(panelState); return state?.open && state.general.length === 3 && state; }, "panel opened with the general tab loaded");
@@ -378,7 +381,7 @@ const STATE = `(() => {
       scopeLabel: li.querySelector('.external-access-option .external-access-scope-label')?.textContent ?? null,
       scopeControl: !!scope, radios: scope ? Array.from(scope.querySelectorAll('.external-access-scope-radios input')).map((i) => ({ checked: i.checked, label: i.parentElement.textContent.trim() })) : [],
       selected: scope?.querySelector('[data-testid="feishu-group-selected"]')?.textContent ?? null, risk: !!scope?.querySelector('[data-testid="feishu-group-risk"]'),
-      riskChecked: scope?.querySelector('[data-testid="feishu-group-risk"] input')?.checked ?? null, riskText: scope?.querySelector('[data-testid="feishu-group-risk"]')?.textContent ?? null,
+      riskChecked: scope?.querySelector('[data-testid="feishu-group-risk"] input')?.checked ?? null, riskDisabled: scope?.querySelector('[data-testid="feishu-group-risk"] input')?.disabled ?? null, riskText: scope?.querySelector('[data-testid="feishu-group-risk"]')?.textContent ?? null,
       picker: (() => { const p = scope?.querySelector('[data-testid="feishu-group-picker"]'); if (!p) return null; return { open: !!p.querySelector('.external-access-group-list'), items: Array.from(p.querySelectorAll('.external-access-group-items label')).map((l) => l.textContent.trim()), alert: p.querySelector('[role="alert"]')?.textContent ?? null, loadMore: !!Array.from(p.querySelectorAll('button')).find((b) => b.textContent.includes('加载更多') || b.textContent.includes('Load more')) }; })() };
   });
   const save = Array.from(d.querySelectorAll('.external-access-actions button')).find((b) => b.classList.contains('primary'));
@@ -386,6 +389,7 @@ const STATE = `(() => {
 };
 })()`;
 
+const rowOf = (state, profile) => state.rows.find((row) => row.profile === profile);
 async function main() {
   const recovery = [];
   const host = await startHost({ recovery, settings: { general_enabled: null, feishu_profiles: ["team-a", "team-b"] } });
@@ -495,15 +499,81 @@ async function main() {
     assert(s.alert.includes("确认群受众") && s.rows[1].scopeControl && s.rows[1].selected?.includes("Ops 群"), `refusal copy and draft kept: ${s.alert} ${s.rows[1].selected}`);
     log("save-refused", s.alert);
 
-    // 6. Keyboard: the scope radios, picker and confirmation are reachable and named; focus stays inside the dialog.
+    // 6. Consent needs a real selected group: combined mode without a group keeps the box disabled and Save disabled.
+    await clickRadio("team-a", 1);
+    s = await e(STATE);
+    assert(s.rows[0].risk && s.rows[0].selected === null && s.rows[0].riskDisabled === true && s.save.disabled, `no group: consent box disabled, Save disabled: ${JSON.stringify(s.rows[0])} ${JSON.stringify(s.save)}`);
+    assert(s.rows[0].riskText.includes("先选定一个群"), `copy says choose a group first: ${s.rows[0].riskText}`);
+    await e(`${scopeOf("team-a")}.querySelector('[data-testid="feishu-group-risk"] input').click()`); await sleep(80);
+    s = await e(STATE);
+    assert(s.rows[0].riskChecked === false && s.save.disabled, "a click on the disabled box changes nothing");
+    const putsD = host.state.puts.length;
+    assert(await clickSave() === false, "Save cannot be clicked without a group");
+    log("consent-needs-group", s.rows[0]);
+    // back to the saved private scope so the next case starts clean
+    await clickRadio("team-a", 0);
+
+    // 7. An unticked binding's stale draft neither blocks nor ships: start an unconfirmed group edit on team-a, then untick team-a.
+    await clickRadio("team-a", 1);
+    await e(`${scopeOf("team-a")}.querySelector('[data-testid="feishu-group-picker"] > .external-access-group-picker-row > button').click()`);
+    await waitFor(async () => (await e(STATE)).rows[0].picker?.items.length === 2, "list for stale-draft case");
+    await e(`document.querySelectorAll('${DIALOG} .external-access-group-items input')[0].click()`);
+    s = await e(STATE);
+    assert(s.rows[0].riskChecked === false && s.save.disabled, "unconfirmed group draft blocks Save while team-a is retained");
+    await e(`${scopeOf("team-a")}.querySelector('input[name="external-access-feishu"]').click()`);
+    s = await e(STATE);
+    assert(s.rows[0].checked === false && !s.rows[0].scopeControl && !s.save.disabled, `unticked: scope control hidden and Save usable for the unrelated change: ${JSON.stringify(s.rows[0])} ${JSON.stringify(s.save)}`);
+    const putsR = host.state.puts.length;
+    assert(await clickSave(), "Save the removal");
+    await waitFor(() => host.state.puts.length === putsR + 1, "PUT removal");
+    // team-a is gone from the delta; team-b's own still-pending draft may legitimately ride along
+    assert(!(host.state.puts.at(-1).feishu_scopes ?? []).some((change) => change.profile === "team-a"), `no scope delta for the binding the draft dropped: ${JSON.stringify(host.state.puts.at(-1).feishu_scopes)}`);
+    log("stale-draft-dropped", { profiles: host.state.puts.at(-1).feishu_profiles, scopes: host.state.puts.at(-1).feishu_scopes });
+    // re-add team-a from the discovered list (it is no longer a saved binding) for the remaining cases
+    await waitFor(async () => (await e(STATE)).rows.length === 1, "removed binding left the saved list");
+    await e(`document.querySelector('${DIALOG} .external-access-option input[value="team-a"]')?.click()`);
+    const putsRe = host.state.puts.length;
+    assert(await clickSave(), "Save the re-add");
+    await waitFor(() => host.state.puts.length === putsRe + 1, "PUT re-add");
+    await sleep(300);
+    log("after-readd", { rows: (await e(STATE)).rows.map((r) => ({ p: r.profile, checked: r.checked, label: r.scopeLabel })), settings: host.state.settings });
+
+    // 8. Page 2 fails once: Retry asks for the same cursor (not page 1), no duplicates, cap not spent.
+    await clickRadio("team-b", 1);
+    host.state.groupCursors.length = 0;
+    host.state.groupPageFailures.p2 = { http: 503, code: "feishu_group_list_unavailable" };
+    await e(`${scopeOf("team-b")}.querySelector('[data-testid="feishu-group-picker"] > .external-access-group-picker-row > button').click()`);
+    await waitFor(async () => rowOf(await e(STATE), "team-b")?.picker?.items.length === 2 && rowOf(await e(STATE), "team-b")?.picker?.loadMore, "page 1 listed");
+    await e(`(() => { const p = ${scopeOf("team-b")}.querySelector('[data-testid="feishu-group-picker"]'); Array.from(p.querySelectorAll('button')).find((b) => b.textContent.trim() === '加载更多').click(); })()`);
+    await waitFor(async () => rowOf(await e(STATE), "team-b")?.picker?.alert, "page 2 failure shown");
+    s = await e(STATE);
+    assert(rowOf(s, "team-b").picker.items.length === 2 && !rowOf(s, "team-b").picker.loadMore, `a failed page adds no rows and hides Load more: ${JSON.stringify(rowOf(s, "team-b").picker)}`);
+    await e(`(() => { const p = ${scopeOf("team-b")}.querySelector('[data-testid="feishu-group-picker"]'); Array.from(p.querySelectorAll('button')).find((b) => b.textContent.trim() === '重试').click(); })()`);
+    await waitFor(async () => rowOf(await e(STATE), "team-b")?.picker?.items.length === 3, "retry listed page 2");
+    s = await e(STATE);
+    // page 1 was already listed in case 5; here only "Load more" (p2, fails) and "Retry" (p2 again) are requested — never page 1.
+    assert(JSON.stringify(host.state.groupCursors) === JSON.stringify(["p2", "p2"]), `cursors: failed p2 then retry p2 — never page 1 again: ${JSON.stringify(host.state.groupCursors)}`);
+    assert(new Set(rowOf(s, "team-b").picker.items).size === 3, `no duplicate rows after retry: ${JSON.stringify(rowOf(s, "team-b").picker.items)}`);
+    log("retry-same-cursor", host.state.groupCursors);
+    await clickRadio("team-b", 0);
+
+    // 9. Keyboard: the scope radios, picker and confirmation are reachable and named; focus stays inside the dialog.
+    // Put team-a into group mode with a selected group so the radios, picker, confirmation and close are all in the tab order.
+    await clickRadio("team-a", 1);
+    await e(`${scopeOf("team-a")}.querySelector('[data-testid="feishu-group-picker"] > .external-access-group-picker-row > button').click()`);
+    await waitFor(async () => rowOf(await e(STATE), "team-a")?.picker?.items.length === 2, "list for keyboard");
+    await e(`(() => { const items = ${scopeOf("team-a")}.querySelectorAll('.external-access-group-items input'); items[0].click(); })()`);
     await e(`document.querySelector('${DIALOG} .external-access-heading .icon-button:last-child').focus()`);
     const seen = [];
-    for (let i = 0; i < 16; i += 1) {
+    for (let i = 0; i < 24; i += 1) {
       await browser.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
       await browser.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
       seen.push(await e(`(() => { const a = document.activeElement; return { inDialog: !!a.closest('${DIALOG}'), tag: a.tagName, name: (a.getAttribute('aria-label') || a.parentElement?.textContent || '').trim().slice(0, 24), outline: getComputedStyle(a).outlineStyle }; })()`));
     }
-    assert(seen.every((x) => x.inDialog), `focus stays in the dialog: ${JSON.stringify(seen)}`);
+    log("keyboard-seq", seen.map((x) => `${x.inDialog ? "" : "WRAP:"}${x.tag}:${x.name.slice(0, 18)}`));
+    // Chrome's native modal dialog tabs from its last control through the (inert) body once, then back to the dialog itself: that single wrap stop is the platform's, not an escape into the page.
+    const escaped = seen.filter((x) => !x.inDialog && !(x.tag === "BODY"));
+    assert(escaped.length === 0, `focus never leaves the modal dialog: ${JSON.stringify(escaped)}`);
     assert(seen.some((x) => x.tag === "INPUT" && /接受私聊\/群聊/.test(x.name)) && seen.some((x) => x.tag === "INPUT" && /仅私聊/.test(x.name)), `both scope radios reachable by keyboard: ${JSON.stringify(seen.map((x) => x.name))}`);
     log("keyboard", seen.map((x) => `${x.tag}:${x.name}:${x.outline}`));
     // Narrow: no horizontal overflow inside the dialog.

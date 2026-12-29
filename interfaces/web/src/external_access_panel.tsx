@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { LoaderCircle, MessageSquareText, RefreshCw, X } from "lucide-react";
 import { useT, type StringKey, type TParams } from "./i18n";
 import { copyTextToClipboard, useTimedClipboardCopy } from "./clipboard_copy";
-import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, savedScopes, scopeChanges, draftHasGroup, groupSaveMessageKey, listFeishuGroups, groupListMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope, type FeishuGroup, type ScopeDrafts } from "./external_access";
+import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, savedScopes, scopeChanges, draftHasGroup, groupSelected, groupSaveMessageKey, listFeishuGroups, groupListMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope, type FeishuGroup, type ScopeDrafts } from "./external_access";
 import "./external_access_panel.css";
 export type { ExternalAccessProfile, ExternalAccessProjection, ExternalAccessSettings } from "./external_access";
 
@@ -90,7 +90,9 @@ export function ExternalAccessPanel(props: Props) {
   // Saving only saves: a binding that is not running is connected with the
   // row's Connect action, which opens the confirmation list. An unchanged
   // draft has nothing to submit.
-  const scopeDelta = projection ? scopeChanges(scopeDrafts, projection) : { changes: [], blocked: false };
+  // Only bindings the settings draft still retains take part: an unticked
+  // binding cannot carry a scope edit, and its stale draft blocks nothing.
+  const scopeDelta = projection && draft ? scopeChanges(scopeDrafts, projection, draft.feishu_profiles) : { changes: [], blocked: false };
   const edited = draft && projection ? canSubmit(draft, projection).edited || scopeDelta.changes.length > 0 : false;
   // A group broadening without the audience confirmation blocks Save; the
   // draft stays, the user confirms, nothing is sent in between.
@@ -469,7 +471,7 @@ function ScopeControl({ binding, draft, sessionId, disabled, onChange }: {
       <p className="external-access-hint">{t("externalAccess.feishuScopeHint")}</p>
       <GroupPicker sessionId={sessionId} profile={binding.profile} selected={current.chat_id || null} selectedName={current.group_name ?? null} disabled={disabled}
         onPick={group => onChange({ scope: { mode: "private_and_group", chat_id: group.chat_id, group_name: group.name }, confirmed: false })} />
-      <GroupRisk confirmed={draft?.confirmed ?? false} disabled={disabled} onConfirm={confirmed => onChange({ scope: current.chat_id ? current : { mode: "private_and_group", chat_id: "" }, confirmed })} />
+      <GroupRisk confirmed={draft?.confirmed ?? false} disabled={disabled} selectable={groupSelected(current)} onConfirm={confirmed => onChange({ scope: current.chat_id ? current : { mode: "private_and_group", chat_id: "" }, confirmed: groupSelected(current) ? confirmed : false })} />
       <p className="external-access-hint">{t("externalAccess.feishuGroupSavedHint")}</p>
     </>}
   </div>;
@@ -477,16 +479,19 @@ function ScopeControl({ binding, draft, sessionId, disabled, onChange }: {
 
 /** The explicit audience confirmation; Save stays disabled until it is ticked
  * for a group that is not yet saved as confirmed. */
-function GroupRisk({ confirmed, disabled, onConfirm }: { confirmed: boolean; disabled: boolean; onConfirm: (confirmed: boolean) => void }) {
+function GroupRisk({ confirmed, disabled, selectable, onConfirm }: { confirmed: boolean; disabled: boolean; selectable: boolean; onConfirm: (confirmed: boolean) => void }) {
   const t = useT();
+  // Consent is tied to an actual selected group: without one the box cannot
+  // be ticked, so a blank chat_id can never leave the browser confirmed.
+  const canTick = !disabled && selectable;
   return <div className="external-access-group-risk" data-testid="feishu-group-risk">
     <p className="external-access-group-risk-title">{t("externalAccess.feishuGroupRiskTitle")}</p>
     <p>{t("externalAccess.feishuGroupRisk")}</p>
     <label className="external-access-option">
-      <input type="checkbox" checked={confirmed} disabled={disabled} onChange={event => onConfirm(event.target.checked)} />
+      <input type="checkbox" checked={confirmed} disabled={!canTick} onChange={event => onConfirm(event.target.checked)} />
       <span>{t("externalAccess.feishuGroupRiskConfirm")}</span>
     </label>
-    {!confirmed && <p className="external-access-hint">{t("externalAccess.feishuGroupRiskPending")}</p>}
+    {!confirmed && <p className="external-access-hint">{t(selectable ? "externalAccess.feishuGroupRiskPending" : "externalAccess.feishuGroupRiskNoGroup")}</p>}
   </div>;
 }
 
@@ -501,16 +506,32 @@ function GroupPicker({ sessionId, profile, selected, selectedName, disabled, onP
   const [loading, setLoading] = useState(false);
   const [pages, setPages] = useState<FeishuGroup[][]>([]);
   const [next, setNext] = useState<string | null>(null);
-  const [failure, setFailure] = useState<ReturnType<typeof groupListMessageKey> | null>(null);
+  const [failure, setFailure] = useState<{ key: ReturnType<typeof groupListMessageKey>; cursor: string | null } | null>(null);
+  // A response that lands after the picker closed, or for a profile other
+  // than the one now shown, is dropped: it describes neither this list nor
+  // this binding. The cursor is also what identifies the request, so a late
+  // answer for a cursor the user already left is ignored too.
+  const request = useRef(0);
+  const currentProfile = useRef(profile);
+  useEffect(() => {
+    if (currentProfile.current !== profile) { currentProfile.current = profile; request.current += 1; setPages([]); setNext(null); setFailure(null); setOpen(false); }
+  }, [profile]);
+  useEffect(() => () => { request.current += 1; }, []);
   const MAX_PAGES = 3;
   const groups = pages.flat();
-  const load = async (pageToken?: string) => {
+  // One request per cursor, in order: the first page, then the cursor the
+  // Host handed back. A failure records the cursor it was for and counts as
+  // no page; Retry asks for exactly that cursor again, so a failed page 2
+  // never re-fetches page 1 (which would duplicate rows and spend the cap).
+  const load = async (cursor: string | null = next) => {
     if (loading) return;
+    const ticket = ++request.current;
     setLoading(true); setFailure(null);
-    const result = await listFeishuGroups(sessionId, profile, pageToken);
+    const result = await listFeishuGroups(sessionId, profile, cursor ?? undefined);
+    if (ticket !== request.current) return; // superseded or closed
     setLoading(false);
     if (result.status === "ok") { setPages(current => [...current, result.page.groups]); setNext(result.page.next_page_token ?? null); }
-    else setFailure(groupListMessageKey(result.code));
+    else setFailure({ key: groupListMessageKey(result.code), cursor });
   };
   return <div className="external-access-group-picker" data-testid="feishu-group-picker">
     <div className="external-access-group-picker-row">
@@ -522,7 +543,7 @@ function GroupPicker({ sessionId, profile, selected, selectedName, disabled, onP
     {open && <div id={listId} className="external-access-group-list">
       <p className="external-access-hint">{t("externalAccess.feishuPickGroupHint")}</p>
       {loading && <p className="external-access-hint" role="status">{t("externalAccess.feishuGroupLoading")}</p>}
-      {failure && <p className="external-access-warning" role="alert">{t("externalAccess.feishuGroupListError", { reason: t(failure) })}</p>}
+      {failure && <p className="external-access-warning" role="alert">{t("externalAccess.feishuGroupListError", { reason: t(failure.key) })}</p>}
       {!loading && !failure && groups.length === 0 && <p className="external-access-hint">{t("externalAccess.feishuGroupListEmpty")}</p>}
       {groups.length > 0 && <ul role="radiogroup" aria-label={t("externalAccess.feishuPickGroup")} className="external-access-group-items">
         {groups.map(group => { const id = `${listId}-${group.chat_id}`; return <li key={group.chat_id}><label className="external-access-option">
@@ -530,11 +551,11 @@ function GroupPicker({ sessionId, profile, selected, selectedName, disabled, onP
           <span><span className="external-access-profile-name">{group.name}</span><small>{group.chat_id}</small></span>
         </label></li>; })}
       </ul>}
-      {next && pages.length < MAX_PAGES && <button type="button" className="secondary" disabled={disabled || loading} onClick={() => void load(next)}>{t("externalAccess.feishuGroupLoadMore")}</button>}
+      {next && !failure && pages.length < MAX_PAGES && <button type="button" className="secondary" disabled={disabled || loading} onClick={() => void load(next)}>{t("externalAccess.feishuGroupLoadMore")}</button>}
       {next && pages.length >= MAX_PAGES && <p className="external-access-hint">{t("externalAccess.feishuGroupListEnd")}</p>}
       {!next && groups.length > 0 && <p className="external-access-hint">{t("externalAccess.feishuGroupListEnd")}</p>}
-      {failure && <button type="button" className="secondary" disabled={disabled || loading} onClick={() => void load()}>{t("common.retry")}</button>}
-      <button type="button" className="secondary" disabled={disabled} onClick={() => setOpen(false)}>{t("common.close")}</button>
+      {failure && <button type="button" className="secondary" disabled={disabled || loading} onClick={() => void load(failure.cursor)}>{t("common.retry")}</button>}
+      <button type="button" className="secondary" disabled={disabled} onClick={() => { request.current += 1; setLoading(false); setOpen(false); }}>{t("common.close")}</button>
     </div>}
   </div>;
 }

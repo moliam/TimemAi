@@ -238,21 +238,31 @@ export function groupSaveMessageKey(code: string | undefined): StringKey | null 
  * absent and the Host preserves the saved authority. */
 export type ScopeDrafts = Record<string, { scope: FeishuScope; confirmed: boolean }>;
 /** Scope changes to send: only profiles whose requested scope differs from
- * the saved one. A broadening or a group change must carry the user's
- * confirmation; narrowing to private only never needs one. Returns `blocked`
- * when a change lacks its confirmation so the UI can keep Save disabled. */
-export function scopeChanges(drafts: ScopeDrafts, projection: ExternalAccessProjection): { changes: FeishuScopeChange[]; blocked: boolean } {
+ * the saved one AND that the draft still retains (`retained` = the profile
+ * list of the current settings draft; a binding the user unticked cannot
+ * carry a scope edit). A group broadening or change needs a real selected
+ * chat and the user's confirmation; narrowing to private only never needs
+ * one. Returns `blocked` when a retained change lacks either, so the UI
+ * keeps Save disabled; nothing invalid is ever emitted. */
+export function scopeChanges(drafts: ScopeDrafts, projection: ExternalAccessProjection, retained?: readonly string[]): { changes: FeishuScopeChange[]; blocked: boolean } {
   const saved = new Map(projectedBindings(projection).map(binding => [binding.profile, bindingScope(binding)]));
   const changes: FeishuScopeChange[] = [];
   let blocked = false;
   for (const [profile, { scope, confirmed }] of Object.entries(drafts)) {
+    if (retained && !retained.includes(profile)) continue;
     if (sameScope(scope, saved.get(profile))) continue;
     if (scope.mode === "private_only") { changes.push({ profile, scope: wireScope(scope) }); continue; }
-    if (!confirmed) { blocked = true; continue; }
+    if (!groupSelected(scope) || !confirmed) { blocked = true; continue; }
     changes.push({ profile, scope: wireScope(scope), confirm_group: true });
   }
   return { changes, blocked };
 }
+/** A group scope names a real chat: a non-empty chat_id made of visible
+ * characters. The name is display metadata and never makes a scope valid. */
+export function groupSelected(scope: FeishuScope): boolean {
+  return scope.mode === "private_and_group" && typeof scope.chat_id === "string" && scope.chat_id.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(scope.chat_id);
+}
+/** Whether the draft asks for any group scope at all (to show the risk block). */
 /** Whether the draft asks for any group scope at all (to show the risk block). */
 export function draftHasGroup(drafts: ScopeDrafts): boolean {
   return Object.values(drafts).some(({ scope }) => scope.mode === "private_and_group");

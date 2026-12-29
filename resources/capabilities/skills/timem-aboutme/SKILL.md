@@ -29,7 +29,7 @@ description: 按用户要求修改当前Agent 自身的持久配置。根据命�
 | 当前 Agent 运行参数 | Agent 可做 | 前台内置命令 `self get` / `self set`，按下节操作 |
 | 当前 Agent 用哪个接入点 | Agent 可做 | `self endpoint use`，步骤见 `guides/endpoint-switching.md`；保存前用户确认 |
 | 共享模型接入点：新建、检查、修改 | Agent 可做 | 前台内置命令 `self endpoint`，每次保存前用户在会话卡片确认；步骤与字段见 `guides/endpoint-authoring.md` |
-| 当前 Agent 的通用外部接入和飞书私聊 | Agent 可引导，用户在面板确认 | Agent ⋯ → 接受外部请求。Agent 按 `guides/feishu-connection.md` 一步步问清情况、解释本机要做的事；保存和连接由用户在面板完成。不从聊天中启动网关、不代填飞书凭据 |
+| 当前 Agent 的通用外部接入和飞书（「仅私聊」或「接受私聊/群聊」） | Agent 可引导，用户在面板确认 | Agent ⋯ → 接受外部请求。Agent 按 `guides/feishu-connection.md` 一步步问清情况、解释本机要做的事；保存和连接由用户在面板完成。不从聊天中启动网关、不代填飞书凭据 |
 | 内置 Skill（timem-aboutme、timem_diagram） | 不可关闭 | 始终启用，系统设置与 Agent 面板只显示「系统常开」，没有开关；普通 Skill 用户可在面板修改，也可由 Agent 用 `self skill toggle` 代改（见下节） |
 | 默认 Skill 模板、共享默认值、其他 Agent 的 Skill 选择 | 仅用户可改 | 系统设置中的默认 Skill；Agent 只能改当前 Agent 的普通 Skill（见「查询与定时器编辑」） |
 | 当前 Agent 的自定义系统提示词 | 仅用户可改 | 用户在聊天右上角的纸笔图标中编辑 |

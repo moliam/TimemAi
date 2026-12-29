@@ -179,6 +179,7 @@ export const en: Strings = {
     feishuGroupRisk: "Group members can see this Agent's replies to @-mentions in that group; the model may use this Agent's context and tools, and isolation from private chats cannot be promised. A dedicated Agent is recommended.",
     feishuGroupRiskConfirm: "I understand and confirm opening this to the group",
     feishuGroupRiskPending: "Tick the confirmation to enable Save.",
+    feishuGroupRiskNoGroup: "Choose a group first, then confirm opening this to it.",
     feishuGroupSavedHint: "Saving does not start listening; the scope takes effect once connected.",
     feishuGroupPermissionNote: "A saved setting is a record only; it does not prove the group permissions work. Delivery depends on the Feishu-side configuration.",
   },

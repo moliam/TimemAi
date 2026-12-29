@@ -176,6 +176,7 @@ export const zh = {
     feishuGroupRisk: "群成员都能看到此 Agent 对该群 @ 的回复；模型可能用到此 Agent 的上下文和工具，无法承诺与私聊隔离。建议为此使用专用 Agent。",
     feishuGroupRiskConfirm: "我已了解并确认向该群开放",
     feishuGroupRiskPending: "勾选确认后才能保存。",
+    feishuGroupRiskNoGroup: "先选定一个群，再确认向该群开放。",
     feishuGroupSavedHint: "保存不会开始监听；范围在连接后生效。",
     feishuGroupPermissionNote: "保存成功只表示设置已记录，不代表群权限已生效；实际能否收发以飞书侧配置为准。",
   },

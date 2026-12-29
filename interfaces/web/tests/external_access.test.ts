@@ -159,7 +159,7 @@ describe("shareable connection details", () => {
 });
 
 // ---- Feishu group scope (private only ↔ private + one confirmed group) ----
-import { bindingScope, draftHasGroup, groupListMessageKey, groupSaveMessageKey, isGroupListFailure, savedScopes, sameScope, scopeChanges, wireScope, type ExternalAccessBinding } from "../src/external_access";
+import { bindingScope, draftHasGroup, groupListMessageKey, groupSaveMessageKey, isGroupListFailure, savedScopes, sameScope, scopeChanges, wireScope, groupSelected, type ExternalAccessBinding } from "../src/external_access";
 
 const binding = (profile: string, scope?: ExternalAccessBinding["scope"], running = false): ExternalAccessBinding => ({ profile, running, scope });
 const scoped = (bindings: ExternalAccessBinding[], supported = true): ExternalAccessProjection => projection({ feishu_bindings: bindings, feishu_scopes_supported: supported });
@@ -190,6 +190,25 @@ describe("feishu scope wire helpers", () => {
     expect(scopeChanges({ b: { scope: { mode: "private_and_group", chat_id: "oc_2" }, confirmed: false } }, p).blocked).toBe(true);
     expect(scopeChanges({ b: { scope: { mode: "private_and_group", chat_id: "oc_2" }, confirmed: true } }, p).changes[0]).toEqual({ profile: "b", scope: { mode: "private_and_group", chat_id: "oc_2" }, confirm_group: true });
     expect(draftHasGroup({ b: { scope: { mode: "private_and_group", chat_id: "oc_2" }, confirmed: true } })).toBe(true);
+  });
+  it("consent is tied to a real selected group: a blank or control-character chat_id never becomes a change", () => {
+    expect(groupSelected({ mode: "private_only" })).toBe(false);
+    expect(groupSelected({ mode: "private_and_group", chat_id: "" })).toBe(false);
+    expect(groupSelected({ mode: "private_and_group", chat_id: "  " })).toBe(false);
+    expect(groupSelected({ mode: "private_and_group", chat_id: "oc_1\n" })).toBe(false);
+    expect(groupSelected({ mode: "private_and_group", chat_id: "oc_1", group_name: "Ops" })).toBe(true);
+    const p = scoped([binding("a", { mode: "private_only" }, true)]);
+    // even with the box ticked, a blank chat is blocked and nothing is emitted
+    expect(scopeChanges({ a: { scope: { mode: "private_and_group", chat_id: "" }, confirmed: true } }, p)).toEqual({ changes: [], blocked: true });
+    expect(scopeChanges({ a: { scope: { mode: "private_and_group", chat_id: "oc_1" }, confirmed: true } }, p).changes).toEqual([{ profile: "a", scope: { mode: "private_and_group", chat_id: "oc_1" }, confirm_group: true }]);
+  });
+  it("only retained bindings take part: an unticked binding's stale draft neither blocks Save nor produces a delta", () => {
+    const p = scoped([binding("a", { mode: "private_only" }, true), binding("b", { mode: "private_only" }, true)]);
+    const drafts = { a: { scope: { mode: "private_and_group", chat_id: "oc_1" }, confirmed: false } };
+    expect(scopeChanges(drafts, p, ["a", "b"])).toEqual({ changes: [], blocked: true });
+    expect(scopeChanges(drafts, p, ["b"])).toEqual({ changes: [], blocked: false });
+    // without the retained list (older caller) every draft counts, as before
+    expect(scopeChanges(drafts, p).blocked).toBe(true);
   });
   it("maps the stable group-flow codes to their recovery copy", () => {
     for (const code of ["feishu_profile_not_authenticated", "feishu_profile_mismatch", "feishu_cli_unavailable", "feishu_group_list_unavailable", "feishu_bot_not_in_group", "feishu_group_invalid"]) expect(isGroupListFailure(code)).toBe(true);
