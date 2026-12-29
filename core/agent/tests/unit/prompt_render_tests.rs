@@ -64,7 +64,7 @@ fn prompt_renderer_injects_protocol_and_visible_delta_roles() {
     assert!(!rendered.contains("prompt_type:"));
     assert!(!rendered.contains("HIDDEN"));
     assert!(rendered.ends_with(
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     ));
     assert!(!rendered.contains("one Markdown response with one state branch"));
 }
@@ -471,7 +471,7 @@ fn formatted_response_trailer_parser_extracts_heading_free_trailer() {
     assert_eq!(prefix, "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]");
     assert_eq!(
         trailer.as_deref(),
-        Some("Please continue the work and respond as protocol requires in user's language:")
+        Some("Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:")
     );
 }
 
@@ -479,15 +479,15 @@ fn formatted_response_trailer_parser_extracts_heading_free_trailer() {
 fn formatted_response_trailer_is_protocol_neutral_and_does_not_repeat_the_shape() {
     assert_eq!(
         formatted_response_trailer(),
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
     assert_eq!(
         formatted_response_trailer(),
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
     assert_eq!(
         formatted_response_trailer(),
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
 }
 
@@ -502,6 +502,13 @@ fn higher_reasoning_intensity_trailer_replaces_the_normal_response_trailer() {
     assert!(upgraded.contains("stronger reasoning than the normal H0 baseline"));
     assert!(upgraded.contains("direction and methodology"));
     assert!(upgraded.contains("correct possible mistakes or weak assumptions"));
+    assert_eq!(
+        upgraded
+            .matches("follow the language guidance in the system prompt")
+            .count(),
+        1
+    );
+    assert!(upgraded.ends_with(RESPONSE_TRAILER));
 }
 
 #[test]
@@ -1360,6 +1367,11 @@ fn emit_content_trailers_follow_capability_visibility() {
             assert_eq!(text.contains("emit_content"), visible);
             assert_eq!(text.contains("as_final_answer: true"), visible);
             assert!(text.contains("task_finished tool"));
+            assert_eq!(
+                text.matches("follow the language guidance in the system prompt")
+                    .count(),
+                1
+            );
         }
     }
 }

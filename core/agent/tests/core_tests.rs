@@ -2367,7 +2367,7 @@ fn one_runtime_increment_can_contain_multiple_slices_in_one_delta() {
     assert!(!prompt.contains("先分析"));
     assert!(!prompt.contains("Final Answer:\n结论"));
     assert!(prompt.ends_with(
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     ));
     assert!(!prompt.contains("Now please fulfill your response part"));
     let prompt = match core.begin_turn("继续", None) {
@@ -7702,7 +7702,7 @@ fn model_request_refresh_includes_a_just_finished_background_jobs_exit_status() 
     // Request-local history is not persisted in Core. Terminal events must be
     // appended to this prompt rather than replacing it with a rebuilt prompt.
     let request_local_event = "REQUEST_LOCAL_REPAIR_EVENT";
-    let trailer = "Please continue the work and respond as protocol requires in user's language:";
+    let trailer = "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:";
     let body = prompt.strip_suffix(trailer).expect("response trailer");
     let prompt = format!("{}{}\n\n{}", body, request_local_event, trailer);
 
@@ -9356,7 +9356,7 @@ fn native_completion_trailer_closes_the_static_prompt_after_every_custom_section
     });
     let prompt = core.build_next_prompt();
     let (system, dynamic) = agent_core::prompt_cache::split_prompt(&prompt);
-    let trailer = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
+    let trailer = "Continue the work and follow the language guidance in the system prompt. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
     // The static part is the fixed prompt closed by the trailer. The three
     // additional system prompts open the Resident area as the first runtime
     // deltas, in the user's fixed order, each with its exact heading.

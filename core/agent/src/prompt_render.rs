@@ -5,10 +5,34 @@ use crate::tool_result_gate::{self, Retention};
 use crate::{PromptDelta, PromptSlice, ToolCallMode};
 use timem_ui_contract::preferences::{AssistantResponseFormat, InterfacePreferences};
 
+// All ordinary continuations defer to the Guide instead of restating language policy.
+macro_rules! response_trailer {
+    ($prefix:expr, $($suffix:expr),+ $(,)?) => {
+        concat!(
+            $prefix,
+            "Continue the work and follow the language guidance in the system prompt. ",
+            $($suffix),+
+        )
+    };
+}
+macro_rules! native_response_trailer {
+    ($prefix:expr $(, $emit:literal)?) => {
+        response_trailer!(
+            $prefix,
+            "Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary",
+            $($emit,)?
+            ":"
+        )
+    };
+}
+
 pub(crate) const RESPONSE_TRAILER: &str =
-    "Please continue the work and respond as protocol requires in user's language:";
-pub(crate) const NATIVE_RESPONSE_TRAILER: &str = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
-pub(crate) const NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT: &str = "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
+    response_trailer!("", "Respond as the protocol requires:");
+pub(crate) const NATIVE_RESPONSE_TRAILER: &str = native_response_trailer!(
+    "",
+    ", or call emit_content with parts and as_final_answer: true to deliver existing content verbatim"
+);
+pub(crate) const NATIVE_RESPONSE_TRAILER_WITHOUT_EMIT: &str = native_response_trailer!("");
 /// Caution shared by every compression trailer. Compression drops detail and
 /// easily drifts away from the primary objective, so the model must re-anchor
 /// on the overarching workflow cadence and the user's own inputs while
@@ -45,18 +69,32 @@ const NATIVE_BUILTIN_TOOLS_HEADING: &str =
     "## Built-in Tools\n\nSee API definitions for parameters.";
 pub(crate) const MAX_ACTION_RESULT_PROMPT_BYTES: usize =
     tool_result_gate::MAX_MODEL_TOOL_RESULT_BYTES;
-pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Please continue the work and respond as protocol requires in user's language:";
-const REASONING_UPGRADE_NOTE: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection.";
-pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:";
-pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER_WITHOUT_EMIT: &str = "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. Continue the work and express thought in the user's language. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary:";
+macro_rules! reasoning_upgrade_note {
+    () => {
+        "This request is using stronger reasoning than the normal H0 baseline. Use it to refine the work's direction and methodology and to identify and correct possible mistakes or weak assumptions."
+    };
+}
+const REASONING_UPGRADE_NOTE: &str = reasoning_upgrade_note!();
+pub(crate) const REASONING_INTENSITY_UPGRADE_TRAILER: &str = response_trailer!(
+    concat!(reasoning_upgrade_note!(), " "),
+    "Respond as the protocol requires:"
+);
+pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER: &str = native_response_trailer!(
+    concat!(reasoning_upgrade_note!(), " "),
+    ", or call emit_content with parts and as_final_answer: true to deliver existing content verbatim"
+);
+pub(crate) const NATIVE_REASONING_INTENSITY_UPGRADE_TRAILER_WITHOUT_EMIT: &str =
+    native_response_trailer!(concat!(reasoning_upgrade_note!(), " "));
 pub(crate) const REASONING_UPGRADED_CONTEXT_COMPRESS_TRAILER: &str = concat!(
-    "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. ",
+    reasoning_upgrade_note!(),
+    " ",
     "[Context WARN] Context near limit. Please compress it now (see the `context_compress` tool description). Carefully review the context and preserve work blueprint, directions, decisions, unfinished work, etc. ",
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"
 );
 pub(crate) const REASONING_UPGRADED_MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
-    "This request is using stronger reasoning than the normal H0 baseline. Use this opportunity to provide more direction and methodology for the work, and to identify and correct possible mistakes or weak assumptions through reflection. ",
+    reasoning_upgrade_note!(),
+    " ",
     "User manually requests context compression. Please compress it now (see the `context_compress` tool description), before further work. Carefully review the context and preserve work blueprint, directions, decisions, unfinished work, etc. ",
     context_compress_caution!(),
     "Your tool calls must start with context_compress:"

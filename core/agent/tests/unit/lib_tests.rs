@@ -7502,6 +7502,79 @@ fn prompt_composition_never_feeds_the_compaction_threshold() {
 }
 
 #[test]
+fn bundled_language_policy_uses_existing_team_guidance_without_changing_the_static_prompt() {
+    use crate::prompt_cache::split_prompt;
+
+    let team_language = "Use Portuguese for team work.";
+    let user_input = "Revisa los resultados, por favor.";
+    let continuation = "Continue the work and follow the language guidance in the system prompt.";
+    for (protocol, native) in [
+        (ResponseProtocolKind::Xml, false),
+        (ResponseProtocolKind::Json, false),
+        (ResponseProtocolKind::Xml, true),
+    ] {
+        let mut standalone_system = None;
+        for (team, guidance) in [
+            (false, None),
+            (true, Some("Review changes before handing them off.")),
+            (true, Some(team_language)),
+        ] {
+            let mut core = AgentCore::new(
+                include_str!("../../../../resources/system_prompt/system_prompt.md"),
+                CoreProfile {
+                    model: "test".into(),
+                },
+                test_core_dir("language_policy"),
+            );
+            if native {
+                core.set_interaction_profile(&native_profile());
+            }
+            core.set_response_protocol(protocol);
+            if team {
+                core.update_session_team(
+                    Some("You are currently in team \"Fixture\". Members:\n- Worker-1 (id_demo) (you)".into()),
+                    Some(TeamRole::Worker),
+                );
+                core.set_team_system_prompt(guidance.unwrap().into())
+                    .unwrap();
+            }
+            let CoreStep::NeedModel { prompt, .. } = core.begin_turn(user_input, None) else {
+                panic!("expected a model request");
+            };
+            let (system, dynamic) = split_prompt(&prompt);
+            if let Some(standalone_system) = &standalone_system {
+                assert_eq!(standalone_system, &system);
+            } else {
+                standalone_system = Some(system.clone());
+            }
+            for instruction in [
+                "For standalone work or team work with no explicit working language, use the user's language.",
+                "If the team guidance explicitly requests a working language, use it for analysis, planning, collaboration, reviews, and reports to the lead.",
+                "Direct replies to the user always use the user's language.",
+                "Share conclusions and evidence, not private reasoning.",
+            ] {
+                assert!(system.contains(instruction), "missing {instruction}");
+            }
+            assert!(!system.contains(team_language));
+            assert_eq!(
+                dynamic.contains("RESIDENT DELTA: team's additional system prompt"),
+                team
+            );
+            if let Some(guidance) = guidance {
+                assert!(dynamic.contains(guidance));
+            }
+            assert_eq!(
+                dynamic.contains(team_language),
+                guidance == Some(team_language)
+            );
+            assert!(dynamic.contains(user_input));
+            assert_eq!(prompt.matches(continuation).count(), 1);
+            assert_eq!(system.contains(continuation), native);
+        }
+    }
+}
+
+#[test]
 fn resident_sections_read_in_order_with_one_heading_per_block() {
     use crate::prompt_cache::{plan_prompt_cache, split_prompt};
     for protocol in [ResponseProtocolKind::Json, ResponseProtocolKind::Xml] {

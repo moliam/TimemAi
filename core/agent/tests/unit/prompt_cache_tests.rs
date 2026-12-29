@@ -149,7 +149,7 @@ crate::prompt_render::formatted_response_trailer()
     assert_eq!(blocks[1].cache, CacheControl::Ephemeral);
     assert_eq!(
         blocks[2].text,
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
     assert_eq!(blocks[2].cache, CacheControl::None);
 }

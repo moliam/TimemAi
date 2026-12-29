@@ -265,7 +265,8 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
     previous = stable;
     system = currentSystem;
     tools = body.tools;
-    assert.equal(raw.match(/Continue the work and express thought in the user's language/g)?.length, 1);
+    assert.equal(raw.match(/Continue the work and follow the language guidance in the system prompt\./g)?.length, 1);
+    assert.match(JSON.stringify(currentSystem), /Direct replies to the user always use the user's language\./);
     assert.equal(JSON.stringify(items).match(/RESIDENT DELTA: workfile/g)?.length, 1);
     assert.equal(raw.match(/Session work file: /g)?.length, 1);
     assert.ok((raw.match(/temp_runtime/g)?.length ?? 0) <= 1);

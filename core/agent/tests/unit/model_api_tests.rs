@@ -334,7 +334,7 @@ fn anthropic_request_maps_cache_strategy_blocks_to_content_blocks() {
 #[test]
 fn anthropic_request_sends_the_current_response_trailer_as_an_uncached_tail() {
     let config = config(ApiProtocol::Anthropic);
-    let prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA]\ndelta_id: pd_1\n\n## USER\nhello\n[END DELTA]\n\nPlease continue the work and respond as protocol requires in user's language:";
+    let prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA]\ndelta_id: pd_1\n\n## USER\nhello\n[END DELTA]\n\nContinue the work and follow the language guidance in the system prompt. Respond as the protocol requires:";
 
     let prepared = prepare_model_request(&config, prompt);
     let content = prepared.body["messages"][0]["content"].as_array().unwrap();
@@ -346,7 +346,7 @@ fn anthropic_request_sends_the_current_response_trailer_as_an_uncached_tail() {
     }));
     assert_eq!(
         content.last().unwrap()["text"],
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
     assert!(content.last().unwrap().get("cache_control").is_none());
 }
@@ -502,7 +502,7 @@ fn openai_compatible_request_maps_cache_strategy_to_messages() {
 fn openai_compatible_request_sends_the_current_response_trailer_as_an_uncached_tail() {
     let mut config = config(ApiProtocol::OpenAiCompatible);
     config.openai_compatible.cache_mode = OpenAiCompatibleCacheMode::Ephemeral;
-    let prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA]\ndelta_id: pd_1\n\n## USER\nhello\n[END DELTA]\n\nPlease continue the work and respond as protocol requires in user's language:";
+    let prompt = "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n[BEGIN DELTA]\ndelta_id: pd_1\n\n## USER\nhello\n[END DELTA]\n\nContinue the work and follow the language guidance in the system prompt. Respond as the protocol requires:";
 
     let prepared = prepare_model_request(&config, prompt);
     let messages = prepared.body["messages"].as_array().unwrap();
@@ -514,7 +514,7 @@ fn openai_compatible_request_sends_the_current_response_trailer_as_an_uncached_t
     }));
     assert_eq!(
         messages.last().unwrap()["content"],
-        "Please continue the work and respond as protocol requires in user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
     assert!(messages.last().unwrap().get("cache_control").is_none());
 }
@@ -1241,7 +1241,7 @@ fn attached_images_append_after_native_history_without_touching_cache_marks() {
     request.rendered_prompt = concat!(
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
         "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nWhat is in this screenshot?\n\n",
-        "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:"
+        "Continue the work and follow the language guidance in the system prompt. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:"
     )
     .to_string();
     let body = prepare_model_interaction_http_request(&config(ApiProtocol::Anthropic), &request)
@@ -1291,7 +1291,7 @@ fn inline_protocol_images_anchor_without_panic_and_keep_supplement_groups_distin
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
         "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nfirst screenshot\n\n",
         "[BEGIN DELTA delta_id: pd_2, time_ms: 2]\n\n## USER\nsupplement screenshot\n\n",
-        "Continue the work and express thought in the user's language:"
+        "Continue the work and follow the language guidance in the system prompt. Respond as the protocol requires:"
     );
     for protocol in [
         ApiProtocol::OpenAiCompatible,
@@ -2363,7 +2363,7 @@ fn native_exchange_can_be_owned_by_a_visible_delta_without_text_slices() {
         "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nQ1\n",
         "[BEGIN DELTA delta_id: pd_2, time_ms: 2]\n",
         "[BEGIN DELTA delta_id: pd_3, time_ms: 3]\n\n",
-        "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:"
+        "Continue the work and follow the language guidance in the system prompt. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:"
     )
     .to_string();
     let exchange = |delta_id: &str, call_id: &str, result: &str| NativeExchange {
@@ -2439,7 +2439,7 @@ fn native_exchanges_follow_owning_delta_order_for_all_providers() {
         "[BEGIN SYSTEM PROMPT]\nSTATIC\n[END SYSTEM PROMPT]\n",
         "[BEGIN DELTA delta_id: pd_1, time_ms: 1]\n\n## USER\nQ1\n",
         "[BEGIN DELTA delta_id: pd_2, time_ms: 2]\n\n## USER\nQ2\n\n",
-        "Continue the work and express thought in the user's language.  Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:"
+        "Continue the work and follow the language guidance in the system prompt. Use tools smartly. When all work is genuinely done, call the task_finished tool with the complete final answer as its summary, or call emit_content with parts and as_final_answer: true to deliver existing content verbatim:"
     ).to_string();
     let exchange = |delta_id: &str, call_id: &str, result: &str| NativeExchange {
         delta_id: delta_id.to_string(),
