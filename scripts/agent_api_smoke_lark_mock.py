@@ -78,6 +78,47 @@ if args[:2] == ["event", "consume"]:
             with open(stop + ".pid", "w") as pid_file:
                 print(os.getpid(), file=pid_file)
         events = os.environ.get("LARK_MOCK_MANAGED_EVENTS")
+        live = os.environ.get("LARK_MOCK_MANAGED_EVENTS_LIVE")
+        if live:
+            # Group-scope driver mode: tail an NDJSON file the test appends to,
+            # so events can be injected after the listener is already running.
+            # Stream position is explicit and durable: `<live>.offset` holds the
+            # byte position the consumer has EMITTED up to (persisted after
+            # every emitted batch; a missing file means 0). A fresh consumer on
+            # reconnect resumes from that position, so events consumed by an
+            # earlier consumer are never replayed (no reliance on Host dedup),
+            # while events appended between consumers are still delivered.
+            # The readiness marker is written only after the offset is applied.
+            # EOF is polled, not busy.
+            offset_file = live + ".offset"
+            offset = 0
+            if os.path.exists(offset_file):
+                with open(offset_file) as f:
+                    offset = int((f.read().strip() or "0"))
+            with open(os.environ["LARK_MOCK_REPLIES"] + ".listener", "w") as ready:
+                ready.write("ready\n")
+            pending = b""
+            while True:
+                if os.path.exists(live):
+                    emitted_to = offset
+                    with open(live, "rb") as source:
+                        source.seek(offset)
+                        chunk = source.read()
+                    if chunk:
+                        pending += chunk
+                        *lines, pending = pending.split(b"\n")
+                        for line in lines:
+                            emitted_to += len(line) + 1
+                            if line.strip():
+                                emit(json.loads(line))
+                        offset = emitted_to
+                        with open(offset_file, "w") as f:
+                            f.write(str(offset))
+                if select.select([sys.stdin], [], [], 0.05)[0] and not os.read(sys.stdin.fileno(), 1):
+                    break
+                if stop and os.path.exists(stop):
+                    break
+            sys.exit(0)
         if events:
             with open(events) as source:
                 for line in source:
@@ -115,6 +156,33 @@ if args[:2] == ["event", "consume"]:
                 sent += 1
                 if limit and sent >= limit:
                     sys.exit(0)
+    sys.exit(0)
+groups_file = os.environ.get("LARK_MOCK_GROUP_LIST")
+if groups_file and args[:2] == ["im", "+chat-list"]:
+    # lark-cli v1.0.101: `im +chat-list --as bot --types group --page-size 20
+    # --format json [--page-token=<t>]` -> data.chats[] + has_more/page_token.
+    with open(os.environ["LARK_MOCK_REPLIES"] + ".groups-argv", "a") as log:
+        print(json.dumps(args), file=log)
+    page_size = int(args[args.index("--page-size") + 1]) if "--page-size" in args else 20
+    token = next((a.split("=", 1)[1] for a in args if a.startswith("--page-token=")), None)
+    rows = json.load(open(groups_file))
+    start = int(token) if token and token.isdigit() else 0
+    page = rows[start:start + page_size]
+    nxt = start + page_size
+    emit({"ok": True, "identity": "bot", "data": {"chats": [{"chat_id": r["chat_id"], "name": r["name"]} for r in page],
+                                                   "has_more": nxt < len(rows), "page_token": str(nxt) if nxt < len(rows) else ""}})
+    sys.exit(0)
+if groups_file and len(args) >= 3 and args[0] == "api" and args[1] == "GET" and args[2].endswith("/members/is_in_chat"):
+    chat = args[2].split("/")[-3]
+    known = {r["chat_id"] for r in json.load(open(groups_file))}
+    emit({"ok": True, "identity": "bot", "data": {"is_in_chat": chat in known}})
+    sys.exit(0)
+if groups_file and args[:3] == ["im", "chats", "get"] and "--chat-id" in args:
+    chat = args[args.index("--chat-id") + 1]
+    row = next((r for r in json.load(open(groups_file)) if r["chat_id"] == chat), None)
+    if row is None:
+        print(json.dumps({"ok": False, "error": {"code": 230001, "msg": "chat not found"}})); sys.exit(1)
+    emit({"ok": True, "identity": "bot", "data": {"name": row["name"], "chat_mode": row.get("chat_mode", "group")}})
     sys.exit(0)
 if args[:2] == ["im", "+messages-mget"]:
     # Like the real CLI: `data.messages[]`, the message by its id, with the
@@ -177,6 +245,7 @@ if args[:2] == ["im", "+messages-reply"]:
     if profile:
         rec["profile"] = profile
     rec["in_thread"] = "--reply-in-thread" in args
+    rec["argv_flags"] = [a for a in args if a.startswith("--")]
     with open(os.environ["LARK_MOCK_REPLIES"], "a") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     print(json.dumps({"ok": True, "data": {"message_id": "om_reply_" + rec["key"][-8:]}}))
