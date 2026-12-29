@@ -8709,6 +8709,56 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
 .team-roles-confirm-empty p { margin: 0; color: var(--management-muted); }
 .team-roles-confirm-empty-actions { display: flex; justify-content: flex-end; gap: 8px; padding-bottom: 12px; }
 .team-roles-confirm-error { margin: 10px 20px 0; color: var(--danger, #d77b75); font-size: 12px; line-height: 1.5; }
+/* Member dialog (existing team): the roster edit is denser than the creation
+   form, so it carries the app's 13px body scale instead of the UA 16px the
+   <dialog> inherits, and the count rows read as rows: role name and its one
+   line of use on the left, the stepper (and the role's edit control) on the
+   right. Narrow widths wrap the controls under the text. Creation keeps the
+   stacked stepper above (label across, control under). */
+.team-members { width: min(560px, calc(100vw - 32px)); font-size: 13px; line-height: 1.5; }
+.team-members .team-create-body { gap: 14px; padding: 16px 20px 8px; }
+.team-members .team-members-fields { gap: 14px; }
+.team-members-section { gap: 4px; }
+.team-members-section > h3 { font-size: 13px; font-weight: 650; color: var(--management-text); letter-spacing: 0; }
+.team-members-section > h3::after { content: ""; display: block; margin-top: 6px; border-top: 1px solid var(--management-border); }
+.team-members .team-create-stepper { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 10px; row-gap: 0; align-items: center; min-height: 36px; padding-block: 4px; }
+.team-members .team-create-stepper + .team-create-stepper { border-top: 1px solid var(--management-border); }
+.team-members .team-create-stepper > label { grid-column: 1; grid-row: 1; gap: 0; align-self: center; }
+.team-members .team-create-stepper > label > span { font-size: 13px; font-weight: 600; }
+.team-members .team-create-stepper .team-create-role-use { margin-top: 1px; font-size: 11px; line-height: 1.4; color: var(--management-muted); }
+.team-members .team-create-stepper > .team-create-stepper-control { grid-column: 2; grid-row: 1; justify-self: end; align-self: center; }
+.team-members .team-create-stepper > .team-role-edit, .team-members .team-create-stepper > .team-create-prompt-toggle { grid-column: 3; grid-row: 1; align-self: center; }
+.team-members .team-create-stepper > .team-create-prompt-panel, .team-members .team-create-stepper > [role="status"] { grid-column: 1 / -1; }
+.team-members .team-custom-role .team-create-stepper-control { grid-column: 2; }
+.team-members-custom > summary, .team-members-duty > summary, .team-members-archived > summary { font-size: 12px; line-height: 1.5; }
+.team-members-custom[open] > summary { margin-bottom: 4px; }
+.team-members-custom-role { padding-block: 4px; }
+.team-members-custom-role + .team-members-custom-role { border-top: 0; }
+.team-members .team-members-roles > details > summary { font-size: 13px; font-weight: 650; color: var(--management-text); padding-block: 2px; }
+.team-members .team-members-roles > details[open] > summary { margin-bottom: 6px; }
+.team-members-builtin-roles { display: grid; gap: 2px; margin: 0; padding: 6px 8px; list-style: none; border: 1px dashed var(--management-border); border-radius: 8px; }
+.team-members-role-fixed { display: grid; grid-template-columns: minmax(84px, max-content) minmax(0, 1fr); column-gap: 12px; align-items: baseline; min-width: 0; font-size: 12px; line-height: 1.5; color: var(--management-muted); }
+.team-members-role-fixed > strong { font-size: 12px; font-weight: 650; color: var(--management-text); }
+.team-members-role-fixed > span { min-width: 0; overflow-wrap: anywhere; }
+.team-members .team-custom-role { padding-top: 6px; }
+.team-members .team-role-add { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; margin-top: 8px; padding: 4px 10px; border: 1px dashed var(--management-accent); border-radius: 7px; background: transparent; color: var(--management-accent); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.team-members .team-role-add:hover:not(:disabled) { background: var(--management-accent-surface); border-style: solid; }
+.team-members .team-role-add:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }
+.team-members .team-role-add:disabled { opacity: .55; cursor: default; }
+/* Light theme: the accent (#3f9886) is only 3.47:1 on the card; use the
+   darker accent text the light "new session" button already carries, so the
+   label stays ≥4.5:1 on the normal, hover and focus surfaces. */
+:root[data-theme="light"] .team-members .team-role-add { color: #245f54; border-color: #245f54; }
+:root[data-theme="light"] .team-members .team-role-add:hover:not(:disabled) { color: #174d43; border-color: #174d43; }
+.team-members .team-create-hint { margin-top: 6px; font-size: 12px; line-height: 1.5; }
+.team-members .team-create-actions { padding: 12px 20px 16px; border-top: 1px solid var(--management-border); }
+@media (max-width: 520px) {
+  .team-members .team-create-stepper { grid-template-columns: minmax(0, 1fr) auto; }
+  .team-members .team-create-stepper > .team-create-stepper-control { grid-column: 2; grid-row: 1; }
+  .team-members .team-create-stepper > .team-role-edit, .team-members .team-create-stepper > .team-create-prompt-toggle { grid-column: 1; grid-row: 2; justify-self: start; margin-top: 4px; }
+  .team-members-role-fixed { grid-template-columns: minmax(0, 1fr); column-gap: 0; }
+  .team-members-role-fixed > span { grid-column: 1; }
+}
 @media (max-width: 520px) {
   .team-create-heading, .team-roles-confirm-heading, .team-create-body, .team-roles-confirm-body { padding-inline: 14px; }
   .team-roles-confirm-columns, .team-roles-confirm-row { grid-template-columns: minmax(0, 1fr) 104px minmax(0, 1fr); gap: 6px; }
