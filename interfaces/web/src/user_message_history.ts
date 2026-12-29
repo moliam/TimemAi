@@ -32,13 +32,15 @@ export function systemEntryKind(
   ) {
     return entry.kind;
   }
-  // Legacy mail history has only the [mailbox] marker.
+  // Only the Host's kind identifies mail. A "[mailbox] " prefix in the text
+  // is not evidence: a hand-typed task that happens to start that way is the
+  // user's message and stays in the bubble; a record from before kinds were
+  // kept is shown as its plain text, never guessed into a mail card.
   if (
     entry.kind === "mailbox" ||
     entry.kind === "mailbox_out" ||
     entry.kind === "mailbox_out_status" ||
-    entry.kind === "mailbox_status" ||
-    entry.text.startsWith("[mailbox] ")
+    entry.kind === "mailbox_status"
   ) {
     return "mailbox";
   }
@@ -57,22 +59,16 @@ export function isOutgoingMailEntry(entry: WebTurnUserEntry): boolean {
 
 /** Mail rendered in the work stream, not in the user bubble. Mail the Agent
  * sent is its own act, never user input, so it always sits in the work
- * stream next to the work that sent it. Mail it received while a
- * human-requested Turn was running sits there too (next to the supplements
- * it answers with); a Turn the mail itself started keeps it as the opening
- * entry of the bubble, in the user's place. */
-export function isStreamMailEntry(
-  entry: WebTurnUserEntry,
-  turn: Pick<WebTurn, "user_entries">,
-): boolean {
+ * stream next to the work that sent it. An incoming mail takes the user's
+ * place only when the Host marked its card as the one that opened the Turn
+ * (`mail_card.opened_turn === true`); every other incoming mail — one that
+ * joined a running Turn, or a record from before the mark existed — stays
+ * in the work stream. The mark is the only evidence: nothing is inferred
+ * from the other entries, the order, the sequence number or the body. */
+export function isStreamMailEntry(entry: WebTurnUserEntry): boolean {
   if (systemEntryKind(entry) !== "mailbox") return false;
   if (isOutgoingMailEntry(entry)) return true;
-  return turn.user_entries.some(
-    (other) =>
-      other !== entry &&
-      !isSystemTriggeredUserEntry(other) &&
-      isVisibleUserEntry(other),
-  );
+  return entry.mail_card?.opened_turn !== true;
 }
 
 export type UserMessageHistoryItem = {
@@ -95,7 +91,13 @@ export function userMessageHistoryItems(
 ): UserMessageHistoryItem[] {
   const items: UserMessageHistoryItem[] = [];
   for (const turn of turns) {
-    const entries = turn.user_entries.filter(isVisibleUserEntry);
+    // The same predicate the bubble uses (`visibleUserEntries` in the
+    // thread): a Turn whose entries all render in the work stream has no
+    // bubble and must not take a history row, or the rows and the anchors
+    // would drift apart.
+    const entries = turn.user_entries.filter(
+      (entry) => isVisibleUserEntry(entry) && !isStreamMailEntry(entry),
+    );
     if (entries.length === 0) continue;
     const humanEntries = entries.filter(
       (entry) => !isSystemTriggeredUserEntry(entry),

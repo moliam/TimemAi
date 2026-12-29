@@ -437,11 +437,18 @@ It must not contain:
   or `worker_activity`; those events may populate a timeline only after Pod/Core
   has assigned them to an authoritative Turn projection.
 - Placement of Host-authored user entries is presentation only and follows the
-  entry kinds Core sent: supplements, and mail (or mail receipts) that arrived
-  while a human-requested Turn was running, render in the work stream at their
-  `timeline_seq`; a Turn the mail itself started keeps it as the opening bubble
-  entry; timers stay bubble entries. `user_message_history.ts` owns that rule so
-  the bubble, the stream and the message-history anchors agree.
+  evidence the Host sent: supplements and every outgoing card or receipt render
+  in the work stream at their `timeline_seq`; an incoming mail takes the user's
+  place only when its card carries `mail_card.opened_turn === true` (the Host
+  sets it at the single moment the card becomes a Turn's input). Nothing is
+  inferred from the other entries, the order, the sequence number or the body:
+  a card without the mark — a mid-turn mail or a record from before the mark
+  existed — stays in the work stream, and a hand-typed line that happens to
+  start with `[mailbox] ` is a plain task in the bubble (the Host kind alone
+  identifies mail; a record without a kind is shown as its text, never guessed
+  into a card). `user_message_history.ts` owns that rule so the bubble, the
+  stream and the message-history anchors agree: a Turn whose entries all render
+  in the stream has no bubble and no history row.
   An admitted external request (Feishu or the General API, Host entry kind
   `external_request`) is the requester's own message, not a runtime notice:
   it renders in the user bubble like a hand-typed task (same fill and type,

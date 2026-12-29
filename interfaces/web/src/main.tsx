@@ -14754,7 +14754,7 @@ const TurnInteraction = memo(function TurnInteraction({
   const previousUpdateCount = useRef(
     turn.events.length +
       turn.user_entries.filter(
-        (entry) => entry.kind === "supplement" || isStreamMailEntry(entry, turn),
+        (entry) => entry.kind === "supplement" || isStreamMailEntry(entry),
       ).length +
       decisions.length,
   );
@@ -14811,7 +14811,7 @@ const TurnInteraction = memo(function TurnInteraction({
         .map((entry, roleIndex) => ({ entry, roleIndex }))
         .filter(
           ({ entry }) =>
-            entry.kind === "supplement" || isStreamMailEntry(entry, turn),
+            entry.kind === "supplement" || isStreamMailEntry(entry),
         )
         .map(({ entry, roleIndex }) => ({
           type: "supplement" as const,
@@ -15100,7 +15100,7 @@ const TurnInteraction = memo(function TurnInteraction({
   const visibleUserEntries = turn.user_entries
     .map((entry, roleIndex) => ({ entry, roleIndex, systemKind: systemEntryKind(entry) }))
     .filter(
-      ({ entry }) => isVisibleUserEntry(entry) && !isStreamMailEntry(entry, turn),
+      ({ entry }) => isVisibleUserEntry(entry) && !isStreamMailEntry(entry),
     );
   const systemOnlyFrame =
     visibleUserEntries.length > 0 &&

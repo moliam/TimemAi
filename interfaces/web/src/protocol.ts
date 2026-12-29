@@ -566,6 +566,9 @@ export type MailCard = {
   direction: "in" | "out";
   sender: MailParty;
   recipients: (MailParty & { status: "accepted" | "failed" | "unknown" })[];
+  /** The Host sets this only on the incoming mail that opened its Turn; absent
+   * for mid-turn mail, outgoing cards and every older record. */
+  opened_turn?: true;
 };
 
 export type WebTurnUserEntry = {
