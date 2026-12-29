@@ -87,6 +87,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   Model service I/O belongs behind the core/model service boundary. Hosts may surface
   waiting/cancellation UX, but should not redefine retryability or retry
   metadata.
+  After a formal request receives a quota error, Core checks the latest
+  committed Session route at the existing retry/cancellation checkpoints. A
+  meaningful eligible change can retry the same round without redoing tools;
+  exhausted and cooling endpoints cannot accelerate that retry. No unrelated
+  in-flight request is interrupted.
 - Native function-call capability negotiation. Core owns the strict endpoint/model identity,
   process cache, persisted-result validation, probe request and result classification, periodic
   re-probe of durable negative results, and `core.model.capability_negotiation` topics. Only an

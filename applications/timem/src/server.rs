@@ -17836,12 +17836,6 @@ fn restore_previous_session(state: &AppState, session_id: &str, previous: WebSes
     }
 }
 
-fn persist_web_session_candidate(state: &AppState, session: &WebSession) -> Result<(), String> {
-    mem_ownership_refusal(state)?;
-    let stored = stored_session_from_web_session(state, session);
-    current_session_store(state)?.upsert_session(&stored)
-}
-
 fn stored_session_from_web_session(state: &AppState, session: &WebSession) -> StoredSession {
     let store = state
         .mem
@@ -17851,20 +17845,57 @@ fn stored_session_from_web_session(state: &AppState, session: &WebSession) -> St
     stored_session_from_web_session_with_store(&store, session)
 }
 
+fn stored_model_profile(runtime: &WebSessionRuntime) -> StoredSessionProfile {
+    let config = &runtime.settings.config;
+    StoredSessionProfile {
+        model: config.model.clone(),
+        api_protocol: config.api_protocol.label().to_string(),
+        response_protocol: config.response_protocol.name().to_string(),
+    }
+}
+
+fn stored_session_env_overrides(runtime: &WebSessionRuntime) -> Option<BTreeMap<String, String>> {
+    Some(
+        runtime
+            .env_overrides
+            .iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "TIMEM_API_KEY"
+                        | "TIMEM_HTTP_HEADERS"
+                        | "TIMEM_REQUEST_FIELDS"
+                        | "TIMEM_ALLOW_CROSS_ORIGIN_REDIRECTS"
+                        | "TIMEM_PRIVATE_CA_PEM"
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
 fn stored_session_from_web_session_with_store(
     store: &SessionStore,
     session: &WebSession,
+) -> StoredSession {
+    stored_session_with_runtime(store, session, &session.runtime)
+}
+
+fn stored_session_with_runtime(
+    store: &SessionStore,
+    session: &WebSession,
+    runtime: &WebSessionRuntime,
 ) -> StoredSession {
     StoredSession {
         user_system_prompt: session.user_system_prompt.clone(),
         role_system_prompt: session.role_system_prompt.clone(),
         external_access: session.external_access.clone(),
-        model_endpoint_id: session.runtime.model_endpoint_id.clone(),
-        model_endpoint_ids: session.runtime.model_endpoint_ids.clone(),
-        reasoning_effort_override: session.runtime.reasoning_effort_override.clone(),
-        endpoint_reasoning_efforts: session.runtime.endpoint_reasoning_efforts.clone(),
-        endpoint_reasoning_auto_adjust: session.runtime.endpoint_reasoning_auto_adjust.clone(),
-        endpoint_max_input_tokens: session.runtime.endpoint_max_input_tokens.clone(),
+        model_endpoint_id: runtime.model_endpoint_id.clone(),
+        model_endpoint_ids: runtime.model_endpoint_ids.clone(),
+        reasoning_effort_override: runtime.reasoning_effort_override.clone(),
+        endpoint_reasoning_efforts: runtime.endpoint_reasoning_efforts.clone(),
+        endpoint_reasoning_auto_adjust: runtime.endpoint_reasoning_auto_adjust.clone(),
+        endpoint_max_input_tokens: runtime.endpoint_max_input_tokens.clone(),
         telemetry_reset_at_ms: session
             .telemetry_reset_at_ms
             .and_then(|value| i64::try_from(value).ok()),
@@ -17873,42 +17904,9 @@ fn stored_session_from_web_session_with_store(
         created_at_ms: session.created_at_ms,
         updated_at_ms: now_ms_i64(),
         current_dir: session.current_dir.clone(),
-        profile: StoredSessionProfile {
-            model: session.runtime.settings.config.model.clone(),
-            api_protocol: session
-                .runtime
-                .settings
-                .config
-                .api_protocol
-                .label()
-                .to_string(),
-            response_protocol: session
-                .runtime
-                .settings
-                .config
-                .response_protocol
-                .name()
-                .to_string(),
-        },
-        env: session_cached_env_values_with_forward_compatible_cache(&session.runtime),
-        env_overrides: Some(
-            session
-                .runtime
-                .env_overrides
-                .iter()
-                .filter(|(key, _)| {
-                    !matches!(
-                        key.as_str(),
-                        "TIMEM_API_KEY"
-                            | "TIMEM_HTTP_HEADERS"
-                            | "TIMEM_REQUEST_FIELDS"
-                            | "TIMEM_ALLOW_CROSS_ORIGIN_REDIRECTS"
-                            | "TIMEM_PRIVATE_CA_PEM"
-                    )
-                })
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        ),
+        profile: stored_model_profile(runtime),
+        env: session_cached_env_values_with_forward_compatible_cache(runtime),
+        env_overrides: stored_session_env_overrides(runtime),
         mcp_server_ids: session.mcp_server_ids.clone(),
         mcp_selection_customized: session.mcp_selection_customized,
         state: if session.state == "error" {
@@ -21229,73 +21227,79 @@ fn worker_model_service_route_for_session(
     Ok(WorkerModelServiceRoute { config, failover })
 }
 
-fn rollback_worker_model_service_configs(
-    handles: &[timem_session::CoreSessionWorkerHandle],
-    route: &WorkerModelServiceRoute,
-) -> Result<(), String> {
-    let mut first_error = None;
-    for handle in handles.iter().rev() {
-        if let Err(error) = handle.replace_model_service_config_with_failover(
-            route.config.clone(),
-            route.failover.clone(),
-        ) {
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
-fn endpoint_apply_error_with_rollback(
-    handles: &[timem_session::CoreSessionWorkerHandle],
-    previous: &WorkerModelServiceRoute,
-    error: String,
-) -> String {
-    match rollback_worker_model_service_configs(handles, previous) {
-        Ok(()) => error,
-        Err(rollback) => format!("model_endpoint_apply_rollback_failed:{error}:{rollback}"),
-    }
-}
-
 fn commit_model_endpoint_candidate(
     state: &AppState,
     session_id: &str,
-    mut candidate: WebSession,
-    previous_route: WorkerModelServiceRoute,
-    handles: &[timem_session::CoreSessionWorkerHandle],
+    candidate: WebSession,
+    mut route: WorkerModelServiceRoute,
 ) -> Result<WebSessionRuntimeProfile, String> {
     let mut sessions = state
         .sessions
         .lock()
         .map_err(|_| "session_store_poisoned".to_string())?;
-    let Some(session) = sessions.get_mut(session_id) else {
-        return Err(endpoint_apply_error_with_rollback(
-            handles,
-            &previous_route,
-            "session_not_found".to_string(),
-        ));
+    let session = sessions.get_mut(session_id).ok_or("session_not_found")?;
+    let handles = {
+        let manager = state
+            .manager
+            .lock()
+            .map_err(|_| "worker_manager_poisoned".to_string())?;
+        session
+            .workers
+            .iter()
+            .map(|worker| {
+                manager
+                    .handle(&worker.worker_id)
+                    .ok_or_else(|| "session_worker_not_found".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?
     };
-    candidate.external_input = session.external_input;
-    candidate.accepts_external_input = session.accepts_external_input;
-    candidate
-        .external_access
-        .clone_from(&session.external_access);
-    candidate
-        .user_system_prompt
-        .clone_from(&session.user_system_prompt);
-    candidate
-        .role_system_prompt
-        .clone_from(&session.role_system_prompt);
-    if let Err(error) = persist_web_session_candidate(state, &candidate) {
-        return Err(endpoint_apply_error_with_rollback(
-            handles,
-            &previous_route,
-            error,
-        ));
+    {
+        let health = state
+            .model_endpoint_health
+            .lock()
+            .map_err(|_| "model_endpoint_health_poisoned".to_string())?;
+        let now = now_ms();
+        for config in std::iter::once(&mut route.config).chain(&mut route.failover) {
+            config.interaction.rate_limit_cooldown = config
+                .interaction
+                .model_endpoint_id
+                .as_ref()
+                .and_then(|id| health.get(id))
+                .is_some_and(|entry| endpoint_in_rate_limit_cooldown(entry, now));
+        }
     }
-    let profile = candidate.runtime_profile.clone();
-    session.runtime = candidate.runtime;
-    session.max_llm_input_tokens = candidate.max_llm_input_tokens;
-    session.runtime_profile = profile.clone();
+    let (profile, commit) =
+        timem_session::CoreSessionWorkerHandle::publish_model_service_route_after(
+            &handles,
+            route.config,
+            route.failover,
+            || {
+                mem_ownership_refusal(state)?;
+                let store = current_session_store(state)?;
+                let commit = store.replace_session_metadata(&stored_session_with_runtime(
+                    &store,
+                    session,
+                    &candidate.runtime,
+                ))?;
+                let profile = candidate.runtime_profile.clone();
+                session.runtime = candidate.runtime;
+                session.max_llm_input_tokens = candidate.max_llm_input_tokens;
+                session.runtime_profile = profile.clone();
+                Ok((profile, commit))
+            },
+        )?;
+    drop(sessions);
+    if commit == agent_core::session_store::SessionMetadataCommit::DirectorySyncFailed {
+        publish_semantic(
+            state,
+            WireEvent::RuntimeNotice {
+                session_id: session_id.to_string(),
+                level: "warning".to_string(),
+                title: "Model route durability not confirmed".to_string(),
+                message: "The model endpoint change is active, but the storage directory could not be synced. Check storage and reapply the chain before restarting.".to_string(),
+            },
+        );
+    }
     Ok(profile)
 }
 
@@ -21425,7 +21429,7 @@ fn apply_model_endpoint_candidate(
         };
         active.clone()
     };
-    let (mut candidate, previous_route, base_config) = {
+    let (mut candidate, base_config) = {
         let sessions = state
             .sessions
             .lock()
@@ -21441,11 +21445,7 @@ fn apply_model_endpoint_candidate(
         bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, &active)?;
         candidate.max_llm_input_tokens = candidate.runtime.settings.config.max_llm_input_tokens;
         candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
-        (
-            candidate,
-            worker_model_service_route_for_session(state, session)?,
-            session.runtime.settings.config.clone(),
-        )
+        (candidate, session.runtime.settings.config.clone())
     };
     candidate.runtime.model_endpoint_ids = pruned_ids;
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
@@ -21473,36 +21473,11 @@ fn apply_model_endpoint_candidate(
         failover.push(config);
     }
 
-    let worker_ids = session_worker_ids(state, session_id)?;
-    let handles = {
-        let manager = state
-            .manager
-            .lock()
-            .map_err(|_| "worker_manager_poisoned".to_string())?;
-        worker_ids
-            .iter()
-            .map(|worker_id| {
-                manager
-                    .handle(worker_id)
-                    .ok_or_else(|| "session_worker_not_found".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?
+    let route = WorkerModelServiceRoute {
+        config: candidate.runtime.settings.config.clone(),
+        failover,
     };
-    let mut applied = Vec::new();
-    for handle in &handles {
-        if let Err(error) = handle.replace_model_service_config_with_failover(
-            candidate.runtime.settings.config.clone(),
-            failover.clone(),
-        ) {
-            return Err(endpoint_apply_error_with_rollback(
-                &applied,
-                &previous_route,
-                error,
-            ));
-        }
-        applied.push(handle.clone());
-    }
-    commit_model_endpoint_candidate(state, session_id, candidate, previous_route, &applied)
+    commit_model_endpoint_candidate(state, session_id, candidate, route)
 }
 
 fn update_session_reasoning_effort(
@@ -21510,7 +21485,7 @@ fn update_session_reasoning_effort(
     session_id: &str,
     reasoning_effort: &str,
 ) -> Result<WebSessionRuntimeProfile, String> {
-    let (mut candidate, previous_route, active_endpoint) = {
+    let (mut candidate, active_endpoint) = {
         let sessions = state
             .sessions
             .lock()
@@ -21531,11 +21506,7 @@ fn update_session_reasoning_effort(
             .find(|endpoint| endpoint.id == active_endpoint_id)
             .cloned()
             .ok_or("model_endpoint_not_found")?;
-        (
-            session.clone(),
-            worker_model_service_route_for_session(state, session)?,
-            endpoint,
-        )
+        (session.clone(), endpoint)
     };
 
     let mut active_config = candidate.runtime.settings.config.clone();
@@ -21569,36 +21540,7 @@ fn update_session_reasoning_effort(
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
     let next_route = worker_model_service_route_for_session(state, &candidate)?;
 
-    let worker_ids = session_worker_ids(state, session_id)?;
-    let handles = {
-        let manager = state
-            .manager
-            .lock()
-            .map_err(|_| "worker_manager_poisoned".to_string())?;
-        worker_ids
-            .iter()
-            .map(|worker_id| {
-                manager
-                    .handle(worker_id)
-                    .ok_or_else(|| "session_worker_not_found".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut applied = Vec::new();
-    for handle in &handles {
-        if let Err(error) = handle.replace_model_service_config_with_failover(
-            next_route.config.clone(),
-            next_route.failover.clone(),
-        ) {
-            return Err(endpoint_apply_error_with_rollback(
-                &applied,
-                &previous_route,
-                error,
-            ));
-        }
-        applied.push(handle.clone());
-    }
-    commit_model_endpoint_candidate(state, session_id, candidate, previous_route, &applied)
+    commit_model_endpoint_candidate(state, session_id, candidate, next_route)
 }
 
 /// Shared apply path for per-endpoint session overrides: refreshes the live
@@ -21611,7 +21553,7 @@ fn update_session_endpoint_override(
     mutate: impl FnOnce(&mut WebSession) -> Result<(), String>,
 ) -> Result<WebSessionRuntimeProfile, String> {
     let endpoint_id = endpoint_id.to_string();
-    let (mut candidate, previous_route, active_endpoint) = {
+    let (mut candidate, active_endpoint) = {
         let sessions = state
             .sessions
             .lock()
@@ -21635,11 +21577,7 @@ fn update_session_endpoint_override(
             .find(|endpoint| endpoint.id == active_id)
             .cloned()
             .ok_or("model_endpoint_not_found")?;
-        (
-            session.clone(),
-            worker_model_service_route_for_session(state, session)?,
-            endpoint,
-        )
+        (session.clone(), endpoint)
     };
 
     mutate(&mut candidate)?;
@@ -21678,36 +21616,7 @@ fn update_session_endpoint_override(
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
     let next_route = worker_model_service_route_for_session(state, &candidate)?;
 
-    let worker_ids = session_worker_ids(state, session_id)?;
-    let handles = {
-        let manager = state
-            .manager
-            .lock()
-            .map_err(|_| "worker_manager_poisoned".to_string())?;
-        worker_ids
-            .iter()
-            .map(|worker_id| {
-                manager
-                    .handle(worker_id)
-                    .ok_or_else(|| "session_worker_not_found".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut applied = Vec::new();
-    for handle in &handles {
-        if let Err(error) = handle.replace_model_service_config_with_failover(
-            next_route.config.clone(),
-            next_route.failover.clone(),
-        ) {
-            return Err(endpoint_apply_error_with_rollback(
-                &applied,
-                &previous_route,
-                error,
-            ));
-        }
-        applied.push(handle.clone());
-    }
-    commit_model_endpoint_candidate(state, session_id, candidate, previous_route, &applied)
+    commit_model_endpoint_candidate(state, session_id, candidate, next_route)
 }
 
 /// Per-endpoint session reasoning effort. An empty selection clears the
@@ -21939,17 +21848,13 @@ fn unbind_session_model_endpoint(
     state: &AppState,
     session_id: &str,
 ) -> Result<WebSessionRuntimeProfile, String> {
-    let (previous_route, mut candidate, overrides) = {
+    let (mut candidate, overrides) = {
         let sessions = state
             .sessions
             .lock()
             .map_err(|_| "session_store_poisoned".to_string())?;
         let session = sessions.get(session_id).ok_or("session_not_found")?;
-        (
-            worker_model_service_route_for_session(state, session)?,
-            session.clone(),
-            session.runtime.env_overrides.clone(),
-        )
+        (session.clone(), session.runtime.env_overrides.clone())
     };
     let mut filtered_overrides = overrides;
     for key in ENDPOINT_OWNED_ENV_KEYS {
@@ -21970,35 +21875,11 @@ fn unbind_session_model_endpoint(
     candidate.max_llm_input_tokens = candidate.runtime.settings.config.max_llm_input_tokens;
     candidate.runtime_profile = WebSessionRuntimeProfile::from_runtime(&candidate.runtime);
 
-    let worker_ids = session_worker_ids(state, session_id)?;
-    let handles = {
-        let manager = state
-            .manager
-            .lock()
-            .map_err(|_| "worker_manager_poisoned".to_string())?;
-        worker_ids
-            .iter()
-            .map(|worker_id| {
-                manager
-                    .handle(worker_id)
-                    .ok_or_else(|| "session_worker_not_found".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?
+    let next_route = WorkerModelServiceRoute {
+        config: candidate.runtime.settings.config.clone(),
+        failover: Vec::new(),
     };
-    let mut applied = Vec::new();
-    for handle in &handles {
-        if let Err(error) =
-            handle.replace_model_service_config(candidate.runtime.settings.config.clone())
-        {
-            return Err(endpoint_apply_error_with_rollback(
-                &applied,
-                &previous_route,
-                error,
-            ));
-        }
-        applied.push(handle.clone());
-    }
-    commit_model_endpoint_candidate(state, session_id, candidate, previous_route, &applied)
+    commit_model_endpoint_candidate(state, session_id, candidate, next_route)
 }
 
 fn mark_endpoint_rate_limited(state: &AppState, endpoint_id: &str, now: u128) -> bool {

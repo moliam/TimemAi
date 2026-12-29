@@ -86,6 +86,7 @@ fn manual_compact_ui(
         continue_supplements_after_final_answer: true,
         pending_bash_always_allow: false,
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
@@ -170,6 +171,7 @@ fn manual_compact_queue_rejects_closed_mailbox() {
         reply_tx: std::sync::mpsc::channel().0,
         command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         background_cancel: Arc::new(|| {}),
     };
     assert_eq!(handle.queue_manual_context_compress(), Ok(false));
@@ -194,6 +196,7 @@ fn failed_durable_supplement_append_releases_command_id_for_retry() {
         reply_tx,
         command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         background_cancel: Arc::new(|| {}),
     };
 
@@ -239,6 +242,7 @@ fn failed_runtime_update_notification_rolls_back_pending_update() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         reply_tx,
         pending_runtime_updates: Arc::clone(&pending_runtime_updates),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         background_cancel: Arc::new(|| {}),
     };
 
@@ -281,6 +285,7 @@ fn recovered_turn_batch_rejects_duplicate_ids_and_rolls_back_closed_send() {
         reply_tx,
         command_ids: Arc::new(Mutex::new(CoreCommandIdTracker::default())),
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         background_cancel: Arc::new(|| {}),
     };
     assert_eq!(
@@ -1710,6 +1715,7 @@ fn external_reply_ui_fixture() -> (
         continue_supplements_after_final_answer: true,
         pending_bash_always_allow: false,
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
@@ -2732,6 +2738,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         continue_supplements_after_final_answer: true,
         pending_bash_always_allow: false,
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+        model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
         pending_debug_reasoning: None,
         pending_prompt_composition: None,
@@ -6400,6 +6407,105 @@ fn replace_model_service_config_applies_one_complete_snapshot() {
 }
 
 #[test]
+fn model_route_commit_coalesces_and_rejection_preserves_latest_snapshot() {
+    use std::sync::mpsc;
+    struct HeldModel {
+        calls: mpsc::Sender<String>,
+        release: mpsc::Receiver<()>,
+        first: bool,
+    }
+    impl ModelClient for HeldModel {
+        fn call_model(
+            &mut self,
+            config: &ModelServiceConfig,
+            _prompt: &str,
+            _audit_file: &std::path::Path,
+            _should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            self.calls.send(config.model.clone()).unwrap();
+            if std::mem::take(&mut self.first) {
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                return Err("model_http_429: synthetic quota".to_string());
+            }
+            Ok(LlmResponse {
+                tool_calls: Vec::new(),
+                content: r#"{"status":"ALL_FINISHED","final_answer":"Done"}"#.to_string(),
+                model_name: config.model.clone(),
+                usage: UsageStats::zero(),
+                truncated: false,
+            })
+        }
+    }
+    let dir = tmp_dir("model_route_commit_coalesces");
+    let route = |id: &str| {
+        let mut config = test_config();
+        config.model = id.to_string();
+        config.interaction.model_endpoint_id = Some(id.to_string());
+        config
+    };
+    let (calls, seen) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let worker = CoreSessionWorker::spawn_with_model_client(
+        AgentCore::new(
+            "test",
+            CoreProfile {
+                model: "A".to_string(),
+            },
+            &dir,
+        ),
+        route("A"),
+        test_worker_config(&dir, "model_route_commit", 1),
+        HeldModel {
+            calls,
+            release: held,
+            first: true,
+        },
+    );
+    let handle = worker.handle();
+    handle.run_turn("continue this Turn", None).unwrap();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), "A");
+    let publish = |id, allow| {
+        CoreSessionWorkerHandle::publish_model_service_route_after(
+            std::slice::from_ref(&handle),
+            route("A"),
+            vec![route(id)],
+            || {
+                if allow {
+                    Ok(())
+                } else {
+                    Err("fixture_rejected_save".to_string())
+                }
+            },
+        )
+    };
+    publish("superseded", true).unwrap();
+    publish("latest", true).unwrap();
+    assert_eq!(
+        publish("rejected", false),
+        Err("fixture_rejected_save".to_string())
+    );
+    release.send(()).unwrap();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap(), "latest");
+    loop {
+        if let CoreSessionWorkerEvent::TurnFinished { outcome, .. } = worker
+            .events()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+        {
+            assert_eq!(outcome.text, "Done");
+            break;
+        }
+    }
+    assert!(seen.try_recv().is_err());
+    worker.shutdown().unwrap();
+    assert_eq!(
+        publish("not-deliverable", true),
+        Err("core_session_worker_stopped".to_string())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn update_runtime_config_max_input_also_updates_core() {
     use agent_core::RuntimeConfigField;
 
@@ -6774,6 +6880,7 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
             continue_supplements_after_final_answer: true,
             pending_bash_always_allow: false,
             pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
+            model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
             interaction_profile: None,
             pending_debug_reasoning: None,
             pending_prompt_composition: None,

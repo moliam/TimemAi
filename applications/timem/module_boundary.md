@@ -371,12 +371,14 @@ with nonempty `env`; when the ID is omitted, preserve Host defaults and legacy
 `env` handling. Clients never need the saved endpoint secrets to bind it.
 
 The Host projects the Session's durable model endpoint ID, not a browser-inferred
-configuration match. Endpoint edits update the complete route for idle bound
-Sessions. Selecting a different endpoint during an active Turn updates only the
-durable ID. The active Turn retains its complete start configuration across all
-model rounds; submission resolves the latest saved endpoint and applies its full
-configuration before the next new Turn/model request. Deleted endpoints fail
-closed. Legacy migration requires a unique full configuration match, including
+configuration match. An explicit Agent chain edit reserves worker delivery,
+then replaces Session metadata, then publishes the complete route to the
+Worker. A rejected save never exposes the candidate. If replacement is visible
+but directory sync fails, the Host activates the committed route and reports a
+durability warning with a recovery action. A healthy request is not interrupted;
+Core can adopt a newly eligible route within the same round after a quota error.
+Shared catalog edits do not bind an unbound Agent. Deleted endpoints fail closed.
+Legacy migration requires a unique full configuration match, including
 secrets and reasoning policy. The Host also persists the endpoint's Function calling preference
 and any Core-produced negative capability probe. A probe record is injected, replaced, or cleared
 only when its complete secret-free Core identity matches the currently bound endpoint, protocol,

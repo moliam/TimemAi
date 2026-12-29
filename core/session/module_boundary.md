@@ -32,6 +32,11 @@ A user System suffix update is scoped to a Session’s Workers. Each Worker
 coalesces the latest value at the model request boundary; a save never creates a
 Turn or changes a request already sent.
 
+For an explicit Agent route edit, the Worker holds one latest committed model
+route and at most one outstanding wake notification. A transaction reserves the
+notification before saving, and publishes only the successfully replaced route.
+Core picks the eligible ordered route; Session does not interpret quota errors.
+
 The extraction from `core/agent` is an ownership move. Worker command ordering, cancellation,
 shutdown, status, event, ToolGen, and Agent execution behavior must remain unchanged.
 

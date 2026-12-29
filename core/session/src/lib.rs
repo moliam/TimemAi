@@ -561,10 +561,12 @@ enum PendingRuntimeUpdate {
     ExternalReplyGuidance(agent_core::ExternalReplyGuidance),
     ModelToolResultBytes(usize),
     ContextCompressThresholdPercent(u8),
-    ModelServiceRoute {
-        config: Box<ModelServiceConfig>,
-        failover: Vec<ModelServiceConfig>,
-    },
+}
+
+#[derive(Default)]
+struct ModelRouteSlot {
+    route: Option<(ModelServiceConfig, Vec<ModelServiceConfig>)>,
+    notified: bool,
 }
 
 const CORE_COMMAND_ID_CAPACITY: usize = 1_024;
@@ -694,6 +696,7 @@ pub struct CoreSessionWorkerHandle {
     shutdown_requested: Arc<AtomicBool>,
     reply_tx: Sender<TopicReply>,
     pending_runtime_updates: Arc<Mutex<Vec<PendingRuntimeUpdate>>>,
+    model_route_slot: Arc<Mutex<ModelRouteSlot>>,
     background_cancel: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -1666,7 +1669,15 @@ impl CoreSessionWorkerHandle {
 
     pub fn request_shutdown(&self) -> Result<(), String> {
         self.close_supplement_mailbox();
-        self.shutdown_requested.store(true, Ordering::SeqCst);
+        {
+            // Serialize shutdown admission with a route commit, even when its
+            // bounded notification is already queued.
+            let _route = self
+                .model_route_slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.shutdown_requested.store(true, Ordering::SeqCst);
+        }
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.command_tx
             .send(CoreSessionWorkerCommand::Shutdown)
@@ -1951,16 +1962,50 @@ impl CoreSessionWorkerHandle {
         config: ModelServiceConfig,
         failover: Vec<ModelServiceConfig>,
     ) -> Result<(), String> {
-        if self.shutdown_requested.load(Ordering::SeqCst) {
-            return Err("core_session_worker_stopped".to_string());
-        }
-        self.enqueue_runtime_update(
-            PendingRuntimeUpdate::ModelServiceRoute {
-                config: Box::new(config),
-                failover,
-            },
-            CoreSessionWorkerCommand::ModelServiceRouteUpdated,
+        Self::publish_model_service_route_after(
+            std::slice::from_ref(self),
+            config,
+            failover,
+            || Ok(()),
         )
+    }
+
+    /// Reserve delivery before committing a Host route; publish the snapshot
+    /// only if the commit succeeds. Notifications carry no route, and a
+    /// worker reading its snapshot is serialized with the commit by the slot
+    /// lock. Callers serialize transactions for these workers.
+    pub fn publish_model_service_route_after<T>(
+        handles: &[Self],
+        config: ModelServiceConfig,
+        failover: Vec<ModelServiceConfig>,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut ordered = handles.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|handle| Arc::as_ptr(&handle.model_route_slot));
+        ordered.dedup_by_key(|handle| Arc::as_ptr(&handle.model_route_slot));
+        let mut slots = Vec::with_capacity(ordered.len());
+        for handle in ordered {
+            let mut slot = handle
+                .model_route_slot
+                .lock()
+                .map_err(|_| "core_runtime_update_poisoned".to_string())?;
+            if handle.shutdown_requested.load(Ordering::SeqCst) {
+                return Err("core_session_worker_stopped".to_string());
+            }
+            if !slot.notified {
+                handle
+                    .command_tx
+                    .send(CoreSessionWorkerCommand::ModelServiceRouteUpdated)
+                    .map_err(|_| "core_session_worker_stopped".to_string())?;
+                slot.notified = true;
+            }
+            slots.push(slot);
+        }
+        let committed = commit()?;
+        for mut slot in slots {
+            slot.route = Some((config.clone(), failover.clone()));
+        }
+        Ok(committed)
     }
 
     pub fn update_mcp(
@@ -2583,6 +2628,7 @@ impl CoreSessionWorker {
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let command_ids = Arc::new(Mutex::new(CoreCommandIdTracker::default()));
         let pending_runtime_updates = Arc::new(Mutex::new(Vec::new()));
+        let model_route_slot = Arc::new(Mutex::new(ModelRouteSlot::default()));
         let background_cancel =
             core.background_resource_cancel_callback(worker_config.identity.session_id.clone());
         let handle = CoreSessionWorkerHandle {
@@ -2596,6 +2642,7 @@ impl CoreSessionWorker {
             reply_tx,
             command_ids: Arc::clone(&command_ids),
             pending_runtime_updates: Arc::clone(&pending_runtime_updates),
+            model_route_slot: Arc::clone(&model_route_slot),
             background_cancel,
         };
         let join = thread::spawn(move || {
@@ -2656,6 +2703,7 @@ impl CoreSessionWorker {
                 continue_supplements_after_final_answer,
                 pending_bash_always_allow: false,
                 pending_runtime_updates,
+                model_route_slot,
                 interaction_profile: None,
                 pending_debug_reasoning: None,
                 pending_prompt_composition: None,
@@ -3059,6 +3107,9 @@ impl CoreSessionWorker {
                         core.notify_runtime_config_changed();
                     }
                     CoreSessionWorkerCommand::ModelServiceRouteUpdated => {
+                        if let Ok(mut slot) = ui.model_route_slot.lock() {
+                            slot.notified = false;
+                        }
                         ui.apply_pending_model_service_route(
                             &mut core,
                             &mut config,
@@ -3262,6 +3313,7 @@ struct WorkerTurnUi {
     continue_supplements_after_final_answer: bool,
     pending_bash_always_allow: bool,
     pending_runtime_updates: Arc<Mutex<Vec<PendingRuntimeUpdate>>>,
+    model_route_slot: Arc<Mutex<ModelRouteSlot>>,
     interaction_profile: Option<agent_core::InteractionProfile>,
     /// Reasoning captured for the in-flight round; attached to the matching
     /// ModelResponse event for the debug dump and never shown as content.
@@ -3454,6 +3506,10 @@ fn replace_worker_model_service_config(
     replacement: ModelServiceConfig,
 ) {
     *config = replacement;
+    sync_worker_model_service_config(core, config);
+}
+
+fn sync_worker_model_service_config(core: &mut AgentCore, config: &ModelServiceConfig) {
     core.set_max_llm_input_tokens(config.max_llm_input_tokens);
     core.set_response_protocol(config.response_protocol);
 
@@ -3616,10 +3672,7 @@ fn apply_worker_runtime_update(
         PendingRuntimeUpdate::ContextCompressThresholdPercent(percent) => {
             let _ = core.set_context_compress_threshold_percent(percent);
         }
-        // Model routes are consumed atomically by the dedicated request-boundary
-        // hook and are never passed through this field-by-field updater.
-        PendingRuntimeUpdate::ModelServiceRoute { .. }
-        | PendingRuntimeUpdate::UserSystemPrompt(_)
+        PendingRuntimeUpdate::UserSystemPrompt(_)
         | PendingRuntimeUpdate::TeamSystemPrompt(_)
         | PendingRuntimeUpdate::RoleSystemPrompt(_)
         | PendingRuntimeUpdate::ExternalReplyGuidance(_) => {}
@@ -3681,19 +3734,23 @@ impl WorkerTurnUi {
 impl WorkerTurnUi {
     fn take_pending_model_service_route(
         &mut self,
+        select: impl FnOnce(&ModelServiceConfig, &[ModelServiceConfig]) -> Option<usize>,
     ) -> Option<(ModelServiceConfig, Vec<ModelServiceConfig>)> {
-        let Ok(mut updates) = self.pending_runtime_updates.lock() else {
+        let mut slot = self.model_route_slot.lock().ok()?;
+        let (config, failover) = slot.route.as_ref()?;
+        let selected = select(config, failover)?;
+        if selected > failover.len() {
             return None;
-        };
-        let mut newest = None;
-        updates.retain(|update| match update {
-            PendingRuntimeUpdate::ModelServiceRoute { config, failover } => {
-                newest = Some(((**config).clone(), failover.clone()));
-                false
-            }
-            _ => true,
-        });
-        newest
+        }
+        let (config, mut failover) = slot.route.take()?;
+        if selected == 0 {
+            return Some((config, failover));
+        }
+        // The remaining chain keeps its relative order. Core owns availability
+        // and removes the routes already exhausted for this round.
+        let active = failover.remove(selected - 1);
+        failover.insert(0, config);
+        Some((active, failover))
     }
 
     fn take_model_tool_result_bytes_update(&mut self) -> Option<usize> {
@@ -3720,13 +3777,28 @@ impl TurnUi for WorkerTurnUi {
         failover: &mut Vec<ModelServiceConfig>,
     ) -> bool {
         let Some((replacement, replacement_failover)) =
-            WorkerTurnUi::take_pending_model_service_route(self)
+            WorkerTurnUi::take_pending_model_service_route(self, |_, _| Some(0))
         else {
             return false;
         };
         replace_worker_model_service_config(core, config, replacement);
         *failover = replacement_failover;
         true
+    }
+
+    fn take_pending_model_service_route(
+        &mut self,
+        select: &mut dyn FnMut(&ModelServiceConfig, &[ModelServiceConfig]) -> Option<usize>,
+    ) -> Option<(ModelServiceConfig, Vec<ModelServiceConfig>)> {
+        WorkerTurnUi::take_pending_model_service_route(self, select)
+    }
+
+    fn on_model_service_route_applied(
+        &mut self,
+        core: &mut AgentCore,
+        config: &ModelServiceConfig,
+    ) {
+        sync_worker_model_service_config(core, config);
     }
 
     fn on_turn_projection(&mut self, projection: &agent_core::TurnProjection) {
@@ -3811,9 +3883,6 @@ impl TurnUi for WorkerTurnUi {
                     let (deferred, applicable) = std::mem::take(&mut *updates)
                         .into_iter()
                         .partition(|update| {
-                            // Model routes are consumed atomically by the
-                            // dedicated request-boundary hook; draining them
-                            // here would silently drop a user reorder.
                             matches!(
                                 update,
                                 PendingRuntimeUpdate::ModelToolResultBytes(_)

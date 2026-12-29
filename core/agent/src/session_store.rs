@@ -536,6 +536,12 @@ impl SessionResumeNotice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMetadataCommit {
+    Durable,
+    DirectorySyncFailed,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     root: PathBuf,
@@ -617,6 +623,36 @@ impl SessionStore {
     }
 
     pub fn upsert_session(&self, session: &StoredSession) -> Result<(), String> {
+        self.write_session_metadata(session, |path, payload| {
+            atomic_write_file(path, payload)
+                .map_err(|_| "session_metadata_write_failed".to_string())?;
+            restrict_session_path_permissions(path, false)
+        })
+    }
+
+    /// Separates refusal to replace metadata from an installed record whose
+    /// directory sync failed. The latter is already visible in this process;
+    /// the route owner applies it and reports the durability warning.
+    pub fn replace_session_metadata(
+        &self,
+        session: &StoredSession,
+    ) -> Result<SessionMetadataCommit, String> {
+        self.write_session_metadata(session, |path, payload| {
+            let replacement = crate::atomic_replace_file(path, payload, true)
+                .map_err(|_| "session_metadata_write_failed".to_string())?;
+            Ok(if replacement.directory_sync.is_ok() {
+                SessionMetadataCommit::Durable
+            } else {
+                SessionMetadataCommit::DirectorySyncFailed
+            })
+        })
+    }
+
+    fn write_session_metadata<T>(
+        &self,
+        session: &StoredSession,
+        replace: impl FnOnce(&Path, &[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
         validate_session_id(&session.session_id)?;
         self.ensure_metadata_v2()?;
         let path = self.metadata_path_for_session(&session.session_id);
@@ -635,9 +671,7 @@ impl SessionStore {
             let mut payload = serde_json::to_vec_pretty(session)
                 .map_err(|_| "session_record_serialize_failed".to_string())?;
             payload.push(b'\n');
-            crate::atomic_write_file(&path, &payload)
-                .map_err(|_| "session_metadata_write_failed".to_string())?;
-            restrict_session_path_permissions(&path, false)
+            replace(&path, &payload)
         })?
     }
 

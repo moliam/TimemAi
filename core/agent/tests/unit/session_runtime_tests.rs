@@ -9742,6 +9742,22 @@ impl TurnUi for RouteSwapUi {
             false
         }
     }
+
+    fn take_pending_model_service_route(
+        &mut self,
+        select: &mut dyn FnMut(&ModelServiceConfig, &[ModelServiceConfig]) -> Option<usize>,
+    ) -> Option<(ModelServiceConfig, Vec<ModelServiceConfig>)> {
+        let mut pending = self.pending.borrow_mut();
+        let (primary, fallback) = pending.as_ref()?;
+        let selected = select(primary, fallback)?;
+        let (primary, mut fallback) = pending.take()?;
+        if selected == 0 {
+            return Some((primary, fallback));
+        }
+        let active = fallback.remove(selected - 1);
+        fallback.insert(0, primary);
+        Some((active, fallback))
+    }
 }
 
 struct RateLimitedThenFinalModel {
@@ -9829,17 +9845,59 @@ fn rate_limited_failover_consumes_a_newer_host_route_first() {
     );
 
     assert_eq!(outcome.text, "ok");
+    assert_eq!(model.seen_endpoints, ["endpoint-a", "endpoint-b-new"]);
+}
+
+#[test]
+fn rate_limited_retry_filters_unchanged_and_cooled_routes() {
+    let make_config = |id: &str, cooled| {
+        let mut config = test_config();
+        config.interaction.model_endpoint_id = Some(id.to_string());
+        config.interaction.rate_limit_cooldown = cooled;
+        config
+    };
+    let mut active = make_config("A", false);
+    let exhausted = make_config("B", false);
+    let standby = make_config("C", false);
+    let cooled = make_config("D", true);
+    let added = make_config("E", false);
+    let mut standbys = vec![standby.clone()];
+    let mut failures = RoundQuotaFailures::default();
+    failures.remember(&exhausted);
+    let mut ui = RouteSwapUi {
+        pending: std::rc::Rc::new(std::cell::RefCell::new(None)),
+    };
+    for chain in [
+        vec![standby.clone()],
+        vec![exhausted.clone(), standby.clone(), cooled.clone()],
+    ] {
+        *ui.pending.borrow_mut() = Some((active.clone(), chain));
+        assert!(!failures.adopt(
+            &mut ui,
+            &mut active,
+            &mut standbys,
+            "model_http_429",
+            "test"
+        ));
+        assert!(ui.pending.borrow().is_some());
+    }
+    *ui.pending.borrow_mut() = Some((
+        active.clone(),
+        vec![cooled, exhausted, standby.clone(), added.clone()],
+    ));
+    assert!(failures.adopt(
+        &mut ui,
+        &mut active,
+        &mut standbys,
+        "model_http_429",
+        "test"
+    ));
     assert_eq!(
-        model.seen_endpoints.first().map(String::as_str),
-        Some("endpoint-a")
+        active, standby,
+        "newly committed chain keeps eligible order"
     );
-    assert_eq!(
-        model.seen_endpoints.last().map(String::as_str),
-        Some("endpoint-b-new")
-    );
-    assert!(!model
-        .seen_endpoints
-        .contains(&"endpoint-b-stale".to_string()));
+    assert_eq!(standbys, [added]);
+    assert!(ui.pending.borrow().is_none());
 }
 
 struct ReasoningRejectThenSucceedModel {

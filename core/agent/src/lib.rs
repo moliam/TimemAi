@@ -1162,6 +1162,20 @@ fn process_is_alive(pid: u64) -> Option<bool> {
 }
 
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_replace_file(path, bytes, false)?.directory_sync
+}
+
+struct FileReplacement {
+    directory_sync: std::io::Result<()>,
+}
+
+/// Errors before rename are distinct from a replacement that is visible but
+/// might not survive a crash. Callers decide how to report the latter.
+fn atomic_replace_file(
+    path: &Path,
+    bytes: &[u8],
+    require_private_permissions: bool,
+) -> std::io::Result<FileReplacement> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1182,7 +1196,17 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
-    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+    let mut prepare = || -> std::io::Result<()> {
+        let _ = require_private_permissions;
+        #[cfg(unix)]
+        if require_private_permissions {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    if let Err(error) = prepare() {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
@@ -1191,10 +1215,12 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(error);
     }
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    let directory_sync = path
+        .parent()
+        .map_or(Ok(()), |parent| fs::File::open(parent)?.sync_all());
+    #[cfg(not(unix))]
+    let directory_sync = Ok(());
+    Ok(FileReplacement { directory_sync })
 }
 
 #[derive(Debug)]

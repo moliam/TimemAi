@@ -22932,7 +22932,7 @@ fn availability_refresh_switches_back_to_recovered_primary_endpoint() {
 }
 
 #[test]
-fn model_endpoint_apply_persistence_failure_rolls_back_worker_memory_and_disk() {
+fn model_endpoint_apply_persistence_failure_never_publishes_the_candidate() {
     let state = routing_test_state();
     let root = std::env::temp_dir().join(unique_web_id("endpoint_apply_atomic"));
     set_test_mem(&state, root.clone(), ".test_mem");
@@ -22999,9 +22999,8 @@ fn model_endpoint_apply_persistence_failure_rolls_back_worker_memory_and_disk() 
     let metadata = store.metadata_path_for_session(&session_id);
     let before_disk = std::fs::read(&metadata).unwrap();
 
-    // The Worker receives B first. Replacing the destination file with a
-    // directory then forces the later atomic rename to fail, exercising the
-    // Worker rollback path rather than rejecting before any live update.
+    // Force atomic replacement to fail after the worker notification is
+    // reserved. The candidate must not reach the worker or Host projection.
     std::fs::remove_file(&metadata).unwrap();
     std::fs::create_dir(&metadata).unwrap();
     assert_eq!(

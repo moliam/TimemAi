@@ -2200,6 +2200,27 @@ pub trait TurnUi {
         false
     }
 
+    /// Inspect and consume the newest committed route atomically during a
+    /// failed call's retry. The selector returns the index in primary-first
+    /// order, or None to leave the update pending and keep ordinary retries.
+    fn take_pending_model_service_route(
+        &mut self,
+        _select: &mut dyn FnMut(
+            &crate::ModelServiceConfig,
+            &[crate::ModelServiceConfig],
+        ) -> Option<usize>,
+    ) -> Option<(crate::ModelServiceConfig, Vec<crate::ModelServiceConfig>)> {
+        None
+    }
+
+    /// Align worker-owned runtime context after Core adopts a retry route.
+    fn on_model_service_route_applied(
+        &mut self,
+        _core: &mut crate::AgentCore,
+        _config: &crate::ModelServiceConfig,
+    ) {
+    }
+
     /// A replacement for the current work slots, not an input. Only consumed
     /// when a model request was already needed; it can never start a turn.
     fn take_user_system_prompt_update(&mut self) -> Option<String> {

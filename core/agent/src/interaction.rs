@@ -138,6 +138,9 @@ pub struct InteractionConfig {
     /// is present for known native-tool endpoints too, so failover can report
     /// the actual in-flight route without guessing from mutable definitions.
     pub model_endpoint_id: Option<String>,
+    /// Host availability at route commit. Ordinary failover policy is
+    /// unchanged; a cooled route cannot accelerate a quota retry.
+    pub rate_limit_cooldown: bool,
     pub tool_call_mode: ToolCallMode,
     pub parallel_tool_calls: ParallelToolCalls,
     pub max_tool_calls_per_response: usize,
@@ -169,6 +172,7 @@ impl Default for InteractionConfig {
     fn default() -> Self {
         Self {
             model_endpoint_id: None,
+            rate_limit_cooldown: false,
             // Direct programmatic construction keeps the historical inline
             // behavior. Host configuration explicitly selects Auto so test
             // doubles and embedders never trigger unexpected network probes.
