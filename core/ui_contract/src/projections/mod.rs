@@ -156,7 +156,13 @@ pub enum TurnInputAdmission {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnActivity {
     Running,
-    WaitingModel { round: u32 },
+    WaitingModel {
+        round: u32,
+        /// The current formal request was rate-limited and recovery on that
+        /// endpoint is still unresolved. Omitted when false for older clients.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rate_limited: bool,
+    },
     WaitingUser,
     RunningTools,
 }

@@ -987,6 +987,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     &mut quota_failures,
                     core,
                     rounds,
+                    &mut turn_projection,
                 );
                 match model_call {
                     Ok(RetryOutcome::RouteChanged { waited }) => {
@@ -994,6 +995,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         if take_cancel_request(ui, &mut turn_projection) {
                             break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
                         }
+                        publish_turn_projection(ui, turn_projection.set_model_rate_limited(false));
                         consecutive_endpoint_failures = 0;
                         redispatching_quota_round = true;
                         ui.on_model_service_route_applied(core, config);
@@ -1021,6 +1023,12 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         continue;
                     }
                     Ok(RetryOutcome::Response(response)) => {
+                        model_wait_this_turn = model_wait_this_turn.saturating_add(
+                            response.model_wait.saturating_add(response.retry_wait),
+                        );
+                        if take_cancel_request(ui, &mut turn_projection) {
+                            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
+                        }
                         quota_failures.clear();
                         if dispatched_reasoning.is_some() {
                             previous_reasoning = dispatched_reasoning;
@@ -1029,12 +1037,6 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             ui,
                             turn_projection.set_activity(TurnActivity::Running),
                         );
-                        model_wait_this_turn = model_wait_this_turn.saturating_add(
-                            response.model_wait.saturating_add(response.retry_wait),
-                        );
-                        if take_cancel_request(ui, &mut turn_projection) {
-                            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
-                        }
                         if response.parallel_tool_control_omitted {
                             profile.parallel_supported = false;
                             profile.parallel_enabled = false;
@@ -1139,13 +1141,13 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         }
                     }
                     Err(err) => {
+                        if take_cancel_request(ui, &mut turn_projection) {
+                            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
+                        }
                         publish_turn_projection(
                             ui,
                             turn_projection.set_activity(TurnActivity::Running),
                         );
-                        if take_cancel_request(ui, &mut turn_projection) {
-                            break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
-                        }
                         // A rejected native tool-call payload is a protocol
                         // violation, not a dead endpoint: the response never
                         // reached action execution, so ask for corrected tool
@@ -1868,6 +1870,7 @@ fn call_model_with_system_retries(
     quota_failures: &mut RoundQuotaFailures,
     core: &AgentCore,
     round: u32,
+    turn_projection: &mut TurnProjectionState,
 ) -> Result<RetryOutcome, String> {
     let retry_policy = model_system_retry_policy();
     let mut total_model_wait = Duration::ZERO;
@@ -2078,6 +2081,11 @@ fn call_model_with_system_retries(
                 }));
             }
             Err(err) => {
+                if ui.is_cancel_requested() {
+                    return Err("cancelled_by_user".to_string());
+                }
+                let rate_limited = is_model_rate_limited_error(&err);
+                publish_turn_projection(ui, turn_projection.set_model_rate_limited(rate_limited));
                 if !parallel_tool_control_omitted
                     && effective_request.is_native()
                     && effective_request.send_parallel_tool_calls
@@ -2112,10 +2120,6 @@ fn call_model_with_system_retries(
                 if let Some(profiler) = profiler.as_deref_mut() {
                     profiler.record_model_wait(&config.model, &UsageStats::zero(), model_wait);
                 }
-                if ui.is_cancel_requested() {
-                    return Err("cancelled_by_user".to_string());
-                }
-                let rate_limited = is_model_rate_limited_error(&err);
                 let failover_available = !failover.is_empty();
                 // Try the new route even on the final strike. Do not disturb a
                 // healthy in-flight request, or make an ineligible edit wake it.

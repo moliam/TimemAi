@@ -176,7 +176,7 @@ export type TurnToken = {
 
 export type TurnActivity =
   | { kind: "running" }
-  | { kind: "waiting_model"; round: number }
+  | { kind: "waiting_model"; round: number; rate_limited?: true }
   | { kind: "waiting_user" }
   | { kind: "running_tools" };
 

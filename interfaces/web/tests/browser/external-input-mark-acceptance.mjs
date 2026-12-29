@@ -41,12 +41,18 @@ async function waitFor(check, message, timeout = 10000) {
   throw new Error(`timed out: ${message} (last ${JSON.stringify(last)})`);
 }
 
+const rateLimitMode = process.env.TIMEM_SIDEBAR_RATE_LIMIT === "1";
 const now = Date.now();
 const worker = (id) => ({ worker_id: `worker-${id}`, context_id: `context-1`, display_name: "Primary", ordinal: 0, state: "ready", parent_worker_id: null });
 const idleTurn = (id) => ({
   turn_id: `turn-${id}`, state: "finished", created_at_ms: now - 20_000,
   user_entries: [{ kind: "task", text: "hi", created_at_ms: now - 20_000 }], events: [],
   final_answer: "done", completion: { stop_reason: "end_turn" },
+});
+const waiting = (rateLimited = false) => ({ kind: "waiting_model", round: 1, ...(rateLimited ? { rate_limited: true } : {}) });
+const projection = (id, revision, activity, stop_requested = false) => ({
+  revision, projection: { state: "active", token: { session_id: id, turn_id: `core-${id}`, epoch: 1 },
+    input_admission: stop_requested ? "closed" : "open", stop_requested, activity },
 });
 function makeSnapshot() {
   const session = (id, display_name, extra) => ({
@@ -62,6 +68,17 @@ function makeSnapshot() {
     state: "working", active_turn_id: "turn-working",
     turns: [{ ...idleTurn("working"), state: "working", final_answer: null, completion: null }],
   });
+  const working = (id, group_id = null) => session(id, id, {
+    ...busy, session_id: id, display_name: id, group_id, accepts_external_input: false, external_input: undefined,
+    active_turn_id: `turn-${id}`, turns: [{ ...idleTurn(id), state: "working", final_answer: null, completion: null }],
+    turn_projection: projection(id, 1, waiting()),
+  });
+  const team = [
+    working("Member", "rate-team"),
+    ...["Visible2", "Visible3", "Hidden1", "Hidden2"].map(id => session(id, id, { group_id: "rate-team" })),
+    { ...working("Archived", "rate-team"), archived: true, turn_projection: projection("Archived", 1, waiting(true)) },
+  ].map((member, ordinal) => ({ ...member, ordinal }));
+  const compactMember = working("Compact", "compact-team");
   return {
     server: {
       version: "ui-acceptance", protocol_version: 1, port: 0, bind_host: "127.0.0.1", public_access: false, debug_mode: false, performance_trace: false,
@@ -78,9 +95,13 @@ function makeSnapshot() {
       session("s-none", "Nothing open", { accepts_external_input: false, external_input: feishu(0, 0) }),
       session("s-legacy", "Older Host bit", { accepts_external_input: true }),
       busy,
+      ...(rateLimitMode ? [working("Solo"), ...team, compactMember,
+        session("Interrupted", "Interrupted", { state: "interrupted", turn_projection: projection("Interrupted", 1, waiting(true)) })] : []),
     ],
     role_library: { roles: [], groups: [] },
-    session_groups: [],
+    session_groups: rateLimitMode ? [{ id: "rate-team", name: "Rate test team", version: 2, lead_session_id: "Member",
+      members: team.map(({ session_id, display_name, archived }, i) => ({ session_id, display_name, role: i === 0 ? "admin" : "worker", index: i || 1, archived: archived === true })) },
+      { id: "compact-team", name: "No overflow team", version: 2, lead_session_id: "Compact", members: [{ session_id: "Compact", display_name: "Compact", role: "admin", index: 1, archived: false }] }] : [],
   };
 }
 
@@ -112,13 +133,14 @@ function makePeer(socket, onJson) {
       if (opcode === 0x1) { try { onJson(JSON.parse(payload.toString("utf8"))); } catch {} }
     }
   });
-  return { send: (event) => socket.write(encodeFrame(event)) };
+  return { send: (event) => socket.write(encodeFrame(event)), disconnect: () => socket.destroy() };
 }
 
 async function startHost() {
   const commands = [];
   const peers = new Set();
   let eventSeq = 0;
+  let snapshot = makeSnapshot();
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -144,12 +166,13 @@ async function startHost() {
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
     // The client requires contiguous event_seq after the hello cursor.
-    peer.send({ type: "hello", snapshot: makeSnapshot(), event_cursor: 0, event_replay_floor: 0 });
+    peer.send({ type: "hello", snapshot, event_cursor: eventSeq, event_replay_floor: eventSeq });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     commands,
+    reconnectWith(next) { snapshot = next; for (const peer of peers) peer.disconnect(); },
     send(event) { const seq = ++eventSeq; for (const peer of peers) peer.send({ type: "semantic_event", event_seq: seq, event }); },
     close() { return new Promise((resolve) => server.close(resolve)); },
   };
@@ -256,10 +279,161 @@ const markState = `(() => {
 
 const GLOBE = 'lucide-globe-check', CODE = 'lucide-code-xml', UNPLUG = 'lucide-unplug', BOT = 'lucide-bot';
 
+const status = (browser, id) => browser.evaluate(`(() => {
+  const row = document.querySelector(${JSON.stringify(`[data-session-id="${id}"] .session`)});
+  if (!row) return null;
+  const icon = row.querySelector('.session-member-icon');
+  const dot = row.querySelector('.session-working-icon');
+  const rgb = value => value.match(/[\\d.]+/g)?.map(Number) ?? [];
+  const luminance = color => rgb(color).slice(0,3).reduce((sum, c, i) => {
+    const s = c / 255;
+    return sum + (s <= .04045 ? s / 12.92 : ((s+.055)/1.055)**2.4)*[.2126,.7152,.0722][i];
+  }, 0);
+  let surface = row;
+  while (surface && getComputedStyle(surface).backgroundColor === 'rgba(0, 0, 0, 0)') surface = surface.parentElement;
+  const ink = dot && getComputedStyle(dot).color;
+  const levels = dot && surface ? [luminance(ink), luminance(getComputedStyle(surface).backgroundColor)] : [0,0];
+  return { color: ink, contrast: (Math.max(...levels)+.05)/(Math.min(...levels)+.05),
+    description: row.getAttribute('aria-description'), label: dot?.getAttribute('aria-label'),
+    marks: row.querySelectorAll('.session-working-icon,.session-external-icon').length,
+    glyph: icon?.querySelector('.lucide-globe-check') !== null,
+    group: row.closest('#team-members-rate-team') !== null,
+    tooltip: icon?.title, animation: getComputedStyle(dot ?? icon).animationName,
+    stopped: !!row.querySelector('.session-interrupted-icon'), unread: !!row.querySelector('.session-unread-dot'),
+    robot: !!icon?.querySelector('.lucide-bot') };
+})()`);
+
+async function checkOverflow(host, browser, blue) {
+  const selector = '[data-team-id="rate-team"]';
+  const foldSelector = `${selector} .session-team-more`;
+  const inspect = () => browser.evaluate(`(() => {
+    const team = document.querySelector(${JSON.stringify(selector)});
+    const button = team.querySelector('.session-team-more');
+    if (!button) return null;
+    const box = el => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
+    const dot = button.querySelector('.session-working-icon');
+    return { dot: dot ? getComputedStyle(dot).color : null, animation: dot ? getComputedStyle(dot).animationName : null,
+      description: button.getAttribute('aria-description'), name: button.textContent.trim(), expanded: button.getAttribute('aria-expanded'),
+      focused: document.activeElement === button, marks: button.querySelectorAll('.session-working-icon').length,
+      rows: [...team.querySelectorAll('.session-group-tracks .session-row')].map(row => row.dataset.sessionId),
+      total: team.querySelector('.session-group-count').textContent,
+      geometry: [box(button), box(button.querySelector('svg')), box(team.querySelector('.session-team-branches')), getComputedStyle(button).paddingLeft] };
+  })()`);
+  const focus = () => browser.evaluate(`document.querySelector(${JSON.stringify(foldSelector)}).focus()`);
+  const key = async () => {
+    await browser.call("Input.dispatchKeyEvent", {type:"keyDown", key:"Enter", code:"Enter", windowsVirtualKeyCode:13, text:"\r"});
+    await browser.call("Input.dispatchKeyEvent", {type:"keyUp", key:"Enter", code:"Enter", windowsVirtualKeyCode:13});
+  };
+  const projected = (id, rev, flagged, stop = false) => host.send({ type:"turn_projection", session_id:id, projection:projection(id, rev, waiting(flagged), stop) });
+  const begin = (id, flagged) => {
+    const member = makeSnapshot().sessions.find(s => s.session_id === id);
+    host.send({type:"session_updated",session:{...member,state:"working",active_turn_id:`turn-${id}`,turns:[{...idleTurn(id),state:"working",final_answer:null,completion:null}],turn_projection:projection(id, 2, waiting(flagged))}});
+  };
+  const idle = await inspect();
+  assert(idle.rows.join() === "Member,Visible2,Visible3" && idle.name === "还有 2 个" && idle.total === "5", `preview counts only active members: ${JSON.stringify(idle)}`);
+  assert(idle.marks === 0 && !idle.description, "visible rate-limited and archived rate-limited members must not light idle overflow");
+  assert(await browser.evaluate(`!document.querySelector('[data-team-id="compact-team"] .session-team-more')`), "working team without overflow has no disclosure status");
+  assert(await browser.evaluate(`!document.querySelector('${selector} .session-group-heading .session-working-icon')`), "whole team heading has no overflow dot");
+  begin("Hidden1", false);
+  const working = await waitFor(async () => {const s=await inspect(); return s?.dot === blue && s;}, "omitted working member pulses blue");
+  assert(working.animation !== "none" && working.description === "有未显示的团队成员正在工作", "aggregate working status is localized and pulsing");
+  begin("Hidden2", true);
+  const warned = await waitFor(async () => {const s=await inspect(); return s?.dot && s.dot !== blue && s;}, "omitted rate limit wins over omitted healthy working member");
+  assert(warned.name === idle.name && warned.marks === 1 && warned.animation === working.animation && warned.description === "有未显示的团队成员正在工作，且模型接入点已限流", "one aggregate warning keeps name, pulse and names no individuals");
+  assert(JSON.stringify(idle.geometry) === JSON.stringify(warned.geometry) && JSON.stringify(idle.geometry) === JSON.stringify(working.geometry), "fold width, height, chevron, branch stroke and label inset remain stable");
+  await focus();
+  await waitFor(() => browser.evaluate(`document.querySelector('[role="tooltip"]')?.textContent.includes('有未显示的团队成员正在工作，且模型接入点已限流')`), "focus exposes aggregate warning");
+  await key();
+  const unfolded = await waitFor(async () => {const s=await inspect(); return s?.expanded === "true" && s;}, "keyboard disclosure expands");
+  assert(unfolded.name === "只显示 3 人" && unfolded.rows.length === 5 && unfolded.marks === 0 && !unfolded.description && unfolded.focused, "unfold clears dot without losing button focus or count");
+  await key();
+  const refolded = await waitFor(async () => {const s=await inspect(); return s?.expanded === "false" && s;}, "keyboard disclosure refolds");
+  assert(refolded.dot === warned.dot && refolded.focused && refolded.rows.join() === idle.rows.join(), "refold restores warning on same button and leaves hidden rows unmounted");
+  await browser.call("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"reduce"}]});
+  const staticWarning = await inspect();
+  assert(staticWarning.dot === warned.dot && staticWarning.animation === "none", "aggregated warning stays visible under reduced motion");
+  await browser.call("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion",value:"no-preference"}]});
+  projected("Hidden2", 3, false);
+  await waitFor(async () => (await inspect())?.dot === blue, "clearing warning returns to blue");
+  projected("Hidden2", 4, true);
+  await waitFor(async () => (await inspect())?.dot === warned.dot, "rate limit is visible before Stop");
+  projected("Hidden2", 5, true, true);
+  await waitFor(async () => (await inspect())?.dot === blue, "Stop clears warned member while another omitted member is working");
+  projected("Hidden1", 3, false, true);
+  await waitFor(async () => (await inspect())?.marks === 0, "only stopped omitted members leave no dot");
+  await browser.evaluate(`document.querySelector('${selector} .session-group-toggle').click()`);
+  await waitFor(async () => (await inspect()) === null, "wholly collapsed team has no disclosure status");
+  await browser.evaluate(`document.querySelector('${selector} .session-group-toggle').click()`);
+  await waitFor(async () => (await inspect())?.name === idle.name, "group reopens with unchanged omitted member count");
+  console.log("PASS folded team status: omitted active suffix only, archived exclusion, warning precedence and Stop, keyboard expand/refold, stable branch geometry and counts");
+}
+
+async function checkRateLimit(host, browser) {
+  const zh = "模型接入点已限流", en = "model endpoint is rate limited";
+  const update = (id, rev, activity, stop = false) => host.send({ type: "turn_projection", session_id: id, projection: projection(id, rev, activity, stop) });
+  const indicated = async (id, message = zh) => (await status(browser, id))?.description.includes(message);
+  const solo = await waitFor(() => status(browser, "Solo"), "standalone working row");
+  const member = await waitFor(() => status(browser, "Member"), "team working row");
+  const globe = await status(browser, "s-working");
+  const glyphColor = () => browser.evaluate(`getComputedStyle(document.querySelector('[data-session-id="s-working"] .session-external-icon')).color`);
+  const reducedMotion = (value) => browser.call("Emulation.setEmulatedMedia", { features: [{name:"prefers-reduced-motion",value}] });
+  await reducedMotion("reduce");
+  await browser.evaluate(`document.documentElement.dataset.theme="dark"`);
+  const originalGlyphColor = await glyphColor();
+  await reducedMotion("no-preference");
+  assert(!solo.group && member.group && solo.color === member.color && solo.animation !== "none", "ordinary working dot shared by standalone and team rows");
+  assert(globe.glyph && globe.marks === 1, "external glyph initially owns its slot");
+  assert((await status(browser, "Interrupted")).stopped && !(await indicated("Interrupted")), "interrupted row never warns");
+  assert((await status(browser, "s-none")).robot, "idle row keeps robot");
+  // The snapshot has only one configured endpoint. The UI sees the first 429
+  // via the typed projection, with no route-change or retry-count signal.
+  update("Solo", 2, waiting(true)); update("Member", 2, waiting(true)); update("s-working", 2, waiting(true));
+  await waitFor(async () => await indicated("Solo") && await indicated("Member") && await indicated("s-working"), "first rate-limit projection reaches all working rows");
+  for (const theme of ["dark", "light"]) {
+    await browser.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+    for (const id of ["Solo", "Member"]) {
+      const dot = await status(browser, id);
+      assert(dot.color !== solo.color && dot.contrast >= 3 && dot.animation === solo.animation && dot.marks === 1 && dot.label.includes(zh), `${theme} ${id}: one readable warning dot keeps pulse and accessible label ${JSON.stringify(dot)}`);
+    }
+  }
+  const external = await status(browser, "s-working");
+  await browser.evaluate(`document.documentElement.dataset.theme="dark"`);
+  assert(external.marks === 1 && external.glyph && external.animation === globe.animation && external.tooltip.includes(zh), "warning does not replace or recolor the external glyph");
+  await checkOverflow(host, browser, solo.color);
+  await browser.evaluate(`document.querySelector('[data-session-id="s-working"] .session').focus()`);
+  await waitFor(() => browser.evaluate(`document.querySelector('[role="tooltip"]')?.textContent?.includes(${JSON.stringify(zh)})`), "row focus exposes rate-limit tooltip even with globe");
+  await reducedMotion("reduce");
+  assert(await glyphColor() === originalGlyphColor, "warning leaves the external glyph ink unchanged");
+  const reduced = await status(browser, "Solo");
+  assert(reduced.animation === "none" && reduced.label.includes(zh) && reduced.color !== solo.color, "reduced motion keeps warning without pulse");
+  update("Solo", 3, waiting()); // healthy reroute/reset
+  update("Member", 3, {kind:"running_tools"}); // exits model activity
+  update("s-working", 3, waiting(true), true); // Stop, even with stale activity bit
+  await waitFor(async () => !(await indicated("Solo")) && !(await indicated("Member")) && !(await indicated("s-working")), "reroute, model exit and Stop clear warning");
+  assert((await status(browser, "Solo")).color === solo.color, "healthy or non-rate-limit retry uses normal working color");
+  update("Solo", 2, waiting(true)); // stale revision cannot restore the warning
+  // The ordered rename is a barrier: a stale warning paint cannot pass unnoticed
+  // merely because the next hello contains a warning for this same Agent.
+  host.send({type:"session_renamed", session_id:"Solo", display_name:"Solo before reconnect"});
+  await waitFor(() => browser.evaluate(`document.querySelector('[data-session-id="Solo"] .session-name')?.textContent.includes('before reconnect')`), "stale revision barrier commits");
+  assert(!(await indicated("Solo")), "stale revision leaves working dot blue");
+  const snapshot = makeSnapshot();
+  const row = snapshot.sessions.find(s => s.session_id === "Solo");
+  row.turn_projection = projection("Solo", 4, waiting(true));
+  host.reconnectWith(snapshot);
+  await waitFor(async () => await indicated("Solo") && await browser.evaluate(`document.querySelector('[data-session-id="Solo"] .session-name')?.textContent.trim() === "Solo"`), "reconnect snapshot restores current warning");
+  await browser.evaluate(`localStorage.setItem('timem-web-locale-v1','en'); window.dispatchEvent(new StorageEvent('storage',{key:'timem-web-locale-v1'}));`);
+  await waitFor(() => indicated("Solo", en), "English localized warning");
+  host.send({type:"session_updated", session:{...row, state:"ready", active_turn_id:null, turn_projection:null}});
+  await waitFor(async () => !(await indicated("Solo", en)) && (await status(browser, "Solo"))?.unread, "finishing away restores unread without warning");
+  console.log("PASS sidebar rate limit: first 429/sole endpoint, team and solo, contrast/pulse/reduced motion, glyph and focus, reset/Stop, reconnect snapshot, English/Chinese, idle/interrupted/unread");
+}
+
 async function main() {
   const host = await startHost();
   const browser = await startBrowser(host.url);
   try {
+    if (rateLimitMode) return await checkRateLimit(host, browser);
     const state = await waitFor(async () => { const s = await browser.evaluate(markState); return s['All listening']?.slot && s['Working listener']?.slot && s; }, "all eight rows render a mark");
     console.log(JSON.stringify(state));
     const plain = state['Nothing open'];

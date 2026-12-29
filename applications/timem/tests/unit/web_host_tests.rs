@@ -13766,7 +13766,10 @@ fn primary_core_projection_is_cached_revisioned_and_not_rewritten_by_stale_or_su
         token: token.clone(),
         stop_requested: false,
         input_admission: agent_core::TurnInputAdmission::Open,
-        activity: agent_core::TurnActivity::Running,
+        activity: agent_core::TurnActivity::WaitingModel {
+            round: 1,
+            rate_limited: true,
+        },
     });
     let finished = agent_core::TurnProjection::Finished(agent_core::FinishedTurnProjection {
         token: token.clone(),
@@ -13801,10 +13804,28 @@ fn primary_core_projection_is_cached_revisioned_and_not_rewritten_by_stale_or_su
         assert_eq!(session.state, "working");
     }
 
+    let mut row = snapshot_for(&state, TEST_PORT)
+        .sessions
+        .into_iter()
+        .find(|row| row.session_id == session_id)
+        .unwrap();
+    omit_session_turns(&mut row);
+    let encoded = serde_json::to_value(row).unwrap();
+    assert_eq!(encoded["turns_omitted"], true);
+    assert_eq!(
+        encoded["turn_projection"],
+        json!({"revision": 1, "projection": active})
+    );
+
     handle_worker_event(
         &state,
         session_id,
         CoreSessionWorkerEvent::TurnProjection(finished.clone()),
+    );
+    handle_worker_event(
+        &state,
+        session_id,
+        CoreSessionWorkerEvent::TurnProjection(active),
     );
     handle_worker_event(
         &state,
@@ -13843,6 +13864,61 @@ fn primary_core_projection_is_cached_revisioned_and_not_rewritten_by_stale_or_su
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
+}
+
+#[test]
+fn queued_warning_does_not_revive_a_host_cancelled_turn() {
+    let state = routing_test_state();
+    let session_id = "session_a";
+    let token = agent_core::TurnToken {
+        session_id: session_id.to_string(),
+        turn_id: "turn_cancel_test".to_string(),
+        epoch: 7,
+    };
+    let active = |rate_limited, stop_requested| {
+        agent_core::TurnProjection::Active(agent_core::ActiveTurnProjection {
+            reasoning: None,
+            token: token.clone(),
+            stop_requested,
+            input_admission: agent_core::TurnInputAdmission::Open,
+            activity: agent_core::TurnActivity::WaitingModel {
+                round: 1,
+                rate_limited,
+            },
+        })
+    };
+    let update = |projection| {
+        handle_worker_event(
+            &state,
+            session_id,
+            CoreSessionWorkerEvent::TurnProjection(projection),
+        )
+    };
+    update(active(false, false));
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(session_id).unwrap();
+        session.state = "ready".to_owned();
+        session.cancelling_turn_id = Some("web_turn_cancel_test".to_owned());
+    }
+    update(active(true, false));
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let row = &sessions[session_id];
+        assert_eq!(row.state, "ready");
+        assert_eq!(row.turn_projection.current().unwrap().revision, 1);
+    }
+    update(active(false, true));
+    let row = snapshot_for(&state, TEST_PORT)
+        .sessions
+        .into_iter()
+        .find(|row| row.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        row.turn_projection.current().unwrap().projection,
+        active(false, true)
+    );
+    assert_eq!(row.state, "ready");
 }
 
 fn wait_for_web_worker_event(

@@ -5065,6 +5065,14 @@ function TimemApp() {
     sessions,
     sessionGroups,
   );
+  const sidebarWorkingStatus = (session: Session) => {
+    if (!sessionVisuallyWorking(session)) return null;
+    const projection = session.turn_projection?.projection;
+    if (runtimeReady && projection?.state === "active" && projection.stop_requested) return null;
+    return runtimeReady && projection?.state === "active" && projection.stop_requested === false &&
+      projection.activity.kind === "waiting_model" && projection.activity.rate_limited === true
+      ? "rate-limited" : "working";
+  };
   const renderSessionRows = (rows: Session[]) =>
     rows.map((session) => {
                                       // Rows may sit in a team block or on their
@@ -5094,8 +5102,8 @@ function TimemApp() {
                                         pendingDeleteSessionIds.has(
                                           session.session_id,
                                         );
-                                      const visuallyWorking =
-                                        sessionVisuallyWorking(session);
+                                      const workingStatus = sidebarWorkingStatus(session);
+                                      const visuallyWorking = sessionVisuallyWorking(session);
                                       // What the mark may claim comes from the
                                       // Host's per-channel projection; the
                                       // client names no channel on its own.
@@ -5104,12 +5112,15 @@ function TimemApp() {
                                       // no channel it cannot currently vouch for.
                                       const externalMark = runtimeReady ? externalInputMark(session) : { kind: "none" as const };
                                       const externalHint = externalMarkText(externalMark, t);
+                                      const rateLimited = workingStatus === "rate-limited";
+                                      const rateLimitHint = rateLimited ? t("sessions.rateLimitedBadge") : null;
+                                      const workingHint = rateLimitHint ?? t("sessions.workingBadge");
                                       const statusIcon = visuallyWorking ? (
                                         <span
-                                          className="session-working-icon"
+                                          className={`session-working-icon${rateLimited ? " rate-limited" : ""}`}
                                           role="img"
-                                          title={t("sessions.workingBadge")}
-                                          aria-label={t("sessions.workingBadge")}
+                                          title={workingHint}
+                                          aria-label={workingHint}
                                         />
                                       ) : session.state === "interrupted" ? (
                                         <span
@@ -5214,6 +5225,7 @@ function TimemApp() {
                                                         archived ? t("teamEdit.archivedMark") : null,
                                                         roleHint,
                                                         externalHint,
+                                                        rateLimitHint,
                                                         groupHint,
                                                         idHint,
                                                         groupName !== undefined && sessionEndpointName
@@ -5222,7 +5234,7 @@ function TimemApp() {
                                                       ].filter(Boolean).join("\n")
                                                 }
                                                 data-archived={archived ? "true" : undefined}
-                                                aria-description={[groupHint, archived ? t("teamEdit.archivedMark") : null, roleHint, externalHint].filter(Boolean).join(". ")}
+                                                aria-description={[groupHint, archived ? t("teamEdit.archivedMark") : null, roleHint, externalHint, rateLimitHint].filter(Boolean).join(". ")}
                                                 aria-label={
                                                   runtimeLocked
                                                     ? t("sessions.lockedFor", { name: session.display_name })
@@ -5267,7 +5279,7 @@ function TimemApp() {
                                                 {externalHint ? (
                                                   <span
                                                     className={`session-member-icon session-external-icon ${externalMarkClass(externalMark)}`}
-                                                    title={externalHint}
+                                                    title={[externalHint, rateLimitHint].filter(Boolean).join("\n")}
                                                     data-external-mark={externalMark.kind}
                                                   >
                                                     <ExternalInputGlyph mark={externalMark} />
@@ -5438,7 +5450,20 @@ function TimemApp() {
     const shown = visibleTeamMembers(group.id, activeMembers);
     const Heading = hasMembers ? "button" : "div";
     const listId = `team-members-${group.id}`;
-    const hidden = activeMembers.length - shown.length;
+    const hidden = collapsed ? 0 : activeMembers.length - shown.length;
+    let hiddenStatus: ReturnType<typeof sidebarWorkingStatus> = null;
+    if (hidden > 0) {
+      for (let index = shown.length; index < activeMembers.length; index++) {
+        const status = sidebarWorkingStatus(activeMembers[index]);
+        if (status === "rate-limited") {
+          hiddenStatus = status;
+          break;
+        }
+        if (status === "working") hiddenStatus = status;
+      }
+    }
+    const hiddenStatusHint = hiddenStatus === "rate-limited" ? t("sessions.teamMoreRateLimited")
+      : hiddenStatus === "working" ? t("sessions.teamMoreWorking") : undefined;
     const canFold = activeMembers.length > TIMELINE_TEAM_PREVIEW_MEMBERS;
     const editing = sessionGroupEditor?.id === group.id;
     const archivedOpen = expandedArchivedTeamIds.has(group.id);
@@ -5568,7 +5593,8 @@ function TimemApp() {
                 type="button"
                 className="session-team-more"
                 aria-expanded={expanded}
-                title={expanded ? t("sessions.teamLessTitle", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : undefined}
+                aria-description={hiddenStatusHint}
+                title={expanded ? t("sessions.teamLessTitle", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : hiddenStatusHint}
                 onClick={() => setExpandedTeamIds((current) => {
                   const next = new Set(current);
                   if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
@@ -5576,6 +5602,7 @@ function TimemApp() {
                 })}
               >
                 {expanded ? <ChevronUp size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+                {hiddenStatus && <span className={`session-working-icon${hiddenStatus === "rate-limited" ? " rate-limited" : ""}`} aria-hidden="true" />}
                 {expanded ? t("sessions.teamLess", { count: TIMELINE_TEAM_PREVIEW_MEMBERS }) : t("sessions.teamMore", { count: hidden })}
               </button>
             )}

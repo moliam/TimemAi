@@ -292,7 +292,10 @@ Core topic routing is keyed by the cross-language scope tuple
 Session-level commands currently target the primary worker. A child worker
 finishing must not finish the primary chat turn. Session lifecycle state comes
 from the Core Turn projection; the Host must not derive it from worker counts,
-topic arrival order, or whichever worker event arrived last.
+topic arrival order, or whichever worker event arrived last. The session
+snapshot serializes the same bounded, versioned Core projection used for live
+delivery, even when its timeline is omitted. Stop routing discards queued non-stopping active updates so they cannot restore
+a working state during cancellation; Core still publishes Stop and terminal.
 
 Only the primary worker has a user-facing chat channel. Child-worker free talk,
 actions, and requests are rendered inside the primary Session turn. For a

@@ -11,7 +11,8 @@ It contains no presentation, transport, persistence, model execution, or Session
 - `src/commands`: UI-neutral Session requests. It currently owns the ToolGen request contract.
 - `src/projections`: authoritative UI-readable state shapes. It currently owns the Turn projection
   wire contract plus Session/Context/Worker identity, lifecycle, workspace, and aggregate activity
-  shapes. Optional active-Turn `reasoning` identifies the request effort, endpoint and manual selection revision; finished projections never carry it.
+  shapes. Optional active-Turn `reasoning` identifies the request effort, endpoint and manual selection revision; finished projections never carry it. `waiting_model.rate_limited` is a
+  Core-owned active-request fact: it is omitted when false, not endpoint catalog health.
 
 `events` is added only when real types are extracted; empty architecture placeholders are forbidden.
 

@@ -21,7 +21,10 @@ fn active_turn_projection_keeps_the_existing_wire_shape() {
         token: token(),
         stop_requested: false,
         input_admission: TurnInputAdmission::Open,
-        activity: TurnActivity::WaitingModel { round: 2 },
+        activity: TurnActivity::WaitingModel {
+            round: 2,
+            rate_limited: false,
+        },
     });
 
     assert_eq!(
@@ -34,6 +37,23 @@ fn active_turn_projection_keeps_the_existing_wire_shape() {
             "activity": {"kind": "waiting_model", "round": 2}
         })
     );
+}
+
+#[test]
+fn waiting_model_rate_limit_is_additive_and_round_trips() {
+    let normal = json!({"kind": "waiting_model", "round": 2});
+    let limited = json!({"kind": "waiting_model", "round": 2, "rate_limited": true});
+    for (encoded, expected) in [(normal, false), (limited, true)] {
+        let activity: TurnActivity = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(
+            activity,
+            TurnActivity::WaitingModel {
+                round: 2,
+                rate_limited: expected
+            }
+        );
+        assert_eq!(serde_json::to_value(activity).unwrap(), encoded);
+    }
 }
 
 #[test]

@@ -2069,3 +2069,8 @@ process crashes.
 - Core：`rate_limited_failover_consumes_a_newer_host_route_first` 与 `rate_limited_retry_filters_unchanged_and_cooled_routes` 覆盖最新顺序、已耗尽接入点、无变化与冷却项。
 - Session：`model_route_commit_coalesces_and_rejection_preserves_latest_snapshot` 验证活跃请求期间合并多个版本、拒绝保存不发布、Worker 停止后拒绝投递。
 - Host：`model_endpoint_apply_persistence_failure_never_publishes_the_candidate` 验证原子替换失败时内存、落盘与 Worker 的原有绑定；旁路回环脚本见 `applications/timem/tests/model_route_retry_loopback.mjs`，使用实际交付二进制、新用户空间和模拟模型服务验证真实 WebSocket 命令。运行方式见脚本头部。
+
+## 活跃轮的模型请求限流投影
+
+- `projection_contract_tests` 验证 `waiting_model.rate_limited` 缺省为 false，只有 true 上线；旧客户端、独立 Agent 和团队成员共用原有 Turn token 与 revision。
+- `model_route_retry_loopback.mjs` 的 `projection-*` 用例验证真实 Host 的首次限流、同一接入点重试期间保持、重复限流不增版本、非限流响应清除、切换实际接入点时清除、Stop 与重连。`projection-team` 可以接收同一 Host 上的独立浏览器观察器；它不替代后端断言。

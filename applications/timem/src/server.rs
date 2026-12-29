@@ -1136,14 +1136,6 @@ struct WebSession {
     /// This is routing metadata, not live working state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_turn_id: Option<String>,
-    /// Turns the Host already projects terminal while their Core worker has
-    /// not finished yet (a cancelled turn whose model request ignores the
-    /// cancel signal). A late `TurnFinished` must close the retired Turn, not
-    /// the fresh Turn started after it, and Core's event carries no turn id,
-    /// so the Host keeps this bounded FIFO to attribute those late events.
-    /// Host-only routing metadata: never projected, never persisted, popped
-    /// when its `TurnFinished` arrives, and evicted oldest-first on overflow.
-    #[serde(skip)]
     /// Latest complete Core-owned lifecycle projection. Pod caches and delivers
     /// this value but never reconstructs it from worker or topic events.
     turn_projection: TurnProjectionCache,
@@ -25336,10 +25328,18 @@ fn handle_scoped_worker_event(
             }
             let applied = state.sessions.lock().ok().and_then(|mut sessions| {
                 let session = sessions.get_mut(session_id)?;
+                // An active update can already be queued when the Host accepts
+                // Stop. Do not let it restore working state while Core unwinds;
+                // still deliver Core's own stop and terminal projections.
+                let cancelling = session.cancelling_turn_id.is_some();
+                if cancelling && matches!(&projection, TurnProjection::Active(active) if !active.stop_requested) {
+                    return None;
+                }
                 match session.turn_projection.apply(projection) {
                     ProjectionApplyResult::Applied { .. } => {
                         let versioned = session.turn_projection.current()?;
                         session.state = match &versioned.projection {
+                            TurnProjection::Active(active) if active.stop_requested && cancelling => "ready",
                             TurnProjection::Active(_) => "working",
                             TurnProjection::Finished(finished) => {
                                 match &finished.outcome {

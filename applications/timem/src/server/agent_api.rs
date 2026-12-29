@@ -1539,7 +1539,7 @@ fn activity_of(projection: Option<TurnProjection>) -> Value {
     match projection {
         Some(TurnProjection::Active(active)) => match active.activity {
             TurnActivity::Running => json!("running"),
-            TurnActivity::WaitingModel { round } => json!({ "waiting_model": round }),
+            TurnActivity::WaitingModel { round, .. } => json!({ "waiting_model": round }),
             TurnActivity::WaitingUser => json!("waiting_user"),
             TurnActivity::RunningTools => json!("running_tools"),
         },

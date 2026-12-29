@@ -45,12 +45,34 @@ impl TurnProjectionState {
         reasoning: Option<timem_ui_contract::projections::TurnReasoning>,
     ) -> Option<TurnProjection> {
         let active = self.active.as_mut()?;
-        let activity = TurnActivity::WaitingModel { round };
+        let activity = TurnActivity::WaitingModel {
+            round,
+            rate_limited: false,
+        };
         if active.activity == activity && active.reasoning == reasoning {
             return None;
         }
         active.activity = activity;
         active.reasoning = reasoning;
+        Some(TurnProjection::Active(active.clone()))
+    }
+
+    pub(crate) fn set_model_rate_limited(&mut self, rate_limited: bool) -> Option<TurnProjection> {
+        let active = self.active.as_mut()?;
+        if active.stop_requested {
+            return None;
+        }
+        let TurnActivity::WaitingModel {
+            rate_limited: current,
+            ..
+        } = &mut active.activity
+        else {
+            return None;
+        };
+        if *current == rate_limited {
+            return None;
+        }
+        *current = rate_limited;
         Some(TurnProjection::Active(active.clone()))
     }
 
@@ -69,6 +91,9 @@ impl TurnProjectionState {
             return None;
         }
         active.stop_requested = true;
+        if let TurnActivity::WaitingModel { rate_limited, .. } = &mut active.activity {
+            *rate_limited = false;
+        }
         Some(TurnProjection::Active(active.clone()))
     }
 
@@ -101,10 +126,38 @@ mod tests {
         assert!(matches!(started, TurnProjection::Active(_)));
         assert!(state.finish(TurnProjectionOutcome::Cancelled).is_some());
         assert!(state
-            .set_activity(TurnActivity::WaitingModel { round: 2 })
+            .set_activity(TurnActivity::WaitingModel {
+                round: 2,
+                rate_limited: false
+            })
             .is_none());
         assert!(state.request_stop().is_none());
         assert!(state.finish(TurnProjectionOutcome::Completed).is_none());
+    }
+
+    #[test]
+    fn stopped_or_finished_turn_cannot_accept_a_late_rate_limit() {
+        let token = allocate_turn_token("session", 1);
+        let (mut state, _) = TurnProjectionState::start(token.clone());
+        assert!(state.set_model_rate_limited(true).is_none());
+        state.waiting_model(1, None).unwrap();
+        assert!(state.set_model_rate_limited(true).is_some());
+        assert!(state.set_model_rate_limited(true).is_none());
+        let Some(TurnProjection::Active(stopped)) = state.request_stop() else {
+            panic!("expected a stop projection");
+        };
+        assert_eq!(stopped.token, token);
+        assert!(stopped.stop_requested);
+        assert_eq!(
+            stopped.activity,
+            TurnActivity::WaitingModel {
+                round: 1,
+                rate_limited: false
+            }
+        );
+        assert!(state.set_model_rate_limited(true).is_none());
+        state.finish(TurnProjectionOutcome::Cancelled).unwrap();
+        assert!(state.set_model_rate_limited(true).is_none());
     }
 
     #[test]

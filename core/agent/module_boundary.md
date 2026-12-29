@@ -57,7 +57,11 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   browser, Swift, React, transport, or layout assumptions. All hosts must obtain
   lifecycle truth from this contract. A host may cache or repackage the
   projection, but cannot derive a competing lifecycle from topic order, worker
-  counts, or local command state.
+  counts, or local command state. A formal-request quota rejection sets the
+  waiting-model rate-limit flag for that Turn; it stays set across backoff and
+  an unanswered retry on the same endpoint. Success, a non-quota response,
+  dispatch on a new route, or Stop clears it. Repeated identical failures
+  produce no new projection; finished Turns have no active-request state.
 - A stable host-adapter surface for both deployment shapes: a simple synchronous
   host may call Core and render the projection directly; an asynchronous,
   reconnectable, or remote UI may place a reconnectable Bridge in front of
