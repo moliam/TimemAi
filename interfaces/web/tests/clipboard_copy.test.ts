@@ -33,10 +33,11 @@ function fallbackEnvironment(execResult = true) {
   setGlobal("document", {
     createElement: vi.fn(() => textarea),
     body: { appendChild, removeChild },
+    querySelector: vi.fn(() => null),
     execCommand,
   });
   setGlobal("window", { getSelection: vi.fn(() => ({ removeAllRanges })) });
-  return { textarea, appendChild, removeChild, execCommand, removeAllRanges };
+  return { textarea, appendChild, removeChild, querySelector: (globalThis.document as unknown as { querySelector: ReturnType<typeof vi.fn> }).querySelector, execCommand, removeAllRanges };
 }
 
 describe("copyTextToClipboard", () => {
@@ -61,12 +62,35 @@ describe("copyTextToClipboard", () => {
     expect(fallback.textarea.value).toBe("fallback text");
     expect(fallback.textarea.setAttribute).toHaveBeenCalledWith("readonly", "true");
     expect(fallback.textarea.style).toMatchObject({ position: "fixed", left: "-9999px", top: "0" });
+    expect(fallback.querySelector).toHaveBeenCalledWith("dialog[open]:modal");
     expect(fallback.appendChild).toHaveBeenCalledWith(fallback.textarea);
     expect(fallback.textarea.focus).toHaveBeenCalledOnce();
     expect(fallback.textarea.select).toHaveBeenCalledOnce();
     expect(fallback.execCommand).toHaveBeenCalledWith("copy");
     expect(fallback.removeChild).toHaveBeenCalledWith(fallback.textarea);
     expect(fallback.removeAllRanges).toHaveBeenCalledOnce();
+  });
+
+  it("mounts the fallback textarea inside an open modal dialog, not the inert body", async () => {
+    // While <dialog>.showModal() is open, nodes outside the dialog are inert: a
+    // fallback appended to <body> can take neither focus nor a selection.
+    const modal = { appendChild: vi.fn(), removeChild: vi.fn() };
+    const body = { appendChild: vi.fn(), removeChild: vi.fn() };
+    const textarea = { value: "", style: {}, setAttribute: vi.fn(), focus: vi.fn(), select: vi.fn() };
+    setGlobal("navigator", {});
+    setGlobal("document", {
+      createElement: vi.fn(() => textarea),
+      body,
+      querySelector: vi.fn((selector: string) => selector === "dialog[open]:modal" ? modal : null),
+      execCommand: vi.fn(() => true),
+    });
+    setGlobal("window", { getSelection: vi.fn(() => ({ removeAllRanges: vi.fn() })) });
+
+    await copyTextToClipboard("in modal");
+
+    expect(modal.appendChild).toHaveBeenCalledWith(textarea);
+    expect(body.appendChild).not.toHaveBeenCalled();
+    expect(modal.removeChild).toHaveBeenCalledWith(textarea);
   });
 
   it("rejects failed fallback copies but still cleans up", async () => {

@@ -169,7 +169,7 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
       const match = external.exec(pathname);
       if (match && match[1] === SESSION) {
         if (request.method === "GET") { state.gets += 1; return json(response, 200, projectionFor(state.settings, state)); }
-        if (request.method === "POST" && state.authMode === "webui_token") return json(response, 200, { token: "mock_copy_token", advertised_origin: "https://agent.example.test" });
+        if (request.method === "POST" && state.authMode === "webui_token") return json(response, 200, { token: "mock_copy_token", advertised_origin: "advertisedOrigin" in state ? state.advertisedOrigin : "https://agent.example.test" });
         if (request.method === "PUT") {
           const body = JSON.parse(await readBody(request));
           state.puts.push(body);
@@ -664,6 +664,29 @@ async function main() {
       return { value, visible: document.querySelector(".external-access-connection").textContent };
     })()`);
     assert(remoteCopy.value.includes("https://agent.example.test/api/agent/v1") && remoteCopy.value.includes("Authorization: Bearer mock_copy_token") && !remoteCopy.visible.includes("mock_copy_token"), "explicit remote copy includes real export credential and advertised URL without displaying token");
+
+    // The Host's advertised_origin is an authoritative fact. When the Host publishes
+    // no remote address (null, or a loopback origin), the panel says exactly that and
+    // never touches the clipboard: no clipboard API call, no execCommand fallback.
+    for (const [label, advertisedOrigin] of [["null", null], ["loopback", "http://127.0.0.1:8080"]]) {
+      host.state.advertisedOrigin = advertisedOrigin;
+      const noRemote = await browser.evaluate(`(async () => {
+        const calls = { writeText: 0, execCommand: 0 };
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async () => { calls.writeText += 1; } } });
+        const originalExec = document.execCommand.bind(document);
+        document.execCommand = (...args) => { calls.execCommand += 1; return originalExec(...args); };
+        const connection = document.querySelector(".external-access-connection");
+        connection.querySelector("button").click();
+        for (let n = 0; !connection.querySelector('[role="alert"]') && n < 100; n++) await new Promise(r => setTimeout(r, 20));
+        const alert = connection.querySelector('[role="alert"]')?.textContent ?? "";
+        document.execCommand = originalExec;
+        return { calls, alert, status: connection.querySelector('[role="status"]')?.textContent ?? null };
+      })()`);
+      assert(noRemote.calls.writeText === 0 && noRemote.calls.execCommand === 0, `no remote address (${label}): clipboard must not be touched: ${JSON.stringify(noRemote)}`);
+      assert(noRemote.alert.includes("--public-host") && !noRemote.alert.includes("未能复制") && noRemote.status === null, `no remote address (${label}) reports the Host fact and the next step: ${JSON.stringify(noRemote)}`);
+      assert(!noRemote.alert.includes("mock_copy_token"), "no remote address alert never carries the token");
+    }
+    host.state.advertisedOrigin = undefined; delete host.state.advertisedOrigin;
 
     // 4. Feishu tab: no user names; App ID unique match selects; ambiguous asks to choose; unknown says configure first.
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);

@@ -87,7 +87,11 @@ export const zh = {
     connectionLegacy: "POST 返回 202 后，用返回的 request_id 查询；最终答复在 final_answer 中。",
     connectionCopy: "复制连接信息",
     connectionCopyCredential: "复制连接信息（含 token）",
-    connectionExportFailed: "未能复制。请通过可访问的远程 Host 地址打开 WebUI 后重试，并确认浏览器允许复制。",
+    connectionExportUnavailable: "Host 未提供可用的连接信息，请刷新面板后重试。",
+    connectionExportNoRemote: "Host 没有可用的远程地址。请用 --public-host <主机名或IP> 启动 Host 后重试。",
+    connectionInsecureContext: "当前通过 http 局域网地址打开，浏览器可能限制复制；若复制失败，请通过 localhost / https 打开 WebUI 后重试。",
+
+    connectionExportFailed: "复制失败。下方示例不含 token，不能替代含 token 的连接包；请重试，或通过 localhost / https 打开 WebUI 后再复制。",
     connectionCopied: "已复制",
     connectionCopyFailed: "复制失败，请手动选中内容复制",
     feishuOff: "不连接飞书",

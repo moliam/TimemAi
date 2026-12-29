@@ -90,7 +90,11 @@ export const en: Strings = {
     connectionLegacy: "After POST returns 202, use its request_id to check the result. The final reply is in final_answer.",
     connectionCopy: "Copy connection details",
     connectionCopyCredential: "Copy connection details with token",
-    connectionExportFailed: "Could not copy. Open WebUI at a reachable remote Host address and verify browser clipboard permissions, then retry.",
+    connectionExportUnavailable: "The Host did not provide usable connection details. Refresh this panel and retry.",
+    connectionExportNoRemote: "The Host has no reachable remote address. Start the Host with --public-host <hostname or IP> and retry.",
+    connectionInsecureContext: "This page was opened over a plain http LAN address; the browser may block copying. If copying fails, open WebUI at localhost / over https and retry.",
+
+    connectionExportFailed: "Could not copy. The example below carries no token and does not replace the token-bearing package; retry, or open WebUI at localhost / over https and copy again.",
     connectionCopied: "Copied",
     connectionCopyFailed: "Copy failed; select the text to copy it manually",
     feishuOff: "Do not connect Feishu",

@@ -42,13 +42,18 @@ export async function copyTextToClipboard(text: string) {
     textarea.style.position = "fixed";
     textarea.style.left = "-9999px";
     textarea.style.top = "0";
-    document.body.appendChild(textarea);
+    // While a native modal <dialog> is open, everything outside it is inert:
+    // a fallback mounted on <body> cannot take focus or a selection, so the
+    // deprecated copy command has nothing to copy. Mount inside the open modal
+    // when there is one; otherwise the document body as before.
+    const mount = document.querySelector<HTMLElement>("dialog[open]:modal") ?? document.body;
+    mount.appendChild(textarea);
     textarea.focus();
     textarea.select();
     try {
       if (!document.execCommand("copy")) throw new Error("execCommand copy failed");
     } finally {
-      document.body.removeChild(textarea);
+      mount.removeChild(textarea);
       window.getSelection()?.removeAllRanges();
     }
   }

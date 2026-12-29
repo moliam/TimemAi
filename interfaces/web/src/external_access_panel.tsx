@@ -153,6 +153,7 @@ export function ExternalAccessPanel(props: Props) {
       </button>
     </header>
     {loadError && <p className="external-access-error" role="alert">{t(loadError)}</p>}
+    {!window.isSecureContext && <p className="external-access-notice" role="note">{t("externalAccess.connectionInsecureContext")}</p>}
     {error && <p className="external-access-error" role="alert">{t(error)}</p>}
     {notice && <p className="external-access-notice" role="status">{t(notice, noticeParam)}</p>}
     {projection && draft && <>
@@ -212,7 +213,7 @@ function GeneralConnection({ details }: { details: NonNullable<ReturnType<typeof
   const auth = t(details.auth_mode === "loopback" ? "externalAccess.connectionLocal" : "externalAccess.connectionRemote");
   const loopbackPage = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/.test(window.location.hostname);
   const remote = details.auth_mode === "webui_token";
-  const [exportStatus, setExportStatus] = useState<"idle" | "pending" | "done" | "failed">("idle");
+  const [exportStatus, setExportStatus] = useState<"idle" | "pending" | "done" | "unavailable" | "no-remote" | "failed">("idle");
   const remoteHint = remote && loopbackPage ? t("externalAccess.connectionRemoteAddress") : "";
   const prompt = JSON.stringify({ text: t("externalAccess.connectionQuestion") });
   const exampleFor = (requests: string, token?: string) => {
@@ -227,17 +228,31 @@ function GeneralConnection({ details }: { details: NonNullable<ReturnType<typeof
   const copy = useTimedClipboardCopy(packageFor(details.base, details.requests), {
     idle: t("externalAccess.connectionCopy"), copied: t("externalAccess.connectionCopied"), failed: t("externalAccess.connectionCopyFailed"),
   });
+  // The Host's `advertised_origin` is an authoritative fact: null or a loopback
+  // origin means this Host publishes no remote address. That is reported as
+  // such and never disguised as a clipboard failure, and the clipboard is not
+  // touched at all in that case.
   async function copyRemote() {
     setExportStatus("pending");
+    let token: string;
+    let base: string;
     try {
       const response = await fetch(`/api/external-access/${encodeURIComponent(details.agent_id)}`, { method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw new Error();
-      const data = await response.json() as { token?: string; advertised_origin?: string };
-      if (!data.token || !/^[A-Za-z0-9_-]+$/.test(data.token)) throw new Error();
-      const origin = new URL(loopbackPage ? data.advertised_origin ?? "" : window.location.origin);
-      if (!/^https?:$/.test(origin.protocol) || /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/.test(origin.hostname)) throw new Error();
-      const base = new URL("/api/agent/v1", origin).href;
-      await copyTextToClipboard(packageFor(base, `${base}/sessions/${encodeURIComponent(details.agent_id)}/requests`, data.token));
+      if (!response.ok) { setExportStatus("unavailable"); return; }
+      const data = await response.json() as { token?: string; advertised_origin?: string | null };
+      if (!data.token || !/^[A-Za-z0-9_-]+$/.test(data.token)) { setExportStatus("unavailable"); return; }
+      token = data.token;
+      const advertised = loopbackPage ? data.advertised_origin : window.location.origin;
+      let origin: URL | null = null;
+      try { origin = advertised ? new URL(advertised) : null; } catch { origin = null; }
+      if (!origin || !/^https?:$/.test(origin.protocol) || /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/.test(origin.hostname)) {
+        setExportStatus("no-remote");
+        return;
+      }
+      base = new URL("/api/agent/v1", origin).href;
+    } catch { setExportStatus("unavailable"); return; }
+    try {
+      await copyTextToClipboard(packageFor(base, `${base}/sessions/${encodeURIComponent(details.agent_id)}/requests`, token));
       setExportStatus("done");
     } catch { setExportStatus("failed"); }
   }
@@ -250,6 +265,8 @@ function GeneralConnection({ details }: { details: NonNullable<ReturnType<typeof
     <p>{tips}</p>
     {remote ? <><button type="button" className="secondary" disabled={exportStatus === "pending"} onClick={copyRemote}>{t("externalAccess.connectionCopyCredential")}</button>
       {exportStatus === "done" && <p role="status">{t("externalAccess.connectionCopied")}</p>}
+      {exportStatus === "unavailable" && <p role="alert">{t("externalAccess.connectionExportUnavailable")}</p>}
+      {exportStatus === "no-remote" && <p role="alert">{t("externalAccess.connectionExportNoRemote")}</p>}
       {exportStatus === "failed" && <p role="alert">{t("externalAccess.connectionExportFailed")}</p>}</>
       : <button type="button" className="secondary" onClick={copy.copy}>{copy.copyLabel}</button>}
   </section>;
