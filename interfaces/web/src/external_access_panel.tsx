@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { LoaderCircle, MessageSquareText, RefreshCw, X } from "lucide-react";
 import { useT, type StringKey, type TParams } from "./i18n";
 import { copyTextToClipboard, useTimedClipboardCopy } from "./clipboard_copy";
-import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, savedScopes, scopeChanges, draftHasGroup, groupSelected, groupSaveMessageKey, listFeishuGroups, groupListMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope, type FeishuGroup, type ScopeDrafts } from "./external_access";
+import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, savedScopes, scopeChanges, groupSelected, groupSaveMessageKey, listFeishuGroups, groupListMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope, type FeishuGroup, type ScopeDrafts } from "./external_access";
 import "./external_access_panel.css";
 export type { ExternalAccessProfile, ExternalAccessProjection, ExternalAccessSettings } from "./external_access";
 

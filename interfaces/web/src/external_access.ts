@@ -262,7 +262,7 @@ export function scopeChanges(drafts: ScopeDrafts, projection: ExternalAccessProj
 export function groupSelected(scope: FeishuScope): boolean {
   return scope.mode === "private_and_group" && typeof scope.chat_id === "string" && scope.chat_id.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(scope.chat_id);
 }
-/** Whether the draft asks for any group scope at all (to show the risk block). */
+
 /** Whether the draft asks for any group scope at all (to show the risk block). */
 export function draftHasGroup(drafts: ScopeDrafts): boolean {
   return Object.values(drafts).some(({ scope }) => scope.mode === "private_and_group");
