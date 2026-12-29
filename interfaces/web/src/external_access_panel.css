@@ -68,6 +68,35 @@
 .external-access-binding.removed > .external-access-option { opacity: .6; }
 .external-access-binding-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--management-muted); text-align: right; min-width: 0; overflow-wrap: anywhere; }
 .external-access-binding-state .external-access-warning { font-size: 12px; max-width: 220px; }
+/* Binding scope (who may trigger this binding): a quiet label on the name
+   block, the control under the row across both columns, and the on-demand
+   group picker + audience confirmation that belong to the same binding. */
+.external-access-scope-label { display: block; font-size: 11.5px; color: var(--management-muted); }
+.external-access-scope { grid-column: 1 / -1; display: grid; gap: 6px; margin: 0 0 4px 25px; padding: 8px 10px; border-left: 2px solid var(--management-accent-border); border-radius: 0 8px 8px 0; background: var(--management-panel-soft); min-width: 0; }
+.external-access-scope > .external-access-scope-label { font-size: 12px; font-weight: 650; color: var(--management-text); }
+.external-access-scope-radios { display: flex; flex-wrap: wrap; gap: 6px; }
+.external-access-scope-radios .external-access-option { flex: 1 1 160px; padding: 6px 9px; }
+.external-access-group-picker { display: grid; gap: 6px; min-width: 0; }
+.external-access-group-picker-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.external-access-group-picker-row > button { min-height: 28px; padding: 3px 10px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-accent); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.external-access-group-picker-row > button:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-card-hover); }
+.external-access-group-picker-row > button:disabled { opacity: .55; cursor: default; }
+.external-access-group-selected { display: inline-grid; gap: 1px; min-width: 0; padding: 4px 10px; border-radius: 999px; background: var(--management-accent-surface); color: var(--management-text); font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.external-access-group-selected small { color: var(--management-muted); font-size: 11px; font-weight: 400; }
+.external-access-group-list { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--management-border); border-radius: 8px; background: var(--management-card); }
+.external-access-group-items { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 240px; overflow: auto; }
+.external-access-group-items .external-access-option { padding: 6px 9px; }
+.external-access-group-list > button { justify-self: start; min-height: 28px; padding: 3px 10px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-text); font: inherit; font-size: 12px; cursor: pointer; }
+.external-access-group-list > button:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-card-hover); }
+.external-access-group-risk { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--management-accent-border); border-radius: 8px; background: var(--management-card); font-size: 12px; color: var(--management-text); }
+.external-access-group-risk-title { margin: 0; font-size: 12px; font-weight: 650; }
+.external-access-group-risk p { margin: 0; }
+.external-access-group-risk .external-access-option { background: transparent; border-color: transparent; padding: 4px 0; }
+@media (max-width: 480px) {
+  .external-access-scope { margin-left: 0; }
+  .external-access-binding { grid-template-columns: minmax(0, 1fr); }
+  .external-access-binding-state { justify-self: start; text-align: left; }
+}
 .external-access-appid-row { display: flex; gap: 8px; align-items: stretch; }
 .external-access-appid-row input { flex: 1; min-width: 0; }
 .external-access-appid .external-access-hint { margin-bottom: 2px; }

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { CheckCircle2, LoaderCircle, X, XCircle } from "lucide-react";
 import { useT } from "./i18n";
+import { bindingScope, wireScope, type ExternalAccessBinding, type FeishuScope } from "./external_access";
 import "./external_access_panel.css";
 
 type ExternalAccessRecoveryItem = {
@@ -19,6 +20,10 @@ type ExternalAccessRecoveryItem = {
   owner?: string | null;
   /** The local profile could not be verified now; the row cannot be started. */
   unavailable?: boolean;
+  /** Who this binding accepts requests from, as the Host projects it; a
+   * combined row must be confirmed with exactly this scope (Start sends it
+   * back wire-shaped, never a browser-chosen group). */
+  scope?: FeishuScope | null;
 };
 
 /** One key per binding: an Agent with two saved bots has two rows. */
@@ -126,7 +131,11 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
       const update = (result: ExternalAccessRecoveryResult) => setResults(prev => ({ ...prev, [key]: result }));
       update({ status: "sending" });
       try {
-        const { ok, data } = await post({ session_id, profile, ticket, mem_epoch });
+        // A combined row is confirmed for the scope the list showed; the Host
+        // refuses a stale or omitted scope (409) rather than connecting a
+        // group the user never saw. Private rows send exactly what they did.
+        const scope = item.scope && item.scope.mode === "private_and_group" ? { feishu_scope: wireScope(item.scope) } : {};
+        const { ok, data } = await post({ session_id, profile, ticket, mem_epoch, ...scope });
         if (ok && data?.feishu_running === true) update({ status: "restored" });
         else if (!ok && typeof data?.error === "string" && /^(feishu_|external_access_|session_not_found$|unauthorized$)/.test(data.error)) {
           update({ status: "failed", error: data.error });
@@ -202,6 +211,9 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
                     )}
                     {item.app_id && item.app_id !== item.profile && (
                       <small className="external-access-recovery-profile">{t("externalAccess.recoveryAppId", { appId: item.app_id })}</small>
+                    )}
+                    {item.feishu && item.scope?.mode === "private_and_group" && (
+                      <small className="external-access-recovery-scope" data-testid="recovery-scope">{t("externalAccess.feishuScopeGroupTag", { name: item.scope.group_name ?? item.scope.chat_id })}</small>
                     )}
                     {item.feishu && <small className="external-access-recovery-owner">{item.unavailable ? t("externalAccess.recoveryOwnerUnverified") : t("externalAccess.recoveryOwner", { owner: item.owner ?? "" })}</small>}
                   </span>

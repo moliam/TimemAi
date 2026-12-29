@@ -157,3 +157,49 @@ describe("shareable connection details", () => {
     expect(generalConnection(projection({ ...metadata, api_available: true, scoped: false, auth_mode: "loopback" }), origin)?.scoped).toBe(false);
   });
 });
+
+// ---- Feishu group scope (private only ↔ private + one confirmed group) ----
+import { bindingScope, draftHasGroup, groupListMessageKey, groupSaveMessageKey, isGroupListFailure, savedScopes, sameScope, scopeChanges, wireScope, type ExternalAccessBinding } from "../src/external_access";
+
+const binding = (profile: string, scope?: ExternalAccessBinding["scope"], running = false): ExternalAccessBinding => ({ profile, running, scope });
+const scoped = (bindings: ExternalAccessBinding[], supported = true): ExternalAccessProjection => projection({ feishu_bindings: bindings, feishu_scopes_supported: supported });
+
+describe("feishu scope wire helpers", () => {
+  it("a binding without scope is private only, and the wire never carries the display name", () => {
+    expect(bindingScope(binding("a"))).toEqual({ mode: "private_only" });
+    expect(wireScope({ mode: "private_and_group", chat_id: "oc_1", group_name: "Ops" })).toEqual({ mode: "private_and_group", chat_id: "oc_1" });
+    expect(savedScopes(scoped([binding("a"), binding("b", { mode: "private_and_group", chat_id: "oc_1", group_name: "Ops" })])))
+      .toEqual([{ profile: "a", scope: { mode: "private_only" } }, { profile: "b", scope: { mode: "private_and_group", chat_id: "oc_1" } }]);
+  });
+  it("scope equality ignores the display name", () => {
+    expect(sameScope({ mode: "private_and_group", chat_id: "oc_1", group_name: "A" }, { mode: "private_and_group", chat_id: "oc_1", group_name: "B" })).toBe(true);
+    expect(sameScope({ mode: "private_and_group", chat_id: "oc_1" }, { mode: "private_and_group", chat_id: "oc_2" })).toBe(false);
+    expect(sameScope(undefined, { mode: "private_only" })).toBe(true);
+  });
+  it("only changed scopes are sent; a group broadening or change needs the confirmation, narrowing never does", () => {
+    const p = scoped([binding("a", { mode: "private_only" }, true), binding("b", { mode: "private_and_group", chat_id: "oc_1", group_name: "Old" }, true)]);
+    expect(scopeChanges({}, p)).toEqual({ changes: [], blocked: false });
+    // unchanged saved scopes are not a change
+    expect(scopeChanges({ a: { scope: { mode: "private_only" }, confirmed: false }, b: { scope: { mode: "private_and_group", chat_id: "oc_1" }, confirmed: false } }, p)).toEqual({ changes: [], blocked: false });
+    // narrowing a running group binding: sent without confirmation
+    expect(scopeChanges({ b: { scope: { mode: "private_only" }, confirmed: false } }, p)).toEqual({ changes: [{ profile: "b", scope: { mode: "private_only" } }], blocked: false });
+    // broadening without confirmation blocks; with confirmation carries confirm_group and no name
+    expect(scopeChanges({ a: { scope: { mode: "private_and_group", chat_id: "oc_9", group_name: "New" }, confirmed: false } }, p)).toEqual({ changes: [], blocked: true });
+    expect(scopeChanges({ a: { scope: { mode: "private_and_group", chat_id: "oc_9", group_name: "New" }, confirmed: true } }, p)).toEqual({ changes: [{ profile: "a", scope: { mode: "private_and_group", chat_id: "oc_9" }, confirm_group: true }], blocked: false });
+    // group A → B on a running binding is a change needing a fresh confirmation
+    expect(scopeChanges({ b: { scope: { mode: "private_and_group", chat_id: "oc_2" }, confirmed: false } }, p).blocked).toBe(true);
+    expect(scopeChanges({ b: { scope: { mode: "private_and_group", chat_id: "oc_2" }, confirmed: true } }, p).changes[0]).toEqual({ profile: "b", scope: { mode: "private_and_group", chat_id: "oc_2" }, confirm_group: true });
+    expect(draftHasGroup({ b: { scope: { mode: "private_and_group", chat_id: "oc_2" }, confirmed: true } })).toBe(true);
+  });
+  it("maps the stable group-flow codes to their recovery copy", () => {
+    for (const code of ["feishu_profile_not_authenticated", "feishu_profile_mismatch", "feishu_cli_unavailable", "feishu_group_list_unavailable", "feishu_bot_not_in_group", "feishu_group_invalid"]) expect(isGroupListFailure(code)).toBe(true);
+    expect(isGroupListFailure("feishu_gateway_limit")).toBe(false);
+    expect(groupListMessageKey("feishu_bot_not_in_group")).toBe("externalAccess.feishuGroupBotNotInGroup");
+    expect(groupListMessageKey("network")).toBe("externalAccess.feishuGroupListFailed");
+    expect(groupSaveMessageKey("feishu_group_confirm_required")).toBe("externalAccess.feishuGroupConfirmRequired");
+    expect(groupSaveMessageKey("feishu_bindings_invalid")).toBeNull();
+    for (const key of ["externalAccess.feishuScopePrivate", "externalAccess.feishuScopePrivateGroup", "externalAccess.feishuGroupRiskConfirm", "externalAccess.feishuGroupRisk"]) {
+      expect(() => t(key as never)).not.toThrow();
+    }
+  });
+});
