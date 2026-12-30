@@ -342,6 +342,17 @@ describe("stream retention split", () => {
 });
 
 describe("logical tool handoff", () => {
+  it("folds only terminal waits without advancing ordinary calls", () => {
+    const ordinary = activity("run_bash", "completed");
+    for (const status of ["completed", "failed", "timeout", "error", "cancelled", "cancelled_by_user"]) {
+      const wait = activity("wait_event", status);
+      expect([...streamToolHandoffIds([ordinary, wait, activity("vendor.wait_event", status)])]).toEqual([wait.id]);
+    }
+    for (const status of ["running", "background_running", "", "start", "unknown"]) {
+      expect(streamToolHandoffIds([activity("wait_event", status)]).size).toBe(0);
+    }
+  });
+
   it("waits for a later execution, retaining parallel finishes and running jobs", () => {
     const a = { ...activity("a", "failed"), execution_order: 1, settled_order: 2 };
     const b = { ...activity("b", "completed"), execution_order: 3, settled_order: 4 };

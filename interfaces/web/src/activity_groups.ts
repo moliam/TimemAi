@@ -242,7 +242,8 @@ export function coalesceFreeTalkItems<T extends { activity: Activity | null }>(
  * 比较 A.settled < B.execution，不是工具数组索引或完成先后：并行 A/B 开始后
  * A 才结束，不表示 B 是新时序。不可用墙钟猜测，同毫秒事件和恢复快照均可能出现。
  * O(n), bounded by the current turn. A finish after a parallel start does not
- * qualify; it waits for another logical step. Missing history fails closed.
+ * qualify; it waits for another logical step. A terminal wait is itself a
+ * handoff for that row only. It must not advance the clock for other tools.
  */
 export function streamToolHandoffIds(activities: Activity[]): Set<string> {
   let latestExecution = -1;
@@ -252,6 +253,7 @@ export function streamToolHandoffIds(activities: Activity[]): Set<string> {
   }
   return new Set(activities.filter(activity => activity.tone === "action" &&
     !isToolActivityRunning(activity.tool_status || TOOL_STATUS_RUNNING) &&
-    activity.settled_order !== undefined && activity.settled_order < latestExecution
+    ((activity.tool_name === "wait_event" && (activity.tool_status === "completed" || isToolActivityFailed(activity.tool_status ?? ""))) ||
+      (activity.settled_order !== undefined && activity.settled_order < latestExecution))
   ).map(activity => activity.id));
 }

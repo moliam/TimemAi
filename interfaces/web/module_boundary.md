@@ -647,6 +647,10 @@ priority over the generic action. Ordinary, retained and restored rows share
 that plain-text summary and an independently checked 1–1800s timeout. Invalid
 or missing reasons use the localized action, never inferred from output or
 history text. The existing status, timing and diagnostic disclosure remain.
+A terminal wait (including timeout) hands off only its own row immediately
+in both layouts, even without a later call or reply. Use the existing Tools
+fold and preserve keyed rows, manual expansion, focus and selection. Active
+waits stay visible. Ordinary tools still require a later logical step.
 `readfile` uses `SquareText` with path and selector-aware
 line/byte/match summaries; historical `max_bytes` is validated only as a legacy
 input field and omitted from the primary summary while remaining in expanded

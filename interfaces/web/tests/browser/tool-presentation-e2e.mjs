@@ -549,6 +549,36 @@ async function main() {
   // raw tool name or argument in the visible row or its accessibility labels,
   // the raw arguments only inside the expanded diagnostic details.
   const waitTool=(id,input,meta={})=>({event_id:id,source:'core_topic',created_at_ms:Date.now(),payload:{session_id:'session-1',state:{name:'running'},topic:{name:'core.action',attributes:{}},payload:{action:'wait_event',action_id:id,status:'completed',input,...meta}}});
+  // One terminal frame, then silence. No handoff, reply, or Turn completion.
+  for (const [stream, status, hold] of [[true,'completed',''],[false,'timeout',''],[true,'completed','focus'],[true,'failed','selection']]) {
+   const id=`wait-${status}-${hold}`, input={expect_event:'Waiting for a reply',timeout_secs:600};
+   const start=waitTool(id,input,{event:'execution_start',status:'running'});
+   const ordinary=waitTool('adjacent',{cmd:'echo adjacent'},{action:'run_bash',event:'finish',elapsed_ms:20});
+   host.setSession(makeSession({turns:[{...turn('turn-1'),events:[start,ordinary]}]}));
+   await browser.evaluate(`localStorage.setItem('timem-web-stream-ui-mode-v1','${stream}')`);
+   await browser.call('Page.reload');
+   const item=`document.querySelector('.wait-event-reason')?.closest('.stream-tool-merged-item')`;
+   await waitFor(()=>browser.evaluate(`!!(${item})?.querySelector('.stream-tool-dot') && !(${item}).inert && (${item}).offsetHeight>0`),'active wait visible');
+   await browser.evaluate(`window.waitNode=(${item}); true`);
+   if(hold==='focus') await browser.evaluate(`window.waitNode.querySelector('.stream-tool-head').focus()`);
+   if(hold==='selection') await browser.evaluate(`window.getSelection().selectAllChildren(window.waitNode.querySelector('bdi'))`);
+   if(hold) await browser.evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))`);
+   const end=waitTool(id,input,{event:'finish',status,elapsed_ms:48,tool_output_preview:'event received'});
+   host.send({type:'core_topic',session_id:'session-1',turn_id:'turn-1',turn_event_id:id+'-finish',created_at_ms:end.created_at_ms,event:end.payload});
+   await waitFor(()=>browser.evaluate(`!!(${item}) && !(${item}).querySelector('.stream-tool-dot')`),'terminal delivered');
+   if(hold) {
+    assert(await browser.evaluate(`!window.waitNode.inert && (${item})===window.waitNode && ${hold==='focus'?"window.waitNode.contains(document.activeElement)":"getSelection().toString()==='Waiting for a reply'"}`),'interaction protected '+hold);
+    await browser.evaluate(`getSelection().removeAllRanges(); document.querySelector('.stream-tool-run-toggle').focus()`);
+   }
+   const state=await browser.evaluate(`(()=>{const w=${item}, run=w.closest('.stream-tool-run'); return {same:w===window.waitNode,inert:w.inert,expanded:run.querySelector('.stream-tool-run-toggle')?.getAttribute('aria-expanded'),rows:run.querySelectorAll('.stream-tool-row').length,ordinary:!!run.querySelector('.stream-tool-merged-item:not(.merged) .bash-tool-icon')};})()`);
+   console.log('WAIT TERMINAL',stream,status,hold,state);
+   assert(state.same && state.inert && state.expanded==='false' && state.rows===2 && state.ordinary,'terminal wait alone folds without a next event');
+   await waitFor(()=>browser.evaluate(`window.waitNode.offsetHeight===0`),'wait fully folded');
+   await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click()`);
+   await waitFor(()=>browser.evaluate(`!window.waitNode.inert && window.waitNode.offsetHeight>0`),'reopen same row');
+   await browser.evaluate(`window.waitNode.querySelector('.stream-tool-head').click()`);
+   await waitFor(()=>browser.evaluate(`window.waitNode.innerText.includes('timeout_secs=600') && window.waitNode.innerText.includes('event received')`),'restored wait details and result');
+  }
   host.setSession(makeSession({turns:[{...turn('turn-1'),events:[
    waitTool('we-600',{timeout_secs:600},{elapsed_ms:1000,event:'finish'}),
    waitTool('we-1800',{timeout_secs:1800},{elapsed_ms:1000,event:'finish'}),
@@ -563,6 +593,7 @@ async function main() {
    await browser.evaluate(`localStorage.setItem('timem-web-locale-v1',${JSON.stringify(locale)}); localStorage.setItem('timem-web-stream-ui-mode-v1','false')`);
    await browser.call('Page.reload');
    await waitFor(()=>browser.evaluate(`document.querySelectorAll('.wait-event-tool-icon').length===6`),'wait_event rows rendered '+locale);
+   await browser.evaluate(`document.querySelector('.stream-tool-run-toggle[aria-expanded=false]')?.click()`);
    const copy=locale==='zh'
     ? {action:'等待工作更新',m600:'等待工作更新（超时: 10min）',m1800:'等待工作更新（超时: 30min）',m65:'等待工作更新（超时: 1min 5s）'}
     : {action:'Waiting for work updates',m600:'Waiting for work updates (timeout: 10min)',m1800:'Waiting for work updates (timeout: 30min)',m65:'Waiting for work updates (timeout: 1min 5s)'};
@@ -661,6 +692,22 @@ async function main() {
   host.disconnect();
   await waitFor(()=>host.getConnectionCount()>count,'socket reconnect');
   await waitFor(()=>browser.evaluate(`document.querySelectorAll('.wait-event-reason').length===1 && document.querySelector('.wait-event-reason bdi')?.textContent===${JSON.stringify(longReason)} && !document.querySelector('.stream-tool-dot')`),'restored settled reason');
+  // A fast standalone wait can start and finish in the same render batch.
+  host.setSession(makeSession());
+  await browser.call('Page.reload');
+  await waitFor(()=>browser.evaluate(`document.body.innerText.includes('Long task') && !document.querySelector('.stream-tool-run')`),'empty working turn');
+  const at=Date.now();
+  for(const [phase,status,elapsed] of [['execution_start','running',0],['finish','completed',48]]) {
+   const packet=waitTool('fast',{expect_event:'Waiting for a reply',timeout_secs:600},{event:phase,status,
+    ...(elapsed?{elapsed_ms:elapsed,tool_output_preview:'event received'}:{})});
+   host.send({type:'core_topic',session_id:'session-1',turn_id:'turn-1',turn_event_id:'fast-'+phase,created_at_ms:at+elapsed,event:packet.payload});
+  }
+  await waitFor(()=>browser.evaluate(`document.querySelectorAll('.stream-tool-row').length===1 && document.querySelector('.stream-tool-run.merged .stream-tool-merged-item[inert]')?.offsetHeight===0 && document.querySelector('.stream-tool-run-toggle[aria-expanded=false] .stream-tool-count')?.textContent==='x1'`),'fast standalone wait folds without a next event');
+  await browser.evaluate(`document.querySelector('.stream-tool-run-toggle').click();`);
+  await waitFor(()=>browser.evaluate(`document.querySelector('.stream-tool-merged-item:not([inert])')?.offsetHeight>0`),'fast wait reopens');
+  await browser.evaluate(`document.querySelector('.stream-tool-head').click()`);
+  await waitFor(()=>browser.evaluate(`document.querySelector('.stream-tool-row').innerText.includes('event received') && document.querySelector('.stream-tool-row').innerText.includes('timeout_secs=600')`),'fast wait diagnostics restored');
+  console.log('PASS standalone 48ms wait: execution_start + finish only, x1 folded, restored arguments and result');
   console.log('PASS wait reasons: frame + retained, 120 scalars, keyboard diagnostics, reduced motion, socket reconnect');
   console.log('PASS tool presentation: ordinary/stream elapsed alignment, no trailing eyes, copy/reopen results, Eye self_tool, single CircleX failure icon, inline memo/search, single palette, size on disclosure, semantic summaries, standalone user-readable timer lifecycle rows, pointer/keyboard, light/dark, 390px, wait_event human header with exact timeout (zh/en, 1280/320, light/dark, raw args only in details)');
  } finally {await browser.close();await host.close();}

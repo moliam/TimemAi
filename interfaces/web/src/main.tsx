@@ -15367,7 +15367,14 @@ const TurnInteraction = memo(function TurnInteraction({
           createdAt: event.presentation_created_at_ms ?? event.created_at_ms,
           timelineSeq: event.timeline_seq,
           event,
-          activity: activity ? { ...activity, timelineSeq: event.timeline_seq, execution_order: event.execution_order, settled_order: event.settled_order } : activity,
+          activity: activity ? {
+            ...activity,
+            // Like the retained stream, keep a coalesced wait at its start
+            // position in the frame. Re-sorting it by finish time can change
+            // the run key and destroy the focused row among parallel tools.
+            createdAt: activity.wait_event ? event.presentation_created_at_ms ?? activity.createdAt : activity.createdAt,
+            timelineSeq: event.timeline_seq, execution_order: event.execution_order, settled_order: event.settled_order,
+          } : activity,
         })),
       ).filter((item, index, items) => !isMemoBannerEcho(items[index - 1], item)),
     [lifecycleEvents, sessionId],
@@ -16521,7 +16528,7 @@ function StreamActivityPresentation({ thoughtText, thoughtTimelineSeq, activitie
           );
         // 逻辑时序 +1 有两种入口：后续 AI 回复内容，或新 call 实际开始执行。
         // 此处处理 AI 内容入口；串行 call 入口由 handoffIds 按执行事件顺序判定。
-        // 工具完成、用户补充本身不推进时序，不得仅据此折叠旧结果。
+        // 工具完成、用户补充不推进时序；终态 wait_event 只收起自身。
         const superseded = responseArriving || !!thoughtText || index < lastReplyIndex;
         const leadEntry = group.lead;
         const leadText = leadEntry
@@ -16559,7 +16566,7 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
 }) {
   const showResults = useToolResultStatus();
   const [expanded, setExpanded] = useState(false);
-  // 视觉契约：工具完成不立即折叠；逻辑时序 +1 才将旧的非 running 工具收起。
+  // 普通工具等逻辑时序 +1；wait_event 结束即在 handoffIds 中收起。
   // +1 包括同轮串行新 call 实际开始执行，以及后续 AI 回复内容到来。
   // 前台/后台 running 始终保留；折叠与新内容进入在同一次 render 中完成。
   // 保持既有 DOM 与阅读/选择保护，避免先增高再收起造成二次页面跳动。
@@ -16576,7 +16583,12 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
   const succeededCount = completed.filter(activity => activity.tool_status === "completed").length;
   const failedCount = completed.length - succeededCount;
   const runRef = useRef<HTMLDivElement>(null);
-  const [interactionHeld, setInteractionHeld] = useState(false);
+  // A wait can become mergeable while the user is already reading it. Track
+  // the held row before that transition, but do not open its siblings while
+  // the wait is still running. The keyed wrapper survives the finish packet.
+  const [heldWait, setHeldWait] = useState<string>();
+  const [heldMergeable, setInteractionHeld] = useState(false);
+  const interactionHeld = heldMergeable || (heldWait !== undefined && completedIds.has(heldWait));
   useEffect(() => {
     const update = () => {
       const run = runRef.current;
@@ -16588,6 +16600,10 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
       const anchor = selection?.anchorNode;
       const anchorElement = anchor instanceof Element ? anchor : anchor?.parentElement ?? null;
       const focused = document.activeElement;
+      const selectedWait = selection && !selection.isCollapsed && anchorElement && run.contains(anchorElement)
+        ? anchorElement.closest<HTMLElement>("[data-stream-wait]") : null;
+      const focusedWait = focused && run.contains(focused) ? focused.closest<HTMLElement>("[data-stream-wait]") : null;
+      setHeldWait((selectedWait ?? focusedWait)?.dataset.streamWait);
       setInteractionHeld(
         (!!selection && !selection.isCollapsed && !!anchorElement &&
           run.contains(anchorElement) && insideMergeableStreamRow(anchorElement)) ||
@@ -16618,7 +16634,7 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
     reserveStreamScrollGap(run.getBoundingClientRect().height, viewport);
   }, [merged]);
   // Visual contract: pulse when NEW results actually enter collapsed Tools,
-  // including deferred handoff after completion. Completion alone must not pulse.
+  // including immediate terminal waits. Ordinary completion alone must not pulse.
   // Initial history, duplicate snapshots and manual reopen/reclose must not replay.
   // Keep the disclosure/rows mounted; animate only the count to avoid scroll jumps.
   const previousMergedCount = useRef(merged ? mergeableCount : 0);
@@ -16671,6 +16687,13 @@ function StreamToolRun({ activities, superseded, handoffIds, lead }: {
       const followsEdit = previousVisibleWasEdit && isEdit;
       if (!hidden) previousVisibleWasEdit = isEdit;
       return <div key={activity.id}
+        data-stream-wait={activity.wait_event ? activity.id : undefined}
+        onBlur={activity.wait_event ? event => {
+          if (!event.currentTarget.contains(event.relatedTarget) && window.getSelection()?.isCollapsed) {
+            setHeldWait(undefined);
+            setInteractionHeld(false);
+          }
+        } : undefined}
         className={`stream-tool-merged-item${mergeable ? " stream-tool-mergeable" : ""}${hidden ? " merged" : ""}${followsEdit ? " adjacent-edit" : ""}`}
         inert={hidden}>
         {/* 一次性收缩：行一旦被收纳（完成且 handoff/superseded），命令预览永久单行 */}
