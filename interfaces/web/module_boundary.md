@@ -10,6 +10,12 @@ Chat typography: when Kai is selected, a local-only CJK-range face precedes the 
 
 Before changing this module, read `docs/turn-state-projection-architecture.md` for the shared Core, Bridge, Interface, and lifecycle boundary.
 
+**Start here:** [`src/protocol.ts`](src/protocol.ts) mirrors the Host wire types;
+[`src/main.tsx`](src/main.tsx) consumes them. Start with `pnpm --dir interfaces/web test`;
+use the relevant [browser case](tests/browser) for UI timing, and a live Host
+for delivery/reconnect semantics. Browser fixture tests do not verify Host
+admission. Web source changes require a fresh `dist`.
+
 It may contain:
 
 - Opening and mid-turn Mail cards show `name(id)` or just the ID when unnamed.
@@ -313,7 +319,7 @@ It may contain:
   `src/mem_switch_confirm_dialog.tsx`: it renders the Host boundary and emits user intent only;
   Session inspection, pending state, command delivery, and failure handling remain in the parent
   composition.
-- The first authenticated hello may include `server.startup_notices` with `legacy_bash_approval_retired`. Show a localized dismissible status without taking focus, sending a reply or writing a client marker. The current document retains an unread notice across reconnects for that MEM. Host owns migration and delivery. No Bash approval setting or permanent permission action remains. Work instruction loading is `silent` or `off`; file selection is separate. Ordinary commands, long-running commands and output limits do not prompt here. Independent requests (including Agent settings, endpoint writes, round limits and stale contexts) still require explicit decisions.
+- One authenticated Hello on cold start may carry `server.startup_notices` with `legacy_bash_approval_retired`, including the existing baseline after restore. Show a localized dismissible status without taking focus, sending a reply or writing a client marker. The current document retains an unread notice across reconnects for that MEM. Host owns migration and delivery. No Bash approval setting or permanent permission action remains. Work instruction loading is `silent` or `off`; file selection is separate. Ordinary commands, long-running commands and output limits do not prompt here. Independent requests (including Agent settings, endpoint writes, round limits and stale contexts) still require explicit decisions.
 - MEM self-rescue (`src/mem_rescue.tsx`): the interface renders the Host's verdict and never
   judges files. A snapshot whose `server.mem_diagnostic` lists quarantined files — in the `ok`
   state too, since endpoint/MCP/role-library/single-record isolation happens there — mounts
@@ -501,7 +507,8 @@ It may contain:
 - Per-tab semantic event cursors and strict sequenced delivery. In cursor mode,
   authoritative state is reduced only from `semantic_event` envelopes; raw
   legacy duplicates are ignored. The cursor advances only after the reducer
-  applies the event, and a gap forces replay instead of speculative skipping.
+  applies the event. A gap closes the socket to obtain a fresh authoritative
+  Hello; the Host does not keep an event replay journal.
   Delivery cursors and projection caches are bounded and tab-local; command
   payloads, API keys, and MCP secrets must not be persisted for replay.
 

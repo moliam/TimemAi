@@ -127,8 +127,8 @@ event arrives.
 Normal/background execution is part of the capability interface:
 
 - Built-in tools can own specialized lifecycle semantics when needed. `run_bash`
-  keeps a dedicated path because it includes approval policy and local shell
-  safety checks. Its manifest declares both `cmd` and its alias `command`;
+  keeps a dedicated path for local shell safety checks and process supervision.
+  Ordinary local execution has no user approval gate. Its manifest declares both `cmd` and its alias `command`;
   either name is accepted, and supplying both with different values is rejected
   as invalid input instead of silently choosing one.
 - Command-bound registered tools run in normal mode by default. If their
@@ -177,7 +177,7 @@ manifest-derived generic validation such as required fields, any-of groups,
 conditional required fields, and enum values. Those manifest-level argument
 errors become protocol repair before execution. Tool executors return natural
 language action results for runtime semantics such as storage conflicts, SQL
-safety failures, shell approval, missing files, timeouts, or invalid prompt
+safety failures, missing files, timeouts, or invalid prompt
 references. A manifest can expose only capabilities with an existing binding.
 The `input_schema` is intentionally data, not Rust code: it drives generic
 model-action validation and is exposed by `capmgr op=load kind=tool`. Tool
@@ -195,7 +195,7 @@ execution, evidence shaping, and tool-specific runtime safety checks. The
 `resources/capabilities/tools/registry.rs` file is the compiled builtin
 callback registry. The top-level `AgentCore` turn loop should only resolve the
 action through the manifest registry, call the builtin callback registry by
-binding name, and handle shared audit/approval plumbing. It should not duplicate
+binding name, and handle shared audit plumbing. It should not duplicate
 concrete tool option parsing such as `command`, `query`, `expected_version`, or
 `delta_ids`.
 
@@ -350,13 +350,20 @@ Expected shape:
 
 ## `choice`
 
-On Web, a model can post a question with 2–8 options. The chat card adds a
-custom response and requires explicit confirmation. Where the card shows is
-not the model's decision: the Interface keeps it beside the running work while
-the owning Turn runs and moves it after the answer once the Turn ends, so a
-question may be posted at any point before `final_answer` (never after it).
-`ChoiceProjection.placement` stays on the wire for published clients, but the
-tool no longer accepts it and the Host always posts `working`.
+[`choice`](../resources/capabilities/tools/choice.yaml) posts one non-blocking
+question on an Interface that declares `choice_support`. Core validates a
+question of 1–1,024 bytes and 2–8 options (1–256 bytes each, with at least two
+distinct non-empty options after trimming); it posts `core.choice` and returns
+`posted` without waiting for a reply. Without a Host it returns `host_unavailable`;
+a guessed call on an unsupported Interface fails with `choice_unavailable`.
+Post before `final_answer`, not after it. The placement argument is no longer in
+the tool schema; the executor ignores a legacy value if one reaches it. The
+Host's compatibility `ChoiceProjection.placement` remains `working`.
+
+On Web, the card offers a custom answer and requires explicit confirmation.
+A pending card stays actionable beside the work or after the answer. Confirmed
+input anchors its receipt; bare settled feedback is live-only, not restored
+by reconnect. See [the topic and projection contract](core-ui-topic-protocol.md#corechoice).
 Confirmation immediately attempts supplement admission into the open
 originating Turn, without waiting for a scheduler tick. The model sees
 accepted input at its next request boundary. If the origin is closed, the
@@ -380,6 +387,10 @@ system input `用户超时没有反馈`. A deadline and the first accepted confi
 are resolved at Host, not by the browser. Cards survive browser reconnect
 within the running Host but are not restored after Host restart. Agents without
 an interactive choice renderer do not advertise the tool.
+
+```json
+{"choice":{"question":"Which database should the migration target?","options":["PostgreSQL","SQLite"]}}
+```
 
 ## `external_reply`
 
@@ -455,41 +466,6 @@ Expected shape:
   context; the tool description forbids copying it, but that is a prompt-level
   constraint. Strong isolation needs a dedicated context or user confirmation
   before sending, which is the Host's policy.
-
-## `choice`
-
-The `choice` builtin (`resources/capabilities/tools/choice.{yaml,rs}`) lets the
-model post one question with explicit options for the user. It exists in the
-catalog only for an Interface that declared `InterfacePreferences::choice_support`
-(`AgentCore::new_with_interface_preferences`); every other surface hides it, and
-a guessed call there fails closed (`choice_unavailable`, nothing reaches the
-Host) so the model never asks into a surface that cannot show the question.
-
-Core validates the shape and nothing else: `question` (1..=1024 bytes),
-`options` (2..=8 strings, each 1..=256 bytes, trimmed and de-duplicated, at
-least two distinct left) and `timeout_secs` (absent or -1 keeps the question
-open until answered; otherwise 1..=86400). It mints the `choice_id` and hands
-the question to the Host as a non-blocking `core.choice` topic
-(`choice_topic_event`: state `Running`, no `expects_reply`, payload
-`{choice_id, question, options, timeout_secs}`); the tool returns
-`{"status":"posted","choice_id":...}` at once, or `host_unavailable` when no
-Host is attached.
-
-`placement` is no longer a tool argument: the Interface routes the card by
-turn state. A prompt cached from before the change may still send the key;
-`parse` drops it instead of refusing the call, and nothing forwards it.
-
-The pick is the user's and is not a tool result: the Interface submits it later
-as a new user message (a timeout is a system input instead), and the Host owns
-that submission, its dedup and its timing. Core never waits for the pick inside
-the action, never answers on the user's behalf and never treats a pick as a
-reply to the topic. Because an inline `ALL_FINISHED` response executes no
-actions, the question must be posted before `final_answer`; the description
-says so.
-
-```json
-{"choice":{"question":"Which database should the migration target?","options":["PostgreSQL","SQLite"]}}
-```
 
 ## `self_tool`
 

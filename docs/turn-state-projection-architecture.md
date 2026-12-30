@@ -1,8 +1,28 @@
 # Turn 状态、Bridge 与 UI 投影架构
 
-状态：**Proposed，待确认后实施**
+状态：**历史设计提案**。下方第 1–17 节保留设计推演与迁移假设，不是现行源码清单。
 范围：`core/agent`、`core/session`、所有 Bridge 与 Interface；当前 Web Application/Interface 是首个迁移实现
 目标：由 Core 提供极小、UI-neutral、权威的 Turn 语义，使 Shell、Web、iOS、桌面或未来任意 UI 壳只需适配命令、投影与表现层，不再各自实现 Agent 生命周期。
+
+## 现行实现：先看这里
+
+- **准入与终态**：[`core/agent/src/session_runtime.rs`](../core/agent/src/session_runtime.rs)
+  驱动 Turn 并发布投影；[`core/session/src/lib.rs`](../core/session/src/lib.rs)
+  拥有 Worker、补充输入的准入与交还。共享形状见
+  [`core/ui_contract/src/projections`](../core/ui_contract/src/projections)。不要从
+  action/topic 的先后、Worker 数量或 command ACK 推断 `working`、取消或终态。
+- **同进程**：[Shell → in-process Bridge](../bridges/in_process/module_boundary.md)
+  不经过 WebSocket 或序列化。用 `cargo test --locked -p timem_in_process --test turn_bridge_tests`
+  验证与直接 Core 调用等价；终端按键和呈现另看 Shell 测试。
+- **Web**：[Host 的 delivery adapter](../applications/timem/src/server/websocket_delivery.rs)
+  连接通用 [HTTP/WebSocket Bridge](../bridges/http_websocket/module_boundary.md)
+  和权威投影。断线不取消已接纳工作；重连取新的 Hello 快照与序号基线；
+  没有事件回放日志或客户端跨重连命令队列。可先用
+  `cargo test --locked -p timem --lib browser_reconnect_snapshot_preserves_live_core_working_state`，
+  再从真实 WebSocket/浏览器验证断线后所见结果。
+- **交互请求**：阻塞请求用精确身份匹配的 topic reply。Choice 是非阻塞的；
+  确认与截止时间由 Host/Session 仲裁，Web 的无锚点反馈只属于当前工作 Turn，
+  不随快照恢复。见 [Core/UI topic 协议](core-ui-topic-protocol.md#corechoice)。
 
 ## 1. 决策摘要
 
@@ -57,9 +77,9 @@ Core semantic contract 对所有 UI 完全一致。Bridge 可以有不同部署�
 
 接入一个新 UI 壳时，允许新增 binding、Interface policy、projection transport 和视觉组件；不允许复制一套 `working/cancelling/finished` reducer 或根据事件顺序猜测 Turn 状态。
 
-### 2.2 当前实现状态
+### 2.2 提案撰写时的实现状态
 
-本文是 Proposed 架构，不代表现有 UI 代码已经完成适配：
+此表记录提案撰写时的基线，不代表现行实现：
 
 | 模块/壳 | 当前状态 | 目标适配 |
 |---|---|---|

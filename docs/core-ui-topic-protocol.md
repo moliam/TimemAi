@@ -202,7 +202,6 @@ Core is asking the host for a user/host decision.
 
 Current names:
 
-- `core.user.approval.request`
 - `core.user.round_limit.request`
 - `core.user.stale_context.request`
 
@@ -217,7 +216,7 @@ state:
   name: waiting_user | waiting_user_with_timeout
   timeout_ms?: integer
 payload:
-  kind: user_approval | round_limit_continue | stale_context_continue
+  kind: round_limit_continue | stale_context_continue
   safe_default: accept | decline
   timeout_ms?: integer
   request: object
@@ -225,18 +224,23 @@ payload:
 
 `safe_default` is core-owned policy. Hosts own the interaction style and may use
 menus, buttons, touch UI, timeouts, or default callbacks. If a host does not
-implement a decision UI, it should apply the safe default.
+implement a decision UI, it should apply the safe default. Local command
+execution and truncated-output repair do not emit these requests. Endpoint
+confirmation is a separate private `core.user.endpoint.request` exchange; do
+not treat it as a local command gate or use a generic decision fallback.
 
 ### `core.choice`
 
 A non-blocking question from a primary worker in an active Turn. This topic has
 worker scope, state `Running`, and payload `{choice_id, question, options,
-timeout_secs, placement}`. It has no `expects_reply` and must not use
+timeout_secs}`. It has no `expects_reply` and must not use
 `topic_reply`. Web receives authoritative `choice_updated` events (with a
 `choice` projection) and restores cards from the snapshot `choices` array.
 The `choice_confirm` command names the Agent and card and supplies exactly one
 of `option_index` (zero-based) and `custom_text`. The accepted answer enters
-normal user input admission; a timeout enters system input admission.
+normal user input admission; a timeout enters system input admission. The
+Host first tries the open originating Turn, otherwise starts a Turn when idle;
+it never appends a Choice response to a different active Turn.
 
 The `choice` projection (in `choice_updated` events and the snapshot `choices`
 array) carries `{id, session_id, turn_id, question, options, placement,
@@ -247,12 +251,20 @@ what the user picked, not the model-visible text. Clients render the chosen
 option on an `answered` card from `answer`, never by reconstructing it from
 event order or streamed text.
 
-- `answered` + `answer`: the answer was accepted and delivered into the Turn.
-- `cancelled` + `answer`: the user confirmed, but the answer could not be
-  delivered (for example the Turn ended or admission was unavailable before the
-  confirm arrived). UIs must show it as answered-but-not-delivered, not as a
-  plain cancellation.
+- `answered` + `answer`: the Host accepted the selection. This projection may
+  arrive before the corresponding input has been admitted; the timeline entry,
+  not the card status alone, proves admission.
+- `cancelled` + `answer`: the Host retained the selection but delivery failed.
+  Where the receipt is shown, distinguish this from plain cancellation.
 - `cancelled` / `timed_out` without `answer`: no user confirmation was applied.
+
+`placement` is compatibility data on the projection (`working`), not a model
+argument. The Host correlates admitted entries with `choice:<turn_id>:<card_id>`.
+A matching visible entry anchors the receipt. Without one, Web only shows
+brief feedback for a pending-to-settled change witnessed in the same mounted
+working Turn. Later Turn activity, a matching reply, a new snapshot baseline,
+or Turn end removes the feedback. It is not recreated from a snapshot or when
+a reply entry is evicted. Pending cards stay actionable.
 
 ### `core.external.reply.recorded`
 
@@ -268,7 +280,7 @@ payload:
 ```
 
 It carries neither the request key nor the reply body, is appended to the Turn
-timeline (so snapshot replay restores it), and is emitted only when the Host
+timeline (so a fresh snapshot restores it), and is emitted only when the Host
 reply status is `recorded`. Registration is not delivery: the notice must not
 claim the external side has received the reply. Failed, closed, unknown or
 invalid replies emit no notice. UIs render it as a system notice row in the

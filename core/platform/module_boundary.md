@@ -3,6 +3,11 @@
 `core/platform` is the only Core module that owns operating-system policy and
 low-level process primitives shared across Timem hosts.
 
+**Start here:** [`src/process_job.rs`](src/process_job.rs) defines the Job seam;
+[`src/api.rs`](src/api.rs) defines the shared platform API. Run
+`cargo test --locked -p timem_platform --lib` on the affected OS. A degraded-mode
+run does not verify exact Job containment; use the [supervision test matrix](../../docs/run-bash-job-supervision.md#test-matrix).
+
 ## Layout
 
 - `src/api.rs`: general stable, UI-neutral platform API consumed by Core, including filesystem usage snapshots (local mount discovery, platform device identity, per-device deduplication and unavailable-path handling) and instance resource caps (kernel-enforced bounds on how much of the machine's total CPU capacity and total memory the current instance's managed job tree may consume). It also exposes controlling-terminal foreground observation plus a SIGTTOU-guarded reclaim of the terminal foreground group for the current process group.

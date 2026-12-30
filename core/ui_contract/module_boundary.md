@@ -3,6 +3,11 @@
 `core/ui_contract` owns UI-neutral data exchanged between Core, Bridges, and Interfaces.
 It contains no presentation, transport, persistence, model execution, or Session orchestration.
 
+For a wire shape change, start in [`src`](src) and its matching contract test;
+`cargo test --locked -p timem_ui_contract --test projection_contract_tests` covers
+Turn projections. Check the [Web binding](../../interfaces/web/src/protocol.ts)
+as well: Rust round trips do not verify a TypeScript consumer.
+
 ## Current layout
 
 - `SkillScope::Builtin` identifies product-provided documents independently of a user's directory or display name.

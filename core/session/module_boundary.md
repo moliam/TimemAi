@@ -4,10 +4,15 @@
 It coordinates Agent execution without moving model, capability, prompt, or tool
 semantics out of `core/agent`.
 
+**Start here:** [`src/lib.rs`](src/lib.rs) owns the worker and supplement
+handoff; [`src/choice.rs`](src/choice.rs) owns interactive-question resolution.
+For cancellation and late-input regressions, start with
+`cargo test --locked -p timem_session --lib cancel_closes_the_supplement_mailbox_at_once_and_the_next_turn_reopens_it`.
+
 ## Current layout
 
 - Worker UI forwards timem-aboutme (endpoint authoring) requests on a private one-shot Host channel. The worker owns the exact-request confirmation wait, timeout, cancellation and resolution topic; no endpoint command or reply is projected on the public stream.
-- Worker UI routes diagram review replies on the scoped topic channel, observes cancellation and cannot promote an image review to shell approval.
+- Worker UI routes diagram review replies on the scoped topic channel, observes cancellation and accepts only a render-health result, not a user decision.
 - `wait_event` latches one body-free signal. `WaitEventRequest.expect_event` is the model's one plain-language line about what is awaited (validated by the tool: trimmed, 1..=120 chars, single line); the session runtime passes it to the Turn UI for display only — it never selects, filters or orders what wakes the wait. Admission serializes closed check, command-id reservation, durable callback, append and optional wake under mailbox → slot. Entry probes ordinary queued input (including revocation) at selection under the same order; resident preview runs before taking the slot. Settings are checked separately under their existing pending-owner lock through selection. Neither source lock encloses the other, a job probe or blocking receive. Settings/resident changes do not signal live waits. Coalescing, revocation and payload ownership stay on the ordinary drain or handoff. Closed admission never runs the old-Turn callback.
 - Pending input is detected by queue membership, excluding compaction markers and revoked records. Live scoped external input signals after append (including attachment context/images); local images retain their existing live-signal exclusion. A revocation observed before signaling suppresses the signal; if it follows signaling, the existing application gates still suppress the payload. No Host restaging or alternate queue.
 - The entry context and pending-job probes are read-only; the job probe shares harvest eligibility and publication synchronization, outside mailbox/slot locks. Stop/Shutdown notify the same latch through the authoritative cancel flag; the wait itself does not poll. Changes queued while blocked still use their ordinary application path and do not relabel another reason or a timeout. Job completion is recorded before its listener signals; the next request harvests the normal job update. Stop uses the existing cancellation flag.

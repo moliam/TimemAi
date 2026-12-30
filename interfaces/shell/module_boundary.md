@@ -10,6 +10,11 @@ the in-process Bridge and UI contract, not directly on Session or Agent crates.
 Before changing this module, also read the repository-level `AGENTS.md`.
 Also read `docs/turn-state-projection-architecture.md` for the shared Core, Bridge, Interface, and lifecycle boundary.
 
+**Start here:** [`src/app.rs`](src/app.rs) adapts local UI input and topics;
+[`src/attach.rs`](src/attach.rs) is the remote path. Verify local CLI help with
+`cargo test --locked -p timem_shell --lib cli_help_lists_all_env_backed_options`.
+An attach regression also needs the live Host path; a local menu test is not enough.
+
 ## Belongs here
 
 - Terminal UI rendering, ANSI styling, prompt lines, status panels, and menus.
@@ -47,9 +52,6 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 - Collecting active-turn user supplement input from the terminal, then passing
   it to core. Shell should not duplicate prompt-slice insertion or supplement
   audit logic.
-- Rendering approval prompts and collecting approval decisions, then passing
-  those decisions to core. Shell should not duplicate pending-action resolution
-  or approval audit logic.
 - Rendering round-limit prompts and collecting continue/stop choices, then
   passing those choices to core. Shell should not duplicate round-budget
   recharge, round-limit audit, or stop-summary construction.
@@ -106,7 +108,7 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 - Shell may branch on stable action topic fields such as `kind: "bash"` for
   rendering, but should not depend on Rust enum-default serialized shapes.
   For command wait-budget display it renders core-provided effective budgets,
-  keeps the proposal/approval row untimed, and attaches the countdown only when
+  keeps the action-start row untimed, and attaches the countdown only when
   the matching action receives `event: "execution_start"`.
 - Terminal replies to core request topics. Shell collects the user choice and
   returns it through core's `TopicReply` shape with the original `session_id`,
@@ -124,15 +126,9 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   Shell may signal cancellation through core APIs, but it must not implement
   model HTTP/curl, model service endpoint/header/body construction, cache-control
   protocol, or model response/error interpretation.
-- Terminal-side approval UI for model-requested tools such as `run_bash`.
-  Shell may render the request and collect the user's choice, but it must not
-  execute the command, shape stdout/stderr evidence, decide tool semantics, or
-  write tool audit records.
-- Terminal-side decision UI for long foreground `run_bash` commands with
-  positive model-provided `timeout_ms`. Shell renders the
-  keep-waiting/stop-waiting menu and returns the user's decision through the
-  core host-decision channel; core owns the process lifecycle, action result,
-  and any follow-up `user_supplement`.
+- Shell renders Core's local command status and results and can signal Stop.
+  It does not gate ordinary commands, ask whether to keep waiting at a job
+  handoff, execute the command, or synthesize output evidence or audit records.
 - `timem attach` host discovery. An explicit `--space` remains a directed
   single-MEM lookup. Without it, Shell may read the user-level Web-instance
   registry exposed through `timem_in_process::agent_api`, but registry records

@@ -17,6 +17,10 @@ the lifecycle entry point and may expose the Agent API types needed by callers.
 - `tests/turn_bridge_tests.rs`: deterministic proof that Turn projections, topics, and outcomes pass
   through the Bridge without reinterpretation.
 
+Run `cargo test --locked -p timem_in_process --test turn_bridge_tests` to verify
+projection, input and outcome equivalence with direct Core calls. Shell key or
+layout behavior belongs in the [Shell tests](../../interfaces/shell/module_boundary.md).
+
 ## Dependency direction
 
 - Required inward dependencies: `core/session` and `core/ui_contract`.

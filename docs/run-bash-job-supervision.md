@@ -15,6 +15,11 @@ The implementation must provide one authoritative lifecycle per spawned Job:
   runtime shutdown have deterministic ownership and delivery semantics;
 - completed jobs do not accumulate in the manager.
 
+Local commands start after safety validation, without a shell approval prompt.
+Long-running handoff returns evidence for the next model request, not a
+keep-waiting dialog. User Stop still cancels according to the same ownership and
+scope rules below.
+
 ## Ownership model
 
 `ShellJobManager` is an in-memory index of lightweight job handles. It does not own
@@ -155,6 +160,14 @@ stream. A continuously writing out-of-scope process cannot extend the deadline.
 The supervisor joins both readers before publication; no blocked reader is detached.
 
 ## Test matrix
+
+Start at [`run_bash.rs`](../resources/capabilities/tools/run_bash.rs) for wait and
+handoff policy, and [`core/platform`](../core/platform/module_boundary.md) for OS
+containment primitives. A narrow regression is
+`cargo test --locked -p agent_core --lib completion_and_timeout_handoff_have_one_state_lock_winner`.
+For exact Linux containment, verify with delegated cgroup v2 and confirm the Job
+is not in process-group fallback. Verify Web Stop through a live Host separately;
+a manager test alone does not exercise command admission or client routing.
 
 Tests must cover:
 

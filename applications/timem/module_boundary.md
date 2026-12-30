@@ -12,6 +12,12 @@ a second agent runtime and is not required by synchronous or in-process Interfac
 
 Before changing this module, read `docs/turn-state-projection-architecture.md` for the shared Core, Bridge, Interface, and lifecycle boundary.
 
+**Start here:** [`src/main.rs`](src/main.rs) dispatches modes;
+[`src/server/websocket_delivery.rs`](src/server/websocket_delivery.rs) adapts live Web
+commands after Bridge framing. For a Host projection regression, start with
+`cargo test --locked -p timem --lib browser_reconnect_snapshot_preserves_live_core_working_state`.
+For installed CLI or packaging changes, also verify the built executable outside the source tree.
+
 It may contain:
 
 The product Web host is split by internal responsibility under `src/server/`:
@@ -186,7 +192,7 @@ The product Web host is split by internal responsibility under `src/server/`:
   continues to store immutable Role snapshots so past prompts remain readable.
 - MEM-owned System settings such as the validated per-tool model-visible result budget. The Host persists the exact allowed value, projects it in snapshots/events, applies it to new Core workers, and queues updates for existing workers without moving the actual result-envelope gate out of Core.
 - Host-only settings and UI command validation.
-- `timem self` dispatches before Host startup. Current Agent reads project only safe fields; writes recheck the confirmed snapshot under the private command barrier and use the same per-endpoint or round-budget update and broadcast as the UI. Neither MEM nor Agent is chosen by a child. Shared endpoint edits retain revision checks and explicit confirmation.
+- `timem self` dispatches before Host startup. Live reads project only safe fields; writes recheck the reviewed snapshot under the private command barrier. A child cannot select its MEM or rebind its caller. Endpoint switches can name a target the Host resolves; see [the endpoint adapter](#endpoint-authoring-adapter) for when a separate confirmation is required.
 - `main.rs` dispatches `timem diagram` to the compiled Skill CLI before starting any Host or acquiring a MEM lock. The product ships one executable; no PATH lookup, script installation or additional service. Standalone help works without a Session; operations require a live foreground capability.
 - Build embeds the local diagram worker as a trusted renderer program for AgentCore. Host correlates automatic `core.diagram.review` render-probe replies (only `confirmed`/`render_failed`, never a user decision or always-allow) to active worker requests; the Session waits at most `RENDER_PROBE_TIMEOUT` so a shell or disconnected browser cannot park the worker. The draft probe and result are transient. `GET /api/artifact` authenticates the request, checks the Session and reads only a published artifact via Core off the async executor. Return JSON, never active HTML or SVG.
 - `server/skills.rs` adapts authenticated Skill commands to Session operations, resolves current Host Sessions and returns previews/target excerpts only to the requester. Built-in and user defaults are addressed without a Session. Initialize independent Skill selections before Session publication, including legacy restore. Default mutations use the global barrier after restore. `apply_all` and `reload_apply` resolve bounded authoritative current-MEM targets, never a page or a client list. Reload uses the global mutation barrier and refuses during restore; only active eligible recipients are considered. A reload preview is request-only and not replayed. Reload broadcasts `skills_changed` only for committed updates; the primary worker also maps the private actual-load drift topic to current-Session invalidation. Neither event sends Skill content or starts work. `share_group` resolves the source Session's group members on the Host (same group id, ungrouped → none), merges into every member under the global barrier, and broadcasts `skills_changed` only to members that may have changed; the report carries counts only.

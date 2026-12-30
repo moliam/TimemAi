@@ -4,6 +4,11 @@
 and Core. It may depend inward on `core/ui_contract` and other Core crates, but it must not become a
 UI layer or a second owner of Agent, Session, or Turn semantics.
 
+**Start here:** [`src/transport.rs`](src/transport.rs) owns framing;
+[`src/lib.rs`](src/lib.rs) owns the transport projection cache. Run
+`cargo test --locked -p timem_http_websocket --lib` for these contracts; check
+live delivery and fresh-snapshot recovery in the [product Host](../../applications/timem/module_boundary.md).
+
 ## Current layout
 
 - `src/lib.rs`: revisioned delivery of authoritative Core Turn projections and a bounded,
@@ -24,7 +29,7 @@ UI layer or a second owner of Agent, Session, or Turn semantics.
 - `src/transport.rs`: Axum WebSocket frame splitting, bounded JSON text decoding/encoding,
   same-origin request validation, and browser-safe response headers. It does not authenticate a
   product, build snapshots, dispatch commands, or own Session/Turn state.
-- Unit tests prove route/method ownership, request bounds, monotonic revisions, monotonic revisions, duplicate/stale rejection, queue bounds, ordering,
+- Unit tests prove route/method ownership, request bounds, monotonic revisions, duplicate/stale rejection, queue bounds, ordering,
   serialization round trips, bounded frame decoding, same-origin validation, and response-header
   policy used by reconnectable clients.
 
