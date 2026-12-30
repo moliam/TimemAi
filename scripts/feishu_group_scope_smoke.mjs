@@ -902,6 +902,7 @@ try {
     assert.equal(bindingOf(s4rm.body, SECOND), null, "S4: second bot removed (remove-only PUT with the flag starts nothing)");
     await consumerFail(SECOND);
     const ledgerBeforeS4 = await consumers();
+    const connectLinesBeforeS4 = (await runtimeLogLines("external_access_connect")).length;
     const s4 = await connectPut(id, s4rm.body, ["smoke-profile", SECOND]);
     record("connect_put_result", { status: s4.status, bindings: s4.body.feishu_bindings });
     assert.equal(s4.status, 200, `S4 PUT (persist succeeded; the START failed): ${s4.status} ${JSON.stringify(s4.body).slice(0, 300)}`);
@@ -918,6 +919,11 @@ try {
     // GET (not the PUT body) is the truth after the fact: still saved, still not running, same code.
     const s4get = await settings(id);
     assert.deepEqual([bindingOf(s4get.body, SECOND)?.running, bindingOf(s4get.body, SECOND)?.error], [false, s4b.error], "S4: GET shows the same saved-but-disconnected state");
+    // The Host's own per-start record: one fresh `external_access_connect` line whose outcome is the SAME code the row shows (no identities on the line).
+    const connectFresh = await waitFor(async () => { const now = await runtimeLogLines("external_access_connect"); return now.length > connectLinesBeforeS4 ? now.slice(connectLinesBeforeS4) : null; }, "S4: one external_access_connect line for the failed start", 15000);
+    record("s4_connect_log", { fresh: connectFresh });
+    assert.equal(connectFresh.length, 1, `S4: exactly one start was attempted: ${JSON.stringify(connectFresh)}`);
+    assert(connectFresh[0].includes(`"outcome":"${s4b.error}"`), `S4: the start's outcome equals the binding's error (${s4b.error}): ${connectFresh[0]}`);
     await consumerFail(null);
     summary.saveAndConnectFailure = `a start that fails leaves the binding saved (App ID kept), running:false, error:${s4b.error}; sibling untouched; GET agrees with the PUT projection`;
 
