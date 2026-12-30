@@ -3772,6 +3772,9 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
     assert_eq!(saved.feishu_binding(profile).unwrap().scope, both);
     connect(both.clone()).await;
     let both_link = link_id().unwrap();
+    // From here on the bot has also joined oc_gamma, which the user never
+    // selects in this stretch: a joined-but-unselected group.
+    std::fs::write(cli.root.join("third_group"), "").unwrap();
     // A real @ in each selected group is admitted, naming that group.
     cli.push_event(&event("om_multi_a", "oc_alpha"));
     let (request_a, text_a, _) = admit(&state, &id, Vec::new()).await;
@@ -3779,14 +3782,7 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
         text_a.contains(r#""group_id":"oc_alpha""#) && text_a.contains(r#""group_name":"Group A""#),
         "{text_a}"
     );
-    let (context, worker) = agent_api::test_api::request_scope(&state, &request_a);
-    let late = agent_api::test_api::reply_event(
-        &state,
-        &id,
-        &request_a,
-        "old audience must not receive this",
-        true,
-    );
+    let _ = &request_a;
     cli.push_event(&event("om_multi_b", "oc_beta"));
     let (_, text_b, _) = admit(&state, &id, vec![request_a.clone()]).await;
     assert!(
@@ -3815,7 +3811,6 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
     // The discovery slot is held for the whole addition proof, not only
     // at the entry check: park the proof on the CLI's first list page and
     // observe that a metadata listing is refused busy until it releases.
-    std::fs::write(cli.root.join("third_group"), "").unwrap();
     std::fs::write(cli.root.join("list_hold"), "").unwrap();
     let list_calls = cli.calls_containing("im +chat-list --as bot --types group");
     let wide = FeishuScope::from_groups(["oc_alpha", "oc_beta", "oc_gamma"]).unwrap();
@@ -3868,7 +3863,10 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
         json_response(listing).await.1["error"],
         "external_access_busy"
     );
-    // A pure narrowing takes no slot and is saved even now.
+    // While that save is in flight it holds the update lock, so a second
+    // PUT — even a pure narrowing, which needs no discovery slot — is busy
+    // and changes nothing. (The narrowing-needs-no-slot property is proven
+    // below, with no save in flight.)
     let (status, body) = scope_put(&state, &id, payload(&wide, &alpha, None)).await;
     assert_eq!(
         (status, body["error"].as_str()),
@@ -3881,7 +3879,6 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
     assert_eq!(scope_of(&body), wide);
     std::fs::remove_file(cli.root.join("list_hold")).unwrap();
     std::fs::remove_file(cli.root.join("list_release")).unwrap();
-    std::fs::remove_file(cli.root.join("third_group")).unwrap();
     let listing = feishu_groups(
         State((state.clone(), 0)),
         ConnectInfo(loopback()),
@@ -3904,6 +3901,25 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
     assert_eq!(link_id(), None);
     connect(both.clone()).await;
     let both_link = link_id().unwrap();
+    // A request of THIS {A,B} listener, admitted on the current link, whose
+    // reply right must not survive the narrowing below: the narrowing is
+    // the only thing that changes between its admission and the check.
+    let known: Vec<String> = agent_api::test_api::admitted(&state, &id)
+        .into_iter()
+        .map(|(key, _, _)| key)
+        .collect();
+    cli.push_event(&event("om_multi_late", "oc_beta"));
+    let (request_late, _, _) = admit(&state, &id, known).await;
+    let (context, worker) = agent_api::test_api::request_scope(&state, &request_late);
+    let late = agent_api::test_api::reply_event(
+        &state,
+        &id,
+        &request_late,
+        "old audience must not receive this",
+        true,
+    );
+    let admitted_before_narrow = agent_api::test_api::admitted(&state, &id).len();
+    assert!(admitted_before_narrow >= 1);
     // Narrowing to one group needs no CLI either: prove it with a CLI
     // that answers nothing at all.
     let narrow = payload(&both, &alpha, None);
