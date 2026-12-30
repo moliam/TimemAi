@@ -63,13 +63,9 @@ api.protocol 是用户可选维度，不再只作为隐含外部状态；tool_mo
 （索引 floor((n-1)/2)）。候选顺序来自显式列表，关闭档 none 和服务默认状态不参与排序。
 候选列表必须是 options 的有序子集，不得重复。官方默认必须在 options 内。
 
-协议没有高低顺序，使用 explicit/product 策略，首批产品默认 Responses。
-Astra 的 official_value=null，中间候选 low/medium/high/xhigh/max，故初始选择 high。
-其他模型使用页面注明的默认值。
+协议没有轻重顺序，按可用 profile 和产品建议选择。推理档位的默认值不等于最高档：例如 GPT-5.5 Pro 的目录默认是 `high`，不是 `xhigh`；GPT-6 Astra、GPT-6.2 Sol 和 GPT-6.3 Astra 未声明官方默认，按候选顺序选中间档 `high`。
 
-表单输出 is_default，由 UI 给相应 label 加全角后缀 `（默认）`：例如 medium（默认）。
-标记不随用户当前选择变化，不写进 option ID；来源同时输出为 official、middle 或 product。
-使用中间档时必须显示原文：
+Host 的 `model_catalog` 投影提供 `efforts`（有序档位）、`default_effort`、`middle_default` 和各协议的 `fixed_effort`。`middle_default: true` 表示 Timem 的建议，不是官方默认；固定档位是协议约束，也不是默认值。UI 标记不进入选项 ID 或请求字段。使用中间档时说明：
 
 > 注：官方未注明默认值，已选择中间档
 
@@ -132,9 +128,9 @@ profile 级 `required_tool_choice`（布尔，官方目录必须显式声明，s
 发送层据此把 Required 降级为 auto 并依赖文本 trailer 保证压缩必调工具；`validate_request`
 fail-closed 拒绝标记 false 的线路仍携带 required 出网。未纳入目录的自定义接入点没有目录事实，
 保持标准契约（视为接受 required），不因缺少声明被降级。
-新增或修改 profile 必须同时通过接入点验收矩阵 `core/agent/tests/endpoint_acceptance_tests.rs`：
+新增或修改 profile 必须同时通过 [接入点验收矩阵](../core/agent/tests/unit/endpoint_acceptance_tests.rs)：
 普通聊天、流式、原生工具（auto/并行）、压缩关键请求（required + 关键推理）、工具续轮、
-逐个推理档位的字段落位，每个场景都要过 `validate_request`。
+逐个推理档位的字段落位，每个场景都要过 `validate_request`。目录能力、Auto 协商与正式工具请求是不同层次；参见 [Native / Inline 协商](model-endpoint-architecture.md#function-calling-与能力探测)与[用量透传](model-endpoint-architecture.md#用量与缓存透传)。
 
 ## 7. 输入输出与扩展边界
 
@@ -194,7 +190,7 @@ python3 scripts/validate_openai_model_catalog.py --self-test
    profile，逐个场景构造真实请求并过 fail-closed 校验：
    普通聊天 → 流式 → 原生工具 auto → 并行原生工具 → 压缩关键请求（`required` + 关键推理）
    → 工具续轮（含 `reasoning_content` 回传策略）→ 每个推理档位的字段落位。
-   失败信息会直接指出 profile、场景与不合法的 body。
+   失败信息会直接指出 profile、场景与不合法的 body。此矩阵离线构造并检查请求，不会访问供应商，也不证明真实线路或缓存可用。
 5. **禁止单厂商豁免**：矩阵必须保持数据驱动。厂商差异只能落成目录数据或 `ReasoningAdapter`
    分支；不得在测试里按厂商名写 if。
 6. **新增 wire 风格**：同时补 `model_payload::apply_reasoning` 分支、`model_catalog` 的形状校验

@@ -10,6 +10,7 @@ Core 是唯一语义权威。链路：接入点配置 → 能力与配置校验 
 - `model_payload`：显式注册的 OpenAI Chat/Responses、智谱 Chat 映射；现有其他协议仅保留兼容路径。
 - `model_api`：消息、工具、图像及请求组装；`model_transport` 在 HTTP 前执行 Core 校验。
 - Host 持久化并转交配置；Web 编辑草稿、显示 Core 投影，不决定执行策略。
+- 开发入口：[Host 接入点绑定与投影](../applications/timem/src/server.rs)、[Core 请求构造与响应解析](../core/agent/src/model_api.rs)、[Core 工具协商](../core/agent/src/negotiation.rs)。单个网关先用接入点配置；扩展公共目录才走 [Provider–Model 描述协议](provider-model-descriptor.md)。
 
 ## 模板与身份
 
@@ -29,7 +30,9 @@ Core 是唯一语义权威。链路：接入点配置 → 能力与配置校验 
 
 普通协议接入点公开 Function calling 开关；自定义接入点默认开启。目录中 `supported`/`conditional` 模板默认开启，`unsupported` 默认关闭，`unknown` 默认开启并进入探测。用户关闭后固定 Inline 且不探测；用户开启且模板的 catalog ID、供应商、模型、协议与解析后 Base URL 均精确匹配已知 `supported`/`conditional` 声明时直接 Native。自定义、任一身份字段偏离、目录为 `unknown`，或用户覆盖 `unsupported` 声明时均由 Core 探测。OpenAI Responses 不显示开关并强制开启，直接 Native。
 
-Core 以 Host 稳定 endpoint ID、API 协议、去除凭据/查询/片段并规范化后的网关地址、模型和相关推理选项组成严格、无密钥身份。持久结果仅能被完全相同身份复用；Host 只负责按当前绑定注入和原子保存 Core 记录，不解释探测响应。只有供应商错误明确拒绝 native/function tools 时才形成持久负结果并切换 Inline；网络、取消、认证、限流、5xx、普通 4xx、随机错误，以及未按要求返回工具调用的成功响应都不确定，继续 Native 且不持久化。正式模型请求错误直接按原错误结束，不作为能力证据，也不触发回退。
+Core 以 Host 稳定 endpoint ID、API 协议、去除凭据/查询/片段并规范化后的网关地址、模型和相关推理选项组成严格、无密钥身份。持久结果仅能被完全相同身份复用；Host 只负责按当前绑定注入和原子保存 Core 记录，不解释探测响应。Auto 在能力未知时用 `timem_capability_probe` 先发送单工具探测（`parallel_tool_calls:false`），成功后按配置尝试并行（`true`）；探测请求要求 `tool_choice:required`，但仍受线路 [required 支持约束](provider-model-descriptor.md#6-绑定与工具语义)。明确拒绝原生工具才记录负结果、切换 Inline；网络、取消、认证、限流、5xx、普通 4xx 或只返回文本等结果不确定，继续 Native 且不持久化该次结果。已知 Native 不发主动探测。
+
+正式请求不因原生工具错误切换 Inline。若 Native + 并行 Auto 的供应商明确拒绝的是可选 `parallel_tool_calls` 字段，Core 只省略该字段、关闭并行并重发同一轮一次；成功后可按相同身份复用该限制。显式启用并行不做此降级。常规重试与端点切换另见下文。
 
 持久负结果在当前 Turn 第 1 个正式轮次及之后每 10 轮（1、11、21……）前强制重探。再次明确不支持时更新负记录；不确定结果恢复 Native 并清除旧负记录。协商阶段通过 `core.model.capability_negotiation` 结构化 topic 暴露，界面不得从自然语言错误或请求时序重建策略。
 
@@ -44,6 +47,12 @@ Core 以 Host 稳定 endpoint ID、API 协议、去除凭据/查询/片段并规
 能力只能靠探测，不得按协议名、模型名或供应商推断：OpenAI 官方网关、CLI 代理（上游 ChatGPT Codex 后端）、各类兼容网关对 `/responses/compact` 与 trigger 的支持互不相同。Host 在保存接入点（观测缺失、身份变更或曾不支持）和启动（观测缺失或身份变更）时后台探测：两条短事实 + trigger，`max_output_tokens` 512；结果按身份持久化在接入点上，经 `model_endpoints` 报告（身份不匹配的旧记录不投影）广播并刷新绑定 Session；仅 Responses 且有密钥的接入点探测，`Transient` 结果不改变观测。
 
 接入点 `native_compaction` 为用户偏好，默认开启；Host 把它投影为 Core `InteractionConfig.native_compaction.enabled`（CLI/环境变量 `TIMEM_NATIVE_COMPACTION` 显式开启，默认关闭）。WebUI 只在观测为 `supported` 时显示「原生压缩」开关；取消勾选即沿用模型驱动压缩。
+
+## 用量与缓存透传
+
+Responses 流读取终态 `response.usage` 的 `input_tokens`、`input_tokens_details.cached_tokens`；Chat 流在支持的线路发送 `stream_options.include_usage:true`，从 usage chunk 读取 `prompt_tokens`、`prompt_tokens_details.cached_tokens`。不为不接受该参数的线路强加参数（如智谱适配器）。Core 归一为 `UsageStats.prompt_tokens` / `cached_tokens`；上游未报告缓存数时内部计数为 0，不是实际缓存未命中的证据。网关应透传上游报告的字段，不补造用量或缓存命中，也不要把缓存数再加到总输入。
+
+回归入口：[协议解析用例](../core/agent/tests/unit/model_api_tests.rs)、[Turn 用量投影用例](../core/agent/tests/unit/session_runtime_tests.rs)。本地用模拟上游非零值对照上游、代理输出和 Timem 统计，只验证透传与解析，不验证真实供应商缓存、计费或配额。
 
 ## 配置扩展
 

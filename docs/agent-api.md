@@ -10,12 +10,12 @@ is not the recommended setup path for interactive users. The versioned HTTP API
 under `/api/agent/v1` remains available for integrations to submit requests,
 wait for matching answers, and read status or recent output.
 
-Access rules are the WebUI's rules, unchanged:
+Access uses the WebUI's bind and authentication rules, whether enabled in the panel or inherited:
 
 | Launch | Who can call | Credential |
 |---|---|---|
-| `timem --agent-api` | loopback only | none, like the local WebUI |
-| `timem --agent-api --public` | remote or loopback | remote callers use the same WebUI token (`Authorization: Bearer`, `?token=` or cookie); loopback needs none |
+| `timem` (default bind) | loopback only | none, like the local WebUI |
+| `timem --public` | remote or loopback | remote callers use the same WebUI token (`Authorization: Bearer`, `?token=` or cookie); loopback needs none |
 
 Ordinary callers use no separate credential, grant file, or request ledger. The
 Session path (`:session_id`) only selects the target; it is never an
@@ -27,6 +27,8 @@ The sidebar marks Agents that accept external input with a globe and check mark 
 
 ## Protocol
 
+For contributors: the [HTTP bridge](../bridges/http_websocket/src/routes.rs) wires routes and body limits; the [Host handlers](../applications/timem/src/server/agent_api.rs) own authorization, admission coordination and request projections. Core owns Turn and tool execution semantics. Browser or gateway output is not an admission or completion decision.
+
 All bodies are JSON. Errors are `{"error": "<code>", "detail": "..."?}`.
 
 | Method & path | Purpose |
@@ -36,17 +38,17 @@ All bodies are JSON. Errors are `{"error": "<code>", "detail": "..."?}`.
 | `GET /api/agent/v1/sessions/:session_id/requests/:request_id?wait_ms=N` | Result of that request. Waits up to `N` ms (cap 300000) for a terminal Turn, then returns the current projection |
 | `GET /api/agent/v1/sessions/:session_id/outputs` | Recent visible output of the current/latest Turn: activity, streamed text, final answer |
 
-Result fields: `state` (`pending|working|finished|completed|interrupted`),
+Legacy (inherited access) result fields: `state` (`pending|working|finished|completed|interrupted`),
 `outcome` (`completed|cancelled|error|stopped|round_limit|interrupted`, only
 when terminal), `stop_reason` (Core `TurnStopReason` when present),
 `final_answer` (authoritative `task_finished` summary or final assistant text),
 `partial_output` + `partial_output_truncated` (streamed text while no final
-answer exists yet), `session_busy`.
+answer exists yet), `session_busy`. Explicit General access uses the request-scoped `replies` contract below instead; it never includes the Turn’s final answer or partial output in the request result.
 
 ### Semantics an integration must respect
 
 - **202 is admission, not completion.** Poll `GET …/requests/:id` or use `wait_ms`.
-- **WebUI-enabled access uses request-scoped replies.** When the Agent is idle, a request starts a Turn. While it works, the request uses the existing supplemental-input queue and dispatch timeout. If the current Turn closes first, the accepted request can be handed to a new Turn. A legacy externally started Turn, an unresolved work-instruction decision, cancellation, or queue contention can still return `409 session_busy`. Inherited `--agent-api` access remains idle-only.
+- **WebUI-enabled access uses request-scoped replies.** When the Agent is idle, a request starts a Turn. While it works, the request uses the existing supplemental-input queue and dispatch timeout. If the current Turn closes first, the accepted request can be handed to a new Turn. A legacy externally started Turn, cancellation, or queue contention can still return `409 session_busy`. Inherited `--agent-api` access remains idle-only.
 - **Input origin is explicit.** Direct WebUI messages remain local user input. The runtime labels external HTTP messages separately and tells the model to keep sources apart. Inherited `--agent-api` calls still use their legacy `final_answer` result, but their input is tagged `EXTERNAL_REQUEST_NO_KEY` rather than treated as local input.
 - **Model-chosen replies.** A scoped POST advertises `scoped: true` and `parallel_waits: true`. Poll its result with `after_reply_seq=N` (initially `0`); `replies` contains only newer `{seq, text, final}` items, up to four total per request. A new reply or a terminal outcome ends the long wait early. `outcome` is `completed` after a final reply, `unanswered` if the request closes without one, and `null` while pending. There is no automatic acknowledgement or final-answer fallback. Reply text is retained in bounded Host memory for up to ten minutes after closure and is not replayed on restart.
 - **Registration is visible, not delivery.** Every reply the Host registers (`recorded`) is announced to the WebUI timeline as a sanitized `core.external.reply.recorded` notice carrying only `{channel, phase}` (`channel` is `http` or `feishu`). The request key and reply body never reach the WebUI, and the raw `external_reply` tool row is suppressed there. The notice means "registered by the Host for the requester to collect", not "received by the external side"; failed, closed, unknown or invalid replies produce no notice.
@@ -77,10 +79,7 @@ answer exists yet), `session_busy`.
 
 ## Using it from another Agent
 
-A ready-to-copy Skill (standard-library CLI + instructions) lives in
-[`docs/agent-api/skill/`](agent-api/skill/). Point the other Agent at that
-directory, give it the Host base URL (and the `--public` token when remote), and
-the Session id shown in the WebUI.
+Copy both the [integration Skill](agent-api/skill/SKILL.md) and its [Python helper](agent-api/skill/timem_agent_api.py) into one Skill directory on the **calling Agent’s** host. This is a repository example, not a built-in Timem Skill. If the caller is Timem, [enable the reviewed directory](session-skills.md#会话-skill). Supply the target Host’s base URL, the Agent ID (`session_id` on the wire) and, for remote `--public` access, the WebUI token through the environment rather than in a prompt or example. Run these commands from the copied directory. The helper prints JSON; for incremental scoped replies, call the request endpoint with `after_reply_seq` as described above.
 
 ```bash
 python3 timem_agent_api.py --base http://127.0.0.1:13764 ask --wait 120 <session_id> "summarize the current build failure"
@@ -91,14 +90,13 @@ python3 timem_agent_api.py --base http://127.0.0.1:13764 outputs <session_id>
 
 ## Chat-gateway pattern (Feishu and similar)
 
-Feishu is one client of this API, not a second Agent runtime. The gateway is a
-separate small process that owns **only** chat transport and identity:
+This diagram describes the **manual** gateway, not a requirement for managed Feishu. The example [Python gateway](agent-api/feishu_gateway.py) is embedded behind `timem feishu` ([entry point](../applications/timem/src/feishu_cli.rs)); the managed path uses the Host’s binding and request/reply boundary. Neither is a second Agent runtime. The manual gateway owns chat transport and identity:
 
 ```mermaid
 flowchart LR
   U[Feishu app / phone] <-->|official long connection| G[gateway process]
-  G <-->|HTTP /api/agent/v1| T[timem --agent-api]
-  T <--> S[(running Session)]
+  G <-->|HTTP /api/agent/v1| T[Timem Host]
+  T <--> S[(running Agent)]
 ```
 
 Gateway responsibilities: receive messages (Feishu supports an outbound
@@ -267,7 +265,7 @@ The Feishu app prerequisites in step 1 also apply to the panel. Steps 2 onward a
    make sure the test user can open a private chat with the bot. Check
    `lark-cli auth status` and `lark-cli event schema im.message.receive_v1` locally.
 2. Enable General access for a dedicated test Agent in its WebUI panel.
-   For a headless or existing scripted launch, `timem --agent-api` is still supported. Use the local startup URL without a token in `--base` and copy the Agent ID from WebUI. Do not run the manual and managed listeners for the same app, or start a second Host on the same MEM.
+   For a headless or existing scripted launch, `timem --agent-api` is still supported. Use the local startup URL without a token in `--base` and copy the Agent ID from WebUI. `timem feishu` uses Python 3 and `lark-cli`; the repository is not required. Do not run the manual and managed listeners for the same app, or start a second Host on the same MEM.
 3. On the Timem machine, run the example in a separate terminal:
 
    ```bash
@@ -296,9 +294,7 @@ The Feishu app prerequisites in step 1 also apply to the panel. Steps 2 onward a
    to Feishu, so keep the allow-list narrow and review Session tool permissions.
 4. In Feishu, find the bot by name and open a private chat with it. Send
    `/status` to check connectivity without starting a Turn. Then send a plain-text
-   question without an `@` mention. The bot replies to that message when the
-   Agent finishes. Send `/outputs` to read the latest output; use it if the bot
-   says the Agent is still working.
+   question without an `@` mention. With explicit General access only replies selected by the Agent are forwarded; no reply is guaranteed. With inherited legacy access the gateway relays the Turn result. `/outputs` is a separate private-chat diagnostic for the Agent’s latest visible output, not the answer to a specific request; never use it as a fallback for scoped replies.
 
 If you do not know your sender `open_id`, find it from one test message before
 starting the gateway. Replace `timem-setup-demo-7319` below with a unique,
@@ -340,6 +336,7 @@ blocked so it cannot reveal the latest answer from an unrelated message.
 
 ## Verification
 
+- [`python3 scripts/agent_api_gateway_test.py`](../scripts/agent_api_gateway_test.py) — mocked reference gateway admission and reply routing.
 - `cargo test -p timem --lib agent_api` — flag gating, WebUI auth reuse, idempotency keys, outcome mapping.
 - `cargo test -p timem_http_websocket` — fixed paths, methods, body bound.
 - `TIMEM_API_SOAK_ROUNDS=60 node scripts/agent_api_smoke.mjs target/debug/timem`
@@ -381,6 +378,6 @@ eight concurrent retries sharing one request ID, and four different requests
 racing for one idle Session. A gated local model double counts actual model
 requests and supplies distinct answers for two Sessions using the same request
 ID. A separate Python CLI reconnects after submission to read the matched result.
-It also verifies the API stays disabled without the flag. This exercises the
+It also verifies the API stays disabled with neither the launch flag nor an explicit per-Agent enable. This exercises the
 remote-access branch without requiring a second machine; it does not test routing
 across a physical LAN, TLS termination, or live Feishu delivery.

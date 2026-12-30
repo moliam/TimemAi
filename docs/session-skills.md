@@ -1,5 +1,7 @@
 # 会话 Skill 和常驻 Delta
 
+用户界面称 **Agent**；下文的 Session、`session_id` 和 `skills.json` 是内部作用域或存储名。Host 提供其文件系统与目标范围，Core 负责发现、版本校验和装配，Web 显示投影而非自行启用：[Core Skill 库](../core/agent/src/skills/mod.rs)、[Session 命令入口](../core/session/src/skills.rs)、[默认层与分享](skill-mcp-layers.md)。
+
 ## 自定义系统提示词
 
 在 Web 聊天右上角点纸笔图标 **自定义系统提示词**，即可查看或编辑当前会话的内容。Timem 会在系统提示词末尾明确标注并附加这段内容，从下一次模型请求起生效；已发出的请求不变。设置随会话保存，刷新或重启后保留，同组其他会话和新会话都不会继承。留空保存即可清除。上限为 8 KiB（按 UTF-8 字节计）。提示词会发给所选模型，请勿填写密钥。
@@ -30,12 +32,12 @@ Read the changed interfaces and their tests before writing the review.
 
 - 只显示产品内置和运行 Timem 的主机账户的用户级来源，不使用浏览器所在机器的路径，也不把项目或会话自定义目录加入候选。macOS / Linux 从 `HOME` 解析 `~`，原生 Windows 用 `USERPROFILE`，缺失时组合 `HOMEDRIVE` 和 `HOMEPATH`。通过 WSL 运行 Linux 主机时按 Linux 处理。
 - 除上述三个用户目录外，Host 的 `CLAUDE_CONFIG_DIR`、`CODEX_HOME` 若是有效绝对路径，也检查各自的 `skills` 子目录；相同路径只列一次。显式设置 `TIMEM_WORK_INSTRUCTION_HOME` 时用户来源只在这个隔离主目录下查找三个常规目录，不影响产品内置。不会扫描其他用户的配置、系统目录或遍历整个磁盘。
-- 内置 Skill 跟随当前 MEM 的系统开关，包括已有 Agent；不读取旧的逐 Agent 内置选择。旧系统列表保留已关闭的项；损坏的设置不回退启用。只有 Host 支持的能力才进入运行时索引。开关不打断正在执行的任务，下一次任务生效。
+- 内置 Skill 不跟随 MEM 模板或逐 Agent 的普通 Skill 开关；旧的内置关闭记录忽略、不改写。只有 Host 支持的能力才进入运行时索引。
 - **修改普通用户 Skill 默认值只影响新建 Agent**。`default_skills.json` 保存已选版本引用，不含正文。新会话在创建时（不是首次打开或发问时）保存一份 `skills.json`。升级时，原先跟随默认的旧会话在恢复时保存当时的选择；已有配置包括空列表、仅添加目录的会话均原样保留。配置损坏不回退启用默认值。切换、重启、重新扫描和后续新任务不会重新套用模板。
 - **立即应用到所有会话**：核对页面列出的全部启用项（不受搜索筛选影响）并确认，才一次性更新当前 MEM 里所有 Agent 的用户级选择，不改变内置开关，包括独立设置过的会话。关闭所有默认项后再应用即关闭这些来源的 Skill。项目和自定义目录及其选择（含同名选择和明确关闭）保留。可取消或按 Esc 收起确认。同步后仍各自独立。新配置用于下一次任务，不改写正在进行的请求。
 - 确认后先显示“等待主机确认”，主机收到请求后改为“等待结果”。等待超过 2 秒会补充说明。只有收到本次请求的应用报告才显示统计；连接慢、超时或页面关闭都不代表操作失败，也不会自动再次提交。无法确认结果时可稍后到会话查看实际选择。
 - Host 不在会话恢复期间修改模板或批量应用。应用时先核对 MEM、模板版本和每个已选文件的版本，失效时须重新扫描并移除或重新选择。目标由 Host 解析，不限当前分组和可见列表；超过 4096 个目标整次拒绝，不截断。逐会话原子保存，读取、写入或预算校验失败的会话保持不变，其他会话可成功；返回更新、未变、失败数量。重复应用相同选择不重写文件。
-- `server.supports_default_skills` 声明 `default_skills` 命令（`scan`、`content`、`toggle`、`forget`）。只有默认目录含 `default_revision` 才显示批量入口；`apply_all` 仅提交 `revision`，不接受目标 ID、路径或选择列表。`default_skill_result`（含 `applied_all` 统计）按请求 ID 私发。`default_skills_changed` 只广播失效范围：`template_changed` 刷新系统视图，`sessions_changed` 刷新 Agent 视图；内置开关同时刷新两个视图，旧 Host 继续支持原有范围。当前会话目录仍发 `follows_defaults: false` 兼容旧客户端。
+- `server.supports_default_skills` 声明 `default_skills` 命令（`scan`、`content`、`toggle`、`forget`）。只有默认目录含 `default_revision` 才显示批量入口；`apply_all` 仅提交 `revision`，不接受目标 ID、路径或选择列表。`default_skill_result`（含 `applied_all` 统计）按请求 ID 私发。`default_skills_changed` 只广播失效范围：`template_changed` 刷新系统视图，`sessions_changed` 刷新 Agent 视图。当前会话目录仍发 `follows_defaults: false` 兼容旧客户端。
 
 ## 会话 MCP 的默认层与分享
 
@@ -97,17 +99,17 @@ DIAGRAM
 
 - 直接说「把当前推理档位设为 high」「关闭自动调档」「上下文输入改成 64000」「最多 50 轮」。Agent 通过前台 `"$TIMEM_CLI" self get` 查当前值，用 `self set <字段> <值>` 提交一项，确认后回读。前三项只影响当前 Agent 的活动接入点，轮数作用于当前 Agent。推理档位和输入上限可用 `default` 恢复继承。
 - 无需源码、解释器、服务地址或额外安装。与绘图复用前台命令通道但独立授权。每条前台命令最多 32 次设置请求、一次写入尝试。普通 shell 批准不代替写入确认；切换接入点或当前配置改变时旧确认失效。`timem self --help` 可离线查看；实际读写要求启用 Skill 的 Web Host 主 Worker。
-- `self skills` 查本轮加载的 Skill。`self mcp` 查当前 Agent 选中服务的启用、连接、工具数和待同步状态，不返回凭据或启动参数；两者开关留给用户。`self timers` 查日程，`self timer get <id>` 查正文，`self timer edit <id>` 读 stdin JSON 补丁。编辑须单次确认且允许 Agent 修改；仅改提示不动下次时间，修改日程须给完整新日程。暂停和恢复用定时器面板。
-- 共享接入点：在 Web 会话里发给它 AI 网关部署说明、API 文档或不含密钥的 curl 示例，并说明需要创建还是编辑。Skill 走当前 MEM 的 `self endpoint list/get/validate/save`，JSON 补丁从 stdin 传入：读取和本地校验无写入；每次保存在本会话显示差异并要求单次确认。拒绝或超时不写入，修改时版本不匹配必须重读。保存后 **系统设置 → 模型接入点** 实时更新，已绑定会话在下一次模型请求使用刷新后的路由配置。旧会话保留原选项，请在其 Skill 面板单独打开或显式应用默认值。
+- `self skills` 查当前 Agent 普通 Skill 的配置状态，不含内置项，也不是本轮加载清单。用户要求时可用 `self skill toggle <id> <on|off>`，确认一次后仅保存当前 Agent，从下一 Turn 生效。`self mcp` 查当前 Agent 选中服务的启用、连接、工具数和待同步状态，不返回凭据或启动参数；MCP 开关留给用户。`self timers` 查日程，`self timer get <id>` 查正文，`self timer edit <id>` 读 stdin JSON 补丁。编辑须单次确认且允许 Agent 修改；仅改提示不动下次时间，修改日程须给完整新日程。暂停和恢复用定时器面板。
+- 共享接入点：在 Web 会话里发给它 AI 网关部署说明、API 文档或不含密钥的 curl 示例，并说明需要创建还是编辑。Skill 走当前 MEM 的 `self endpoint list/get/validate/save`，JSON 补丁从 stdin 传入：读取和本地校验无写入；每次保存在本会话显示差异并要求单次确认。拒绝或超时不写入，修改时版本不匹配必须重读。保存后 **系统设置 → 模型接入点** 实时更新，已绑定会话在下一次模型请求使用刷新后的路由配置。旧 Agent 也无需在面板打开这个内置 Skill。
 
 - 按需指南（`guides/`，随 Skill 编入二进制，不生成独立 Skill 条目、不新增常驻槽）：`endpoint-authoring.md`（接入点字段、输入对象与 JSON 示例）、`endpoint-switching.md`（`self endpoint use` 步骤：切自己不需要确认；`--agent <成员 mailbox id>` 给另一个 Agent 切——已确认的同团队管理员→成员直接执行、不发消息、不唤醒目标（目标未绑定接入点也可切），其它有效关系（含跨团队、任一方无团队归属、团队等待角色映射但双方仍经 Host 核验为活动身份）要用户在对话中明确一次性批准，名单里没有/已移除/身份不唯一/读不出或已冻结的身份直接拒绝）、`feishu-connection.md`（飞书连接引导）是从原正文拆出的操作指南，`external-reception.md` 是外部请求接待指南，`local-proxy-workflow.md` 是 Codex 代理搭建、验收与交付的单一指南，与安装资源、独立二进制同源。`SKILL.md` 入口只保留快速定位、可修改范围、运行参数、查询/定时器、通用规则与概要，约 10 KB，保证一次读取即可拿到全部索引；重节拆出是因为默认工具结果预算 16 KiB，入口增长会把后续章节挤出单次读取。Skill 索引在 `timem-aboutme` 行下列出每份指南的名称、适用时机和 URI，供模型按意图自选，不是路由表。外部渠道开启时，运行时指引仍包含外部接待提示；只有 Host 提供 About Me 读取通道时才附上「Reception guide」指针。关闭外部渠道会撤销相应接待提示，不影响团队身份。进行中的一次性任务沿用 memo（压缩后重新提供，可记录指南 URI 与当前步骤），完成后删除 memo；指南中的真实联网或可能计费请求须先获用户明确同意。指南只能在该 Skill 可读时（Host 提供 About Me 通道）用 `readfile` 读取；读取不改变工具可见性或任何授权。
 - 团队角色提示独立于 About Me。Host 分别投影团队名单和本 Agent 已确认的成员身份；Core 将原有四角色中文介绍放在名单前，并从首个模型请求起在运行时指引中按身份提供英文提示：管理员只收到管理提示，其他内置角色收到通用成员提示和本角色专属提示，自定义成员只收到通用成员提示，其职责仍来自团队名单。独立 Agent 或身份未确认时没有角色提示；身份变更或移除后按当前身份重建，压缩不会恢复已撤销的提示。名单中的本人行标 `(you)` 并带邮箱；已有的额外邮箱提醒只对已确认的内置成员省略，自定义成员与独立 Agent 维持既有行为。两份旧角色指南已退役，不再列入 Skill 索引或通过 `readfile` 提供。
 
-当前 Agent 的 Skill 开关、系统默认 Skill 和自定义系统提示词仍只能由用户在面板中修改；Agent 被要求做这些时只说明入口，不用 shell、`memmgr` 或文件工具替代。密钥、私有 CA、审批策略，以及 `self endpoint use … --agent` 以外的其他 Agent 配置不在此 Skill 的可改范围内。工具不执行部署命令、不修改目录或安装文件、不读写凭据、不切换当前模型。密钥和私有 CA 在接入点面板填写；保存不是在线验证。自定义 Chat 的 DeepSeek 风格字段和续轮见[接入点映射](model-endpoint-architecture.md#不增加厂商的接入点映射)，完整示例在 [Skill 原文](../resources/capabilities/skills/timem-aboutme/SKILL.md)。
+系统默认 Skill 和自定义系统提示词只能由用户在面板中修改；普通 Skill 的逐 Agent 修改仅走上述受确认的入口，不能用 `memmgr` 或直接改文件替代。密钥、私有 CA、审批策略，以及 `self endpoint use … --agent` 以外的其他 Agent 配置不在此 Skill 的可改范围内。工具不执行部署命令、不修改目录或安装文件、不读写凭据、不直接改模型目录的能力事实；切换接入点用单独的 `self endpoint use` 流程。密钥和私有 CA 在接入点面板填写；保存不是在线验证。自定义 Chat 的 DeepSeek 风格字段和续轮见[接入点映射](model-endpoint-architecture.md#不增加厂商的接入点映射)，完整示例在 [Skill 原文](../resources/capabilities/skills/timem-aboutme/SKILL.md)。
 
 ## 生效、失效与分享
 
-- 每个 Session 独立原子保存 `skills.json`（最多 24 个自定义目录、64 个显式选择）。同名只选一个来源。产品内置选择绑定固定产品 URI，旧版合法的正文哈希在读取时兼容，随二进制升级而保留显式启停；不因同名外部文件而激活。外部 Skill 的选择仍绑定可见路径、解析后的实际文件和正文摘要；换目录、修改文件或重新指向别处后，旧版本不会自动授权新内容。无效选择可清除，再预览并重新启用。
+- 每个 Session 独立原子保存 `skills.json`（最多 24 个自定义目录、64 个显式选择）。同名只选一个来源。产品内置选择绑定固定产品 URI，旧版合法的正文哈希在读取时兼容，随二进制升级使用当前内置正文，不继承旧版关闭项；不因同名外部文件而激活。外部 Skill 的选择仍绑定可见路径、解析后的实际文件和正文摘要；换目录、修改文件或重新指向别处后，旧版本不会自动授权新内容。无效选择可清除，再预览并重新启用。
 - 添加或移除目录、启停 Skill 和接收分享只更新保存的设置，不发起模型请求。空闲时，下次独立任务启动即读取最新设置；忙碌时，当前任务的工具续轮或同轮补充不会因此刷新 Skill 列表，等下一项独立任务（含排队后启动的任务）再读取。显式切换工作目录会单独触发重新校验，不为每轮工具调用遍历目录。
 - 外部文件被修改或删除后，按旧版本标识预览会返回 `skill_stale`；下一次装配不会自动注入未重新启用的新版本条目。文件版本校验不是沙箱：普通 `readfile` 按路径读取当时的内容，并不锁定到已预览的版本。仅启用可信来源；引用文件、脚本和命令仍受正常权限与审批限制。
 - 面板目录对每个失效项附带类型化详情 `inactive_details`（与 `inactive` 同序；无失效项时省略该字段）：`changed`（同根同路径下有新的有效版本，带当前 ID）、`invalid`（文件读到但 frontmatter 不合法）、`unavailable`（缺失、不可读、改名或链接不合格），以及 `provenance: proven | unproven`。`proven` 表示已证明是用户当初审阅的同一来源：旧版本 ID 原样回来，或启用时记录的实际文件就是现在被修改的那个；`unproven` 表示无来源记录（旧版条目）或链接改指向别处。详情不含实际物理路径。

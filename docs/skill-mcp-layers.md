@@ -1,7 +1,6 @@
 # Skill / MCP 三层配置
 
-本文定义系统默认、会话、分享到组三层的职责和操作逻辑。实现以本文为准；变更时同步修改
-`session-skills.md`、`web-ui-feature-test-matrix.md` 和 `feature-test-management.md`。
+系统默认和逐 Agent 选择是持久配置；分享到组是一次性操作，不是第三份长期覆盖配置。Host 确定 MEM 与目标 Agent，Core 应用选择和合并规则，Web 按权威结果更新。在代码中从 [Session Skill 命令](../core/session/src/skills.rs) 和 [Host 命令处理](../applications/timem/src/server.rs) 进入。变更时同步 [Skill 操作指南](session-skills.md)、[Web 测试矩阵](web-ui-feature-test-matrix.md) 和 [功能测试登记](feature-test-management.md)。
 
 ## 三层
 
@@ -26,7 +25,7 @@ MCP 的服务定义（命令、URL、密钥）一直是 MEM 级、所有会话�
   有效配置为起点保存一份副本，此后不再跟随默认。关闭全部也算一次修改。
 - 仅查看不产生副本。
 - 没有跟随标记的旧会话视为独立配置，保留原有启用列表（包括空列表）。
-- 恢复仍在跟随的会话时，使用 MEM 当前默认值。默认开关不影响现有连接，也不能被旧编辑表单覆盖。
+- 恢复仍在跟随的会话时，使用 MEM 当前默认值。修改默认选择不等于编辑服务定义；旧定义编辑表单不能覆盖较新的默认标记。
 - 无法读取的会话配置不回退到默认，按空处理并报告。
 
 ## 分享到组
@@ -63,7 +62,7 @@ MCP 的服务定义（命令、URL、密钥）一直是 MEM 级、所有会话�
 
 ## 相关测试
 
-- Host：`mcp_default_is_followed_by_new_sessions_and_only_by_them`、
+- [Host](../applications/timem/tests/unit/web_host_tests.rs)：`mcp_default_is_followed_by_new_sessions_and_only_by_them`、
   `mcp_group_share_adds_missing_servers_to_group_peers_only`、
   `mcp_group_share_without_a_group_or_servers_changes_nothing`、
   `builtin_skills_stay_on_for_every_agent_and_cannot_be_switched_at_any_level`、
