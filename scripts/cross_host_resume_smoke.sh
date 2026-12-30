@@ -63,7 +63,6 @@ session = {
         "TIMEM_MODEL": "fake-cross-host-model",
         "TIMEM_API_PROTOCOL": "openai-compatible",
         "TIMEM_RESPONSE_PROTOCOL": "xml",
-        "TIMEM_BASH_APPROVAL": "approve",
         "TIMEM_WORK_INSTRUCTIONS": "off",
     },
     "state": "ready",
@@ -132,7 +131,6 @@ TIMEM_API_PROTOCOL=openai-compatible \
 TIMEM_RESPONSE_PROTOCOL=xml \
 TIMEM_BASE_URL="http://127.0.0.1:$port/v1" \
 TIMEM_MODEL=fake-cross-host-model \
-TIMEM_BASH_APPROVAL=approve \
 TIMEM_WORK_INSTRUCTIONS=off \
 "$binary" \
   --shell \

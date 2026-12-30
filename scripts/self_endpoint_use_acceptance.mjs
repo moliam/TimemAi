@@ -1,4 +1,4 @@
-// Real-Host acceptance for `self endpoint use <id> [reasoning_effort <level|default>]`.
+// Real-Host acceptance for self and cross-Agent `self endpoint use`.
 //
 // Runs the real `timem` binary (an isolated MEM and port, two model endpoints
 // that both point at an in-process fake OpenAI-compatible model), drives the
@@ -6,9 +6,9 @@
 //   S1 read      : `self get` reports the active endpoint, effective reasoning
 //                  level, the Agent's override and the allowed levels, and
 //                  never leaks the endpoint secret / base URL.
-//   S2 decline   : the write asks for exactly one confirmation; declining
+//   S2 decline   : a cross-Agent switch asks for exactly one confirmation; declining
 //                  leaves the active endpoint and override untouched.
-//   S3 accept    : accepting switches to the target in one step, applies the
+//   S3 self      : direct self-switch switches to the target in one step, applies the
 //                  requested reasoning override, and the returned `current`
 //                  read-back names the target and the override (no secrets).
 //   S4 effective : the very next model request is sent with the target
@@ -18,6 +18,7 @@
 //   S6 list pages: `self endpoint list` is paged and does not grow `self get`.
 //   S7 bystander : a second Agent bound to the same source endpoint keeps
 //                  its route, override and reasoning after the switch.
+//   S8 approve   : accepting a cross-Agent change updates only its target.
 //   A1 bearer    : every real model request carries the secret of the endpoint
 //                  that owns the requested model (both share one URL).
 //
@@ -32,7 +33,7 @@ import { join, resolve } from "node:path";
 const binary = process.argv[2] && resolve(process.argv[2]);
 if (!binary) { console.error("usage: node scripts/self_endpoint_use_acceptance.mjs <path-to-timem>"); process.exit(2); }
 
-const PORT = 18531;
+const PORT = Number(process.env.TIMEM_ENDPOINT_TEST_PORT ?? 18531);
 const localBase = `http://127.0.0.1:${PORT}`;
 const ENDPOINT_CONFIRM = "core.user.endpoint.request";
 const SECRET_A = "SECRET_KEY_A_7f3a";
@@ -73,6 +74,7 @@ const parseCli = (text) => {
   return null;
 };
 const model = createServer(async (req, res) => {
+  if (req.url === "/releases/latest") { res.writeHead(404).end(); return; }
   let body = ""; for await (const chunk of req) body += chunk;
   if (body.includes("timem_capability_probe")) { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ choices: [{ message: { content: "probe unsupported" } }] })); return; }
   const parsed = JSON.parse(body);
@@ -129,7 +131,8 @@ const model = createServer(async (req, res) => {
     const target = userText.match(/SELF_ENDPOINT_USE use (\S+)/)?.[1] ?? "ep-b";
     const level = userText.match(/level=(\S+)/)?.[1];
     const reasoning = level ? ` reasoning_effort ${level}` : "";
-    call = toolCall("run_bash", { cmd: `"$TIMEM_CLI" self endpoint use ${target}${reasoning}`, timeout_ms: 20000 }, "call_use");
+    const agent = userText.match(/agent=(id_[a-z0-9]+)\b/)?.[1];
+    call = toolCall("run_bash", { cmd: `"$TIMEM_CLI" self endpoint use ${target}${reasoning}${agent ? ` --agent ${agent}` : ""}`, timeout_ms: 20000 }, "call_use");
   } else call = toolCall("task_finished", { summary: "SELF_ENDPOINT_USE_OK" }, "call_fin");
   const payload = {
     choices: [{ message: { role: "assistant", content: null, tool_calls: [call] }, finish_reason: "tool_calls" }],
@@ -156,7 +159,7 @@ async function startHost(mem) {
   const args = ["--no-open", "--space", mem, "--port", String(PORT)];
   const host = spawn(binary, args, {
     cwd: mem,
-    env: { PATH: process.env.PATH, HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "model-a", TIMEM_WORK_INSTRUCTIONS: "off" },
+    env: { PATH: process.env.PATH, HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_UPGRADE_BASE_URL: `http://127.0.0.1:${model.address().port}`, TIMEM_MODEL: "model-a", TIMEM_WORK_INSTRUCTIONS: "off" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = "";
@@ -187,7 +190,7 @@ async function startHost(mem) {
     await new Promise((res, rej) => { ws.addEventListener("open", res, { once: true }); ws.addEventListener("error", rej, { once: true }); });
     const send = (command) => ws.send(JSON.stringify(command));
     await waitFor(() => inbox.some((e) => e.type === "hello" && e.snapshot?.server?.restoring !== true), "restore");
-    return { host, logs: () => logs, redact, waitFor, stop, send, inbox: () => inbox, resetInbox: () => { inbox.length = 0; } };
+    return { host, logs: () => logs, redact, waitFor, stop, send, inbox: () => inbox };
   } catch (error) { await stop(); throw error; }
 }
 
@@ -200,13 +203,13 @@ const topicsDump = (h) => JSON.stringify(h.inbox()
   .filter((e) => /topic|decision|confirm|approval/i.test(e.type) || JSON.stringify(e).includes("endpoint.request"))
   .map((e) => ({ type: e.type, topic: e.event?.topic?.name ?? e.payload?.topic?.name ?? e.topic_name, payload_keys: e.event?.payload ? Object.keys(e.event.payload) : e.payload ? Object.keys(e.payload) : undefined }))
   .slice(0, 6));
-async function answerConfirmation(h, decision, sessionId, beforeReply) {
+async function answerConfirmation(h, decision, sessionId, beforeReply, since) {
   // The confirmation must arrive before the turn ends; a CLI error before the
   // confirmation (unknown target, unsupported level, no active Agent) ends the
   // turn without any topic and is reported with the CLI text.
   let cliAtTimeout = "";
   const request = await h.waitFor(() => {
-    const topic = h.inbox().find((e) => e.type === "core_topic" && e.event?.topic?.name === ENDPOINT_CONFIRM);
+    const topic = h.inbox().slice(since).find((e) => e.session_id === sessionId && e.type === "core_topic" && e.event?.topic?.name === ENDPOINT_CONFIRM);
     if (topic) {
       return {
         session_id: topic.session_id, worker_id: topic.event.worker_id,
@@ -214,7 +217,7 @@ async function answerConfirmation(h, decision, sessionId, beforeReply) {
         message: topic.event.payload?.request?.message ?? "", attributes: topic.event.topic.attributes,
       };
     }
-    if (h.inbox().some((e) => e.type === "turn_finished" && e.session_id === sessionId)) {
+    if (h.inbox().slice(since).some((e) => e.type === "turn_finished" && e.session_id === sessionId)) {
       cliAtTimeout = seen.toolTexts.slice(-1).join("\n");
       throw new Error(`turn finished before any endpoint confirmation; last CLI output:\n${cliAtTimeout}`);
     }
@@ -270,7 +273,7 @@ async function waitSessionIdle(h, sessionId) {
 }
 async function driveTurn(h, sessionId, text, { decide, beforeReply } = {}) {
   await waitSessionIdle(h, sessionId);
-  h.resetInbox();
+  const since = h.inbox().length;
   scenarioState = { name: text.replace(/^.*SELF_ENDPOINT_USE /, "").trim(), plan: text };
   const cliBefore = seen.cliOutputs.length;
   const command_id = `in-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -282,13 +285,13 @@ async function driveTurn(h, sessionId, text, { decide, beforeReply } = {}) {
   if (ack.status === "rejected") throw new Error(`turn_submit rejected for "${text}": ${JSON.stringify(ack)}\n${h.redact(h.logs()).split("\n").slice(-6).join("\n")}`);
   let confirmed = null;
   if (decide) {
-    confirmed = await answerConfirmation(h, decide, sessionId, beforeReply);
+    confirmed = await answerConfirmation(h, decide, sessionId, beforeReply, since);
   }
-  await h.waitFor(() => h.inbox().some((e) => e.type === "turn_finished" && e.session_id === sessionId), `turn completion for "${text}"`, 90000);
+  await h.waitFor(() => h.inbox().slice(since).some((e) => e.type === "turn_finished" && e.session_id === sessionId), `turn completion for "${text}"`, 90000);
   await sleep(500); // let the task_finished tool result and trailing projections land
   try { await waitSessionIdle(h, sessionId); } catch { /* best effort; the next driveTurn waits again */ }
   const outputs = seen.cliOutputs.slice(cliBefore);
-  const confirmations = h.inbox().filter((e) => e.type === "core_topic" && e.event?.topic?.name === ENDPOINT_CONFIRM).length;
+  const confirmations = h.inbox().slice(since).filter((e) => e.session_id === sessionId && e.type === "core_topic" && e.event?.topic?.name === ENDPOINT_CONFIRM).length;
   return { outputs, confirmed, confirmations };
 }
 
@@ -345,14 +348,14 @@ try {
   }
   // S2 decline keeps everything
   {
-    const { outputs, confirmed } = await driveTurn(h, sessionId, "SELF_ENDPOINT_USE use ep-b level=high", { decide: "decline" });
+    const { outputs, confirmed } = await driveTurn(h, sessionId, `SELF_ENDPOINT_USE use ep-b level=high agent=id_${other}`, { decide: "decline" });
     assert(confirmed, "S2 a confirmation was requested");
-    assert(confirmed.message.includes("ep-a") && confirmed.message.includes("ep-b"), `S2 confirmation names current and target\n${confirmed.message}`);
+    assert(confirmed.message.includes("ep-a") && confirmed.message.includes("ep-b") && confirmed.message.includes(`id_${other}`), `S2 confirmation names current and target\n${confirmed.message}`);
     const use = selfUse(outputs);
     assert(use, `S2 use output parsed\n${rawOf(outputs)}`);
     assert(use.error === "endpoint_not_approved" && use.ok === false, `S2 declined write reports endpoint_not_approved\n${rawOf(outputs)}`);
     // read back
-    const r = await driveTurn(h, sessionId, "SELF_ENDPOINT_USE read");
+    const r = await driveTurn(h, other, "SELF_ENDPOINT_USE read");
     const get = selfGet(r.outputs);
     assert(get.endpoint_id === "ep-a" && get.reasoning_override == null, `S2 after decline still ep-a without override, got ${JSON.stringify(get)}`);
     pass("S2 declined confirmation leaves endpoint and override untouched");
@@ -366,20 +369,20 @@ try {
       await h.waitFor(() => h.inbox().slice(start).some(e => e.type === "model_endpoints_updated"
         && e.endpoints.some(ep => ep.id === original.id && ep.name === name)), command_id);
     };
-    const { outputs } = await driveTurn(h, sessionId, "SELF_ENDPOINT_USE use ep-b level=high", {
+    const { outputs } = await driveTurn(h, sessionId, `SELF_ENDPOINT_USE use ep-b level=high agent=id_${other}`, {
       decide: "accept", beforeReply: () => replace("edit-pending", "edited-during-confirmation"),
     });
     assert(selfUse(outputs)?.error === "endpoint_revision_conflict", "S2a stale confirmation rejected");
-    const current = selfGet((await driveTurn(h, sessionId, "SELF_ENDPOINT_USE read")).outputs);
+    const current = selfGet((await driveTurn(h, other, "SELF_ENDPOINT_USE read")).outputs);
     assert(current.endpoint_id === "ep-a" && current.reasoning_override == null, "S2a route unchanged");
     await replace("restore-target", original.name);
     pass("S2a intervening target edit invalidates approval");
   }
-  // S3 accept switches in one step with the override
+  // S3 self switches in one step with the override
   {
     const reqBeforeSwitch = seen.requestCount ?? 0;
-    const { outputs, confirmed } = await driveTurn(h, sessionId, "SELF_ENDPOINT_USE use ep-b level=high", { decide: "accept" });
-    assert(confirmed, "S3 a confirmation was requested");
+    const { outputs, confirmations } = await driveTurn(h, sessionId, "SELF_ENDPOINT_USE use ep-b level=high");
+    assert(confirmations === 0, "S3 self switch does not ask for endpoint confirmation");
     const use = selfUse(outputs);
     assert(use, `S3 use output parsed\n${rawOf(outputs)}`);
     assert(use.error === undefined, `S3 accepted write reports no error\n${rawOf(outputs)}`);
@@ -394,7 +397,7 @@ try {
     const [start, continuation] = seen.requests.slice(reqBeforeSwitch);
     assert(start?.model === "model-a" && start.effort === "medium" && !start.hasToolResult, "switch starts on A without a new result");
     assert(continuation?.hasToolResult && continuation.model === "model-b" && continuation.effort === "high", "first tool continuation uses B/high");
-    pass("S3 accepted and read back", `#${start.n} A/medium → #${continuation.n} B/high`);
+    pass("S3 direct self switch and read-back", `#${start.n} A/medium → #${continuation.n} B/high`);
     // "不改共享接入点定义": the two shared definitions keep their revisions.
     const l = await driveTurn(h, sessionId, "SELF_ENDPOINT_USE list");
     const listAfter = l.outputs.find((x) => x.json?.endpoints)?.json;
@@ -453,6 +456,14 @@ try {
   assert(control?.endpoint_id === "ep-a" && control.reasoning_override == null && control.reasoning_effort === "medium", "S7 control settings");
   assert(routes.length >= 2 && routes.every(r => r.model === "model-a" && r.effort === "medium"), "S7 control route");
   pass("S7 control Agent still uses A/medium without override");
+  // A matching acceptance must still authorize the independent operation.
+  const approved = await driveTurn(h, sessionId, `SELF_ENDPOINT_USE use ep-b level=medium agent=id_${other}`, { decide: "accept" });
+  assert(approved.confirmations === 1 && selfUse(approved.outputs)?.switched === true, `S8 accepted cross-Agent write: ${rawOf(approved.outputs)}`);
+  const target = selfGet((await driveTurn(h, other, "SELF_ENDPOINT_USE read")).outputs);
+  const caller = selfGet((await driveTurn(h, sessionId, "SELF_ENDPOINT_USE read")).outputs);
+  assert(target?.endpoint_id === "ep-b" && target.reasoning_override === "medium", "S8 acceptance changes the target");
+  assert(caller?.endpoint_id === "ep-b" && caller.reasoning_override === "high", "S8 the caller keeps its own settings");
+  pass("S8 matching approval switches only the independent target");
   // Every non-probe request carried the bearer of the endpoint that owns the
   // requested model (both endpoints share one URL, so only the secret tells).
   assert(!seen.authMismatch?.length, `authorization bearer mismatch on ${seen.authMismatch?.length ?? 0} request(s): ${JSON.stringify(seen.authMismatch ?? [])}`);

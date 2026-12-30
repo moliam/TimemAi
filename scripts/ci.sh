@@ -176,7 +176,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     timed_out_job_keeps_owned_setsid_descendant_until_explicit_cancellation \
     supervisor_waits_for_managed_process_group_after_launcher_exits \
     normal_bash_cancel_terminates_the_entire_process_group \
-    session_turn_stop_cancels_parallel_bash_after_approval \
+    session_turn_stop_cancels_ordinary_parallel_bash \
     one_refresh_orders_multiple_exits_by_completion_publication \
     read_only_running_query_never_consumes_a_terminal_update \
     concurrent_refresh_delivers_each_terminal_update_exactly_once \
@@ -236,8 +236,8 @@ for mode in --http-native --http-xml; do
   done
 done
 
-stage "== General HTTP Ask start failure and restart =="
-node scripts/external_start_failure_smoke.mjs target/release/timem
+stage "== General HTTP unanswered receipt and restart =="
+node scripts/external_receipt_restart_smoke.mjs "${CARGO_TARGET_DIR:-target}/release/timem"
 
 stage "== Checked Team Skill share native receipt =="
 node applications/timem/tests/skill_reload_share_loopback.mjs "${CARGO_TARGET_DIR:-target}/release/timem" auto - group-conflicts

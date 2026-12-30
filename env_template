@@ -61,14 +61,8 @@
 #   capabilities/skills/<skill_id>/skill.yaml
 # export TIMEM_CAPABILITIES_DIR=capabilities
 
-# Bash approval policy.
-# ask: prompt before bash execution.
-# approve: execute requested bash actions directly.
-# export TIMEM_BASH_APPROVAL=approve
-
 # Work directory instruction files.
-# silent: automatically load AGENTS.md/CLAUDE.md from the current working directory and notify.
-# ask: ask before loading.
+# silent: automatically load selected instruction files without asking (default).
 # off: do not load them.
 # export TIMEM_WORK_INSTRUCTIONS=silent
 

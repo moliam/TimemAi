@@ -60,8 +60,9 @@ answer exists yet), `session_busy`.
   Turn history; after a
   Host restart restored Turns are history-only and are never re-executed.
 - **Scoped startup failures.** Validation or staging rejection creates no Turn. Once the initial history and session writes succeed, an input remains on its original Turn even if work cannot start. The WebUI shows a failed completion (`ModelError`, zero calls); authorized scoped reads report `unanswered` with no replies. Retrying the same ID within retained history does not re-execute it. A file grant is still required to POST files. History and session writes are separate, not atomic. An initial write failure can leave a history entry even if the in-memory change is rolled back. On a later startup error, the live failure is published even if storage fails: a missing completion record may lose the failure on reload, while a failed session update can leave stale session metadata.
-- **Approvals stay in the WebUI.** A Session in `work-instructions: ask` mode
-  parks the Turn in `waiting_user`; the API reports it but cannot resolve it.
+- **Confirmations belong to the Host UI.** The API does not resolve user
+  confirmations. Selected work instructions load without a confirmation in
+  `silent` mode and are not loaded in `off` mode.
 - **Narrow projection.** Status/outputs never include tool payloads, topics,
   reasoning, paths, model configuration or credentials.
 - **Bounds.** 64 KiB text-only body or 3 MiB with attachments, 32 concurrent submits, 64 concurrent waits,

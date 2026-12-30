@@ -88,7 +88,6 @@ spawn env \
     TIMEM_API_PROTOCOL=openai-compatible \
     TIMEM_BASE_URL=http://127.0.0.1:$port/v1 \
     TIMEM_MODEL=fake-stress-model \
-    TIMEM_BASH_APPROVAL=approve \
     $binary --shell --space $memory_dir
 if {[info exists env(TIMEM_RUNTIME_IO_PID_FILE)] && $env(TIMEM_RUNTIME_IO_PID_FILE) ne ""} {
     set marker [open $env(TIMEM_RUNTIME_IO_PID_FILE) "w"]

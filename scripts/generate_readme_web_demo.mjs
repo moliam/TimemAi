@@ -105,7 +105,7 @@ function session(id, name, groupId, ordinal, cwd, withIntroduction = false) {
       model: "gpt-5.6", api_protocol: "openai-compatible", response_protocol: "xml",
       base_url: "http://127.0.0.1:8080/v1", timeout_secs: 120,
       max_llm_input_tokens: 200000, max_llm_output_tokens: 10000,
-      stream: true, max_rounds: "unlimited", bash_approval: "ask",
+      stream: true, max_rounds: "unlimited",
       work_instructions: "silent", api_key_configured: true,
     },
     contexts: [{ context_id: `context-${id}`, current_dir: cwd, worker_ids: [`worker-${id}`] }],

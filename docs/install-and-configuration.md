@@ -442,7 +442,6 @@ Common values:
 
 ```bash
 export TIMEM_SPACE=/absolute/path/to/mem
-export TIMEM_BASH_APPROVAL=approve
 export TIMEM_WORK_INSTRUCTIONS=silent
 ```
 
@@ -452,8 +451,8 @@ from a desktop launcher whose `PATH` lacks the package manager's bin directory.
 
 `TIMEM_WORK_INSTRUCTIONS` controls Claude/Codex-compatible instruction loading:
 
-- `silent`: auto-load and notify
-- `ask`: ask the host UI
+- `silent` (default): load selected instructions automatically, without prompting
+- Legacy `ask` is treated as `silent` on startup and when restoring saved settings.
 - `off`: do not load
 
 Resident instruction candidates are discovered per session. Project scope
@@ -488,13 +487,17 @@ Either way a read failure is never a removal: the last accepted block stays
 anchored and keeps being re-injected after every context compaction, and when a
 compaction of the primary context completes the Host re-sends the freshly loaded
 block (or the unavailable note) through the runtime supplement shuttle. An
-explicit removal (no candidate files, mode `off`, deselected files, or `ask`
-without approval) still clears the block for the rest of the turn.
+explicit removal (no candidate files, mode `off`, or deselected files) still
+clears the block for the rest of the turn.
 
-`TIMEM_BASH_APPROVAL` controls model-requested command approval:
-
-- `ask`: prompt before risky/local command execution
-- `approve`: approve by policy for the current host; this is the default when unset
+Bash uses the same automatic execution policy in Web and Shell. Command
+validation, process containment, timeouts, and cancellation still apply.
+Independent confirmations (for example, approval to switch another Agent's
+endpoint when required) are unchanged. The old `TIMEM_BASH_APPROVAL` setting and
+`--bash-approval ask|approve` startup flag are accepted for compatibility but
+no longer control execution. An explicit legacy `ask` produces a startup
+notice once per managed MEM, shared between Web and Shell, even if no browser
+opens. Timem does not modify external configuration files.
 
 `TIMEM_INCLUDE_REASONING_IN_CONTEXT` mirrors the system switch "思维链加入上下文"
 (`on`/`off`): `on` replays the provider reasoning of each model response into the

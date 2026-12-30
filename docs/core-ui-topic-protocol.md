@@ -204,9 +204,7 @@ Current names:
 
 - `core.user.approval.request`
 - `core.user.round_limit.request`
-- `core.user.output_expand.request`
 - `core.user.stale_context.request`
-- `core.user.work_instruction_load.request`
 
 Common payload:
 
@@ -219,7 +217,7 @@ state:
   name: waiting_user | waiting_user_with_timeout
   timeout_ms?: integer
 payload:
-  kind: user_approval | round_limit_continue | output_expansion | stale_context_continue | work_instruction_load
+  kind: user_approval | round_limit_continue | stale_context_continue
   safe_default: accept | decline
   timeout_ms?: integer
   request: object
