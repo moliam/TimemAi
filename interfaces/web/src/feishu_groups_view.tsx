@@ -75,11 +75,14 @@ type Props = {
   addsGroups: boolean;
   onChange: (groups: Map<string, string>) => void;
   onConfirm: (confirmed: boolean) => void;
-  onBack: () => void;
-  onDone: () => void;
+  actionLabel: string;
+  canAct: boolean;
+  refreshing: boolean;
+  error?: string;
+  onAction: () => void;
 };
 
-export function FeishuGroupsView({ sessionId, profile, multi, groups, confirmed, addsGroups, onChange, onConfirm, onBack, onDone }: Props) {
+export function FeishuGroupsView({ sessionId, profile, multi, groups, confirmed, addsGroups, onChange, onConfirm, actionLabel, canAct, refreshing, error, onAction }: Props) {
   const t = useT();
   const { scan, pause, resume, restart } = useGroupScan(sessionId, profile);
   const [query, setQuery] = useState("");
@@ -122,7 +125,7 @@ export function FeishuGroupsView({ sessionId, profile, multi, groups, confirmed,
     </label>
   </li>;
   return <>
-    <div className="external-access-group-tools">
+    <div className="external-access-group-tools" inert={refreshing}>
       <input ref={search} type="search" autoComplete="off" aria-label={t("externalAccess.feishuGroupsSearch")} placeholder={t("externalAccess.feishuGroupsSearch")}
         value={query} onChange={event => setQuery(event.target.value)} />
       <div className="external-access-group-filter">
@@ -138,7 +141,7 @@ export function FeishuGroupsView({ sessionId, profile, multi, groups, confirmed,
         {t(groups.size >= limit ? "externalAccess.feishuGroupsAtLimit" : "externalAccess.feishuGroupsAllLimit", { limit })}
       </p>}
     </div>
-    <div className="external-access-groups-scroll" data-testid="feishu-groups-scroll">
+    <div className="external-access-groups-scroll" inert={refreshing} data-testid="feishu-groups-scroll">
       <div className="external-access-group-progress">
         {scan.status === "loading" && <><p role="status">{t("externalAccess.feishuGroupsLoading", { count: scan.groups.size })}</p><button type="button" className="secondary" onClick={() => { search.current?.focus({ preventScroll: true }); pause(); }}>{t("externalAccess.feishuGroupsPause")}</button></>}
         {scan.status === "paused" && <><p role="status">{t("externalAccess.feishuGroupsPaused")}</p><button type="button" className="secondary" onClick={() => { search.current?.focus({ preventScroll: true }); resume(); }}>{t("externalAccess.feishuGroupsResume")}</button></>}
@@ -158,13 +161,13 @@ export function FeishuGroupsView({ sessionId, profile, multi, groups, confirmed,
       </p>}
     </div>
     <footer className="external-access-actions external-access-group-actions">
-      {addsGroups && <div className="external-access-group-risk" data-testid="feishu-group-risk">
+      {addsGroups && !refreshing && <div className="external-access-group-risk" data-testid="feishu-group-risk">
         <p id={`${ids}-risk`}>{t("externalAccess.feishuGroupsRisk")}</p>
         <label className="external-access-group-check"><input type="checkbox" checked={confirmed} aria-describedby={`${ids}-risk`}
           onChange={event => onConfirm(event.target.checked)} />{t("externalAccess.feishuGroupsConfirm")}</label>
       </div>}
-      <div className="external-access-group-buttons"><button type="button" className="secondary" onClick={onBack}>{t("common.cancel")}</button>
-        <button type="button" className="primary" disabled={addsGroups && !confirmed} onClick={onDone}>{t("externalAccess.feishuGroupsDone")}</button></div>
+      {error && <p className="external-access-error" role="alert">{error}</p>}
+      <button type="button" className="primary" data-refresh={refreshing || undefined} disabled={!canAct} onClick={onAction}>{actionLabel}</button>
     </footer>
   </>;
 }

@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { ArrowLeft, ChevronRight, LoaderCircle, MessageSquareText, RefreshCw, X } from "lucide-react";
 import { useT, type StringKey, type TParams } from "./i18n";
 import { copyTextToClipboard, useTimedClipboardCopy } from "./clipboard_copy";
-import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, FEISHU_GROUP_LIMIT, savedScopes, sameScope, addsScopeIds, scopeChanges, scopeFromSelection, scopeIds, scopeGroupName, groupSaveMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope, type ScopeDrafts } from "./external_access";
+import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, FEISHU_GROUP_LIMIT, planAccessSave, rebaseAccessDraft, sameScope, addsScopeIds, scopeFromSelection, scopeIds, scopeGroupName, groupSaveMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope } from "./external_access";
 import { FeishuGroupsView } from "./feishu_groups_view";
 import "./external_access_panel.css";
 export type { ExternalAccessProfile, ExternalAccessProjection, ExternalAccessSettings } from "./external_access";
@@ -15,6 +15,15 @@ async function requestProjection(sessionId: string, init: RequestInit): Promise<
   });
   const body = await response.json().catch(() => null);
   return { status: response.status, body: body && typeof body === "object" ? body : { error: "" } };
+}
+
+// A transport success alone is not evidence of a saved binding or listener.
+function hasProjection(body: ExternalAccessProjection | ExternalAccessError, requireBindings: boolean): body is ExternalAccessProjection {
+  if (!("api_available" in body) || typeof body.api_available !== "boolean" || !Array.isArray(body.profiles)
+    || !(body.general_enabled === null || typeof body.general_enabled === "boolean")) return false;
+  if (!body.feishu_bindings) return !requireBindings && (body.feishu_profile === null || typeof body.feishu_profile === "string")
+    && typeof body.feishu_running === "boolean";
+  return Array.isArray(body.feishu_bindings) && body.feishu_bindings.every(row => typeof row?.profile === "string" && typeof row.running === "boolean");
 }
 
 type Tab = "general" | "feishu";
@@ -41,11 +50,11 @@ export function ExternalAccessPanel(props: Props) {
   const [notice, setNotice] = useState<StringKey>();
   const [noticeParam, setNoticeParam] = useState<TParams>();
   const [error, setError] = useState<StringKey>();
+  const [unknownSave, setUnknownSave] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
-  // Per-binding scope drafts (UI-transient). Re-based on the Host projection
-  // whenever it is applied: a binding whose saved scope now equals the draft
-  // drops out of the draft; anything the user still changes stays.
-  const [scopeDrafts, setScopeDrafts] = useState<ScopeDrafts>({});
+  const [retryProfiles, setRetryProfiles] = useState<string[]>([]);
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<FeishuProbeResult>();
   const [groupEdit, setGroupEdit] = useState<GroupEdit>();
   const [discardGroups, setDiscardGroups] = useState(false);
   const groupsHeading = useRef<HTMLHeadingElement>(null);
@@ -53,20 +62,27 @@ export function ExternalAccessPanel(props: Props) {
   const discardKeep = useRef<HTMLButtonElement>(null);
   const groupBinding = groupEdit && projection ? projectedBindings(projection).find(binding => binding.profile === groupEdit.profile) : undefined;
   const savedGroupScope = groupBinding ? bindingScope(groupBinding) : undefined;
-  const initialGroupEdit = groupEdit ? scopeDrafts[groupEdit.profile] : undefined;
   const requestedScope = groupEdit ? scopeFromSelection(groupEdit.groups) : undefined;
-  const groupDirty = !!requestedScope && (!sameScope(requestedScope, initialGroupEdit?.scope ?? savedGroupScope) || groupEdit?.confirmed !== (initialGroupEdit?.confirmed ?? false));
-  const scopesSupported = projection?.feishu_scopes_supported === true || projection?.feishu_multi_group_supported === true;
-  const inGroups = !!groupBinding;
+  const groupDirty = !!requestedScope && !sameScope(requestedScope, savedGroupScope);
+  const inGroups = !!groupEdit;
+  const plan = projection && draft && !loadError && !unknownSave ? planAccessSave(projection, draft, groupEdit && requestedScope
+    ? { profile: groupEdit.profile, scope: requestedScope, confirmed: groupEdit.confirmed } : tab) : undefined;
+  const hideCleanSave = tab === "feishu" && projection?.feishu_save_and_connect_supported && !plan;
+  const edited = !!draft && !!projection && canSubmit(draft, projection).edited;
+  const saveLabel = unknownSave ? t("externalAccess.refreshStatus") : busy === "save" ? t("externalAccess.saving")
+    : plan?.payload.save_and_connect || (groupEdit && projection?.feishu_save_and_connect_supported)
+      ? t("externalAccess.saveAndConnect") : t("externalAccess.save");
   useLayoutEffect(() => {
     if (inGroups) {
       if (discardGroups) discardKeep.current?.focus();
       else groupsHeading.current?.focus();
-    } else if (groupTrigger.current) {
-      groupTrigger.current.focus();
+    } else if (groupTrigger.current && !busy) {
+      const trigger = groupTrigger.current;
+      const replacement = Array.from(dialog.current?.querySelectorAll<HTMLButtonElement>(".external-access-group-entry") ?? []).find(button => button.getAttribute("aria-label") === trigger.getAttribute("aria-label"));
+      (replacement ?? trigger).focus({ preventScroll: true });
       groupTrigger.current = null;
     }
-  }, [inGroups, discardGroups]);
+  }, [inGroups, discardGroups, busy]);
   const alive = useRef(true);
   useEffect(() => () => { alive.current = false; }, []);
   useEffect(() => {
@@ -77,21 +93,28 @@ export function ExternalAccessPanel(props: Props) {
 
   const apply = (next: ExternalAccessProjection, keepError = false) => {
     if (!alive.current) return;
-    const prior = new Map((projection ? projectedBindings(projection) : []).map(binding => [binding.profile, bindingScope(binding)]));
+    const sameMem = projection && next.mem_epoch === projection.mem_epoch;
     setProjection(next);
-    setDraft(draftFrom(next));
-    setScopeDrafts(current => {
-      const merged: ScopeDrafts = {};
-      const saved = new Map(projectedBindings(next).map(binding => [binding.profile, bindingScope(binding)]));
-      for (const [profile, entry] of Object.entries(current)) {
-        if (!saved.has(profile)) continue; // binding gone: its draft is moot
-        if (sameScope(entry.scope, saved.get(profile))) continue; // saved as asked: nothing to send
-        // A conflict can change which IDs this draft is adding. Consent was
-        // for the old saved baseline, not for changes made in another client.
-        merged[profile] = sameScope(prior.get(profile), saved.get(profile)) ? entry : { ...entry, confirmed: false };
-      }
-      return merged;
-    });
+    const saved = draftFrom(next);
+    if (sameMem && draft) {
+      const before = draftFrom(projection);
+      const rebased = rebaseAccessDraft(before, draft, saved);
+      // A renamed/reassigned profile must be selected again by the user.
+      rebased.feishu_profiles = rebased.feishu_profiles.filter(name => saved.feishu_profiles.includes(name)
+        || next.profiles.some(p => p.ready && p.name === name && projection.profiles.some(old => old.name === name && old.app_id === p.app_id)));
+      setDraft(rebased);
+    } else setDraft(saved);
+    setRetryProfiles([]);
+    if (groupEdit && (keepError || unknownSave)) {
+      const binding = projectedBindings(next).find(row => row.profile === groupEdit.profile);
+      const appId = (value: ExternalAccessProjection) => value.profiles.find(row => row.name === groupEdit.profile)?.app_id;
+      // Never carry audience approval across a stale write, or carry the
+      // selection itself across a different bot, removal, or MEM switch.
+      if (unknownSave && binding && sameScope(binding.scope, requestedScope)) setGroupEdit(undefined);
+      else if (!sameMem || !!binding !== !!groupBinding || binding?.app_id !== groupBinding?.app_id || appId(next) !== appId(projection)) setGroupEdit(undefined);
+      else setGroupEdit({ ...groupEdit, confirmed: false });
+    }
+    setUnknownSave(false);
     setLoadError(undefined);
     if (!keepError) setError(undefined);
   };
@@ -101,56 +124,58 @@ export function ExternalAccessPanel(props: Props) {
     if (!keepError) setError(undefined);
     try {
       const { status, body } = await requestProjection(props.sessionId, { method: "GET" });
-      if (status === 200 && "api_available" in body) apply(body, keepError);
-      else if (alive.current) { setLoadError("externalAccess.loadFailed"); setProjection(undefined); setDraft(undefined); }
+      if (status !== 200 || !hasProjection(body, !!projection?.feishu_save_and_connect_supported)) throw new Error("Invalid settings response");
+      apply(body, keepError);
+      return body;
     } catch {
-      if (alive.current) { setLoadError("externalAccess.loadFailed"); setProjection(undefined); setDraft(undefined); }
+      if (alive.current) {
+        setLoadError("externalAccess.loadFailed");
+        if (!unknownSave) setGroupEdit(undefined);
+      }
     } finally {
       if (alive.current) setBusy(undefined);
     }
   };
   useEffect(() => { void load(); }, [props.sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Saving only saves: a binding that is not running is connected with the
-  // row's Connect action, which opens the confirmation list. An unchanged
-  // draft has nothing to submit.
-  // Only bindings the settings draft still retains take part: an unticked
-  // binding cannot carry a scope edit, and its stale draft blocks nothing.
-  const scopeDelta = projection && draft ? scopeChanges(scopeDrafts, projection, draft.feishu_profiles) : { changes: [], blocked: false };
-  const edited = draft && projection ? canSubmit(draft, projection).edited || scopeDelta.changes.length > 0 : false;
-  // A group broadening without the audience confirmation blocks Save; the
-  // draft stays, the user confirms, nothing is sent in between.
-  const canSave = edited && !scopeDelta.blocked;
+  useLayoutEffect(() => {
+    if (!inGroups && (error || notice || unknownSave)) dialog.current?.scrollTo(0, 0);
+  }, [error, notice, inGroups, unknownSave]);
 
   const save = async () => {
-    if (!draft || !projection || busy || !canSave) return;
+    if (!plan || busy || probing || discardGroups) return;
+    const { payload, targets } = plan;
     setBusy("save");
     setError(undefined);
     setNotice(undefined);
-    // The Host compares `previous` with the saved list; a stale picture is a 409, never a silent overwrite.
-    const previous: ExternalAccessSettings = draftFrom(projection);
-    const payload: ExternalAccessSettings & { previous: ExternalAccessSettings & { feishu_scopes?: ReturnType<typeof savedScopes> }; feishu_scopes?: typeof scopeDelta.changes; mem_epoch?: number } = { ...draft, previous };
-    if (projection.mem_epoch !== undefined) payload.mem_epoch = projection.mem_epoch;
-    // Scope commands go only to a Host that advertised them, and only as the
-    // delta; `previous.feishu_scopes` is the complete saved list so the Host
-    // can refuse a stale picture (409) instead of overwriting silently.
-    if (scopesSupported && scopeDelta.changes.length > 0) {
-      payload.feishu_scopes = scopeDelta.changes;
-      payload.previous = { ...previous, feishu_scopes: savedScopes(projection) };
-    }
     try {
       const { status, body } = await requestProjection(props.sessionId, { method: "PUT", body: JSON.stringify(payload) });
       if (!alive.current) return;
-      if (status === 200 && "api_available" in body) {
+      if (status === 200 && hasProjection(body, !!payload.save_and_connect)) {
+        if (payload.save_and_connect && !targets.every(name => body.feishu_bindings?.some(row =>
+          row.profile === name && row.app_id === payload.expected_app_ids?.[name]
+          && sameScope(row.scope, payload.feishu_scopes?.find(change => change.profile === name)?.scope)))) {
+          setUnknownSave(true);
+          return;
+        }
         apply(body);
-        // The Host decides whether a reconnect actually happened: a 200 whose
-        // projection still reports the gateway not running is "saved, not
-        // running", never a reconnect.
-        const split = runningSplit(body);
-        if (split.saved > 0 && split.running === 0) setNotice("externalAccess.savedNotRunning");
-        else if (split.running > 0 && split.running < split.saved) { setNoticeParam({ running: split.running, inactive: split.notRunning }); setNotice("externalAccess.savedPartial"); }
-        else setNotice("externalAccess.saved");
-      } else if ("error" in body && groupSaveMessageKey(body.error)) {
+        setGroupEdit(undefined);
+        setProbeResult(undefined);
+        if (payload.save_and_connect) {
+          const rows = projectedBindings(body);
+          const failed = targets.filter(name => !rows.some(row => row.profile === name && row.running));
+          setRetryProfiles(failed);
+          setNoticeParam({ bots: (failed.length ? failed : targets).join(", ") });
+          setNotice(failed.length ? "externalAccess.savedConnectFailed" : "externalAccess.savedConnected");
+        } else {
+          const split = runningSplit(body);
+          if (targets.length && split.running === 0) setNotice("externalAccess.savedNotRunning");
+          else if (targets.length && split.running < split.saved) { setNoticeParam({ running: split.running, inactive: split.notRunning }); setNotice("externalAccess.savedPartial"); }
+          else setNotice("externalAccess.saved");
+        }
+      } else if (status < 400 || !("error" in body) || !body.error) {
+        setUnknownSave(true);
+      } else if (groupSaveMessageKey(body.error)) {
         // Domain failures include identity (409), bounds (413/422), busy
         // (429) and discovery unavailability (503). None is a stale write.
         setError(groupSaveMessageKey(body.error)!);
@@ -163,36 +188,25 @@ export function ExternalAccessPanel(props: Props) {
         setError("externalAccess.saveFailed");
       }
     } catch {
-      if (alive.current) setError("externalAccess.saveFailed");
+      if (alive.current) setUnknownSave(true);
     } finally {
       if (alive.current) setBusy(undefined);
     }
   };
 
-  const close = () => { if (busy === "save") return; if (edited || scopeDelta.blocked) setConfirmClose(true); else props.onClose(); };
+  const unknownMessage = unknownSave ? t(loadError ?? "externalAccess.saveUnknown") : undefined;
+  const primaryAction = () => { if (unknownSave) void load(); else void save(); };
+  const close = () => { if (busy === "save") return; if (edited) setConfirmClose(true); else props.onClose(); };
   const openGroups = (binding: ExternalAccessBinding, trigger: HTMLButtonElement) => {
     groupTrigger.current = trigger;
-    const accepted = scopeDrafts[binding.profile];
-    const current = accepted?.scope ?? bindingScope(binding);
+    setError(undefined); setNotice(undefined);
+    const current = bindingScope(binding);
     setDiscardGroups(false);
-    setGroupEdit({ profile: binding.profile, groups: new Map(scopeIds(current).map(id => [id, scopeGroupName(current, id) ?? id])), confirmed: accepted?.confirmed ?? false });
+    setGroupEdit({ profile: binding.profile, groups: new Map(scopeIds(current).map(id => [id, scopeGroupName(current, id) ?? id])), confirmed: false });
   };
-  const leaveGroups = () => { setDiscardGroups(false); setGroupEdit(undefined); };
-  const back = () => { if (discardGroups) setDiscardGroups(false); else if (groupDirty) setDiscardGroups(true); else leaveGroups(); };
+  const leaveGroups = () => { setError(undefined); setDiscardGroups(false); setGroupEdit(undefined); };
+  const back = () => { if (busy) return; if (discardGroups) setDiscardGroups(false); else if (groupDirty) setDiscardGroups(true); else leaveGroups(); };
   const escape = () => { if (inGroups) back(); else if (confirmClose) setConfirmClose(false); else close(); };
-  const keepGroups = () => {
-    if (!groupEdit || !requestedScope || (addsScopeIds(requestedScope, savedGroupScope) && !groupEdit.confirmed)) return;
-    setScopeDrafts(current => {
-      const next = { ...current };
-      if (sameScope(requestedScope, savedGroupScope)) delete next[groupEdit.profile];
-      else next[groupEdit.profile] = { scope: requestedScope, confirmed: groupEdit.confirmed };
-      return next;
-    });
-    leaveGroups();
-  };
-
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<FeishuProbeResult>();
   const probe = async (appId: string) => {
     if (!isAppIdShape(appId) || probing) return;
     setProbing(true);
@@ -203,9 +217,13 @@ export function ExternalAccessPanel(props: Props) {
       setProbeResult(result);
       if (result.status === "ready") {
         // Re-read the Host projection first so the bot's row reflects reality, then select it.
-        await load();
-        if (!alive.current) return;
-        // load() re-applied the projection (which may not list the bot yet); select on top of it.
+        const latest = await load();
+        if (!alive.current || !latest) return;
+        if (!latest.profiles.some(p => p.name === result.profile.name && p.ready && p.app_id === appId.trim())) {
+          setProbeResult(undefined);
+          setError("externalAccess.feishuProbeMismatch");
+          return;
+        }
         setDraft(current => current ? { ...current, feishu_profiles: toggleProfile(current.feishu_profiles, result.profile.name, true) } : current);
         setProbeResult(result);
       }
@@ -230,53 +248,53 @@ export function ExternalAccessPanel(props: Props) {
     <div hidden={inGroups} inert={confirmClose}>
     <header className="external-access-heading">
       <h2 id={titleId}>{t("externalAccess.title")}</h2>
-      <button type="button" className="icon-button" aria-label={t("externalAccess.refresh")} title={t("externalAccess.refresh")} disabled={busy !== undefined} onClick={() => { void load(); }}>
+      <button type="button" hidden={unknownSave} className="icon-button" aria-label={t("externalAccess.refresh")} title={t("externalAccess.refresh")} disabled={!!busy || probing} onClick={() => { void load(); }}>
         <RefreshCw size={16} aria-hidden="true" />
       </button>
       <button type="button" className="icon-button" aria-label={t("common.close")} title={t("common.close")} onClick={close}>
         <X size={18} aria-hidden="true" />
       </button>
     </header>
-    {loadError && <p className="external-access-error" role="alert">{t(loadError)}</p>}
+    {(unknownMessage || loadError) && <p className="external-access-error" role="alert">{unknownMessage ?? t("externalAccess.loadFailed")}</p>}
     {!window.isSecureContext && <p className="external-access-notice" role="note">{t("externalAccess.connectionInsecureContext")}</p>}
-    {error && <p className="external-access-error" role="alert">{t(error, { limit: FEISHU_GROUP_LIMIT })}</p>}
-    {notice && <p className="external-access-notice" role="status">{t(notice, noticeParam)}</p>}
+    {!inGroups && error && <p className="external-access-error" role="alert">{t(error, { limit: FEISHU_GROUP_LIMIT })}</p>}
+    {notice && <p className={notice === "externalAccess.savedConnectFailed" ? "external-access-notice connection-failed" : "external-access-notice"} role="status">{t(notice, noticeParam)}</p>}
     {projection && draft && <>
       <div className="external-access-tabs" role="tablist">
         {(["general", "feishu"] as const).map(value => <button key={value} type="button" role="tab" id={`${titleId}-${value}`}
-          aria-selected={tab === value} aria-controls={`${titleId}-panel`} disabled={busy !== undefined} onClick={() => setTab(value)}>
+          aria-selected={tab === value} aria-controls={`${titleId}-panel`} disabled={!!busy || probing} onClick={() => setTab(value)}>
           {t(value === "general" ? "externalAccess.generalTab" : "externalAccess.feishuTab")}
         </button>)}
       </div>
       <div className="external-access-panel" role="tabpanel" id={`${titleId}-panel`} aria-labelledby={`${titleId}-${tab}`}>
-        {tab === "general" ? <GeneralTab projection={projection} draft={draft} busy={busy !== undefined} setDraft={setDraft} /> : <FeishuTab projection={projection} draft={draft} busy={busy !== undefined} setDraft={setDraft} sessionId={props.sessionId} onAskAgent={props.onAskAgent}
-          scopeDrafts={scopeDrafts} onOpenGroups={openGroups}
+        {tab === "general" ? <GeneralTab projection={projection} draft={draft} busy={!!busy || unknownSave} setDraft={setDraft} /> : <FeishuTab projection={projection} draft={draft} busy={!!busy || unknownSave} setDraft={setDraft} sessionId={props.sessionId} onAskAgent={props.onAskAgent}
+          retryProfiles={retryProfiles} onOpenGroups={openGroups}
           probing={probing} probeResult={probeResult} onProbe={probe} onConnect={props.onConnect ?? (() => {})} />}
       </div>
     </>}
     {!projection && !loadError && <p className="external-access-loading" role="status">{busy === "load" ? t("externalAccess.loading") : ""}</p>}
-    {scopeDelta.blocked && <p className="external-access-notice" role="status">{t("externalAccess.feishuScopeReviewDraft")}</p>}
     <footer className="external-access-actions">
       <button type="button" className="secondary" disabled={busy === "save"} onClick={close}>{t("common.close")}</button>
-      <button type="button" className="primary" disabled={!canSave || busy !== undefined} onClick={() => { void save(); }}>
+      {(!hideCleanSave || unknownSave) && <button type="button" className="primary" disabled={(!plan && !unknownSave) || !!busy || probing} onClick={primaryAction}>
         {busy === "save" && <LoaderCircle className="spin" size={14} aria-hidden="true" />}
-        {busy === "save" ? t("externalAccess.saving") : t("externalAccess.save")}
-      </button>
+        {saveLabel}
+      </button>}
     </footer>
     </div>
-    {groupEdit && groupBinding && requestedScope && <div className="external-access-groups-layout">
+    {groupEdit && requestedScope && <div className="external-access-groups-layout">
       <header className="external-access-groups-heading">
-        {!discardGroups && <button type="button" className="icon-button" onClick={back} aria-label={t("externalAccess.feishuGroupsBack")}><ArrowLeft size={18} aria-hidden="true" /></button>}
+        {!discardGroups && <button type="button" className="icon-button" disabled={!!busy} onClick={back} aria-label={t("externalAccess.feishuGroupsBack")}><ArrowLeft size={18} aria-hidden="true" /></button>}
         <div><h2 id={`${titleId}-groups`} ref={groupsHeading} tabIndex={-1}>{t(discardGroups ? "externalAccess.feishuGroupsDiscardTitle" : "externalAccess.feishuGroupsTitle")}</h2>
           {!discardGroups && <p className="external-access-hint" dir="auto">{groupEdit.profile}</p>}</div>
       </header>
-      <div className="external-access-groups-page" hidden={discardGroups}>
+      <div className="external-access-groups-page" hidden={discardGroups} inert={!!busy} aria-busy={!!busy}>
         <FeishuGroupsView key={groupEdit.profile} sessionId={props.sessionId} profile={groupEdit.profile}
           multi={projection?.feishu_multi_group_supported === true} groups={groupEdit.groups} confirmed={groupEdit.confirmed}
           addsGroups={addsScopeIds(requestedScope, savedGroupScope)}
-          onChange={groups => setGroupEdit(current => current ? { ...current, groups, confirmed: false } : current)}
+          onChange={groups => { setError(undefined); setGroupEdit(current => current ? { ...current, groups, confirmed: false } : current); }}
           onConfirm={confirmed => setGroupEdit(current => current ? { ...current, confirmed } : current)}
-          onBack={back} onDone={keepGroups} />
+          actionLabel={saveLabel} canAct={(!!plan || unknownSave) && !busy} refreshing={unknownSave}
+          error={unknownMessage ?? (error ? t(error, { limit: FEISHU_GROUP_LIMIT }) : undefined)} onAction={primaryAction} />
       </div>
       {discardGroups && <>
         <p className="external-access-groups-discard">{t("externalAccess.feishuGroupsDiscardBody")}</p>
@@ -386,23 +404,26 @@ function bindingErrorKey(error: string | null | undefined): StringKey | null {
   if (!error) return null;
   if (error === "feishu_gateway_exited") return "externalAccess.feishuExited";
   if (error === "feishu_consumer_conflict" || error === "feishu_app_in_use" || error === "feishu_duplicate_binding") return "externalAccess.feishuListenerConflict";
-  if (error === "feishu_gateway_limit") return "externalAccess.feishuGatewayLimit";
+  if (error === "feishu_profile_mismatch") return "externalAccess.feishuProbeMismatch";
+  if (error === "feishu_gateway_capacity" || error === "feishu_gateway_limit") return "externalAccess.feishuGatewayLimit";
   if (error === "feishu_cli_incompatible") return "externalAccess.feishuListenerUnknown";
   return "externalAccess.feishuError";
 }
 
-function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, probing, probeResult, onProbe, onConnect, scopeDrafts, onOpenGroups }: {
+function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, probing, probeResult, onProbe, onConnect, retryProfiles, onOpenGroups }: {
   projection: ExternalAccessProjection; draft: ExternalAccessSettings; busy: boolean; setDraft: (next: ExternalAccessSettings) => void;
   sessionId: string; onAskAgent?: (sessionId: string, bots: DiscoveredBots) => void;
   probing: boolean; probeResult: FeishuProbeResult | undefined; onProbe: (appId: string) => void;
   onConnect: (sessionId: string, profile: string) => void;
-  scopeDrafts: ScopeDrafts; onOpenGroups: (binding: ExternalAccessBinding, trigger: HTMLButtonElement) => void;
+  retryProfiles: string[]; onOpenGroups: (binding: ExternalAccessBinding, trigger: HTMLButtonElement) => void;
 }) {
   const t = useT();
   const appIdInput = useId();
   const listId = useId();
   const bindings = projectedBindings(projection);
   const state = feishuState(projection);
+  const available = projection.feishu_save_and_connect_supported
+    ? projection.profiles.filter(profile => !bindings.some(row => row.profile === profile.name)) : projection.profiles;
   const [appId, setAppId] = useState("");
   const resolution = resolveAppId(appId, projection.profiles);
   const candidates = probeResult?.status === "ambiguous" ? projection.profiles.filter(p => p.app_id === appId.trim()).map(p => p.name)
@@ -410,7 +431,14 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
   const disabled = busy || probing;
   const saved = new Set(draft.feishu_profiles);
   const scopesSupported = projection.feishu_scopes_supported === true || projection.feishu_multi_group_supported === true;
-  const toggle = (profile: string, on: boolean) => setDraft({ ...draft, feishu_profiles: toggleProfile(draft.feishu_profiles, profile, on) });
+  const toggle = (profile: string, on: boolean) => {
+    const selected = new Set(toggleProfile(draft.feishu_profiles, profile, on));
+    // Toggling a saved row off and back on must not create a reorder-only save.
+    const original = bindings.map(row => row.profile);
+    setDraft({ ...draft, feishu_profiles: [
+      ...original.filter(name => selected.has(name)), ...Array.from(selected).filter(name => !original.includes(name)),
+    ] });
+  };
 
   return <fieldset className="external-access-fieldset" disabled={busy} aria-busy={probing}>
     <legend className="sr-only">{t("externalAccess.fieldFeishu")}</legend>
@@ -422,6 +450,7 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
       {bindings.map(binding => {
         const inDraft = saved.has(binding.profile);
         const errorKey = bindingErrorKey(binding.error);
+        const connectLabel = t(retryProfiles.includes(binding.profile) ? "externalAccess.retryConnection" : "externalAccess.feishuConnect");
         const profile = projection.profiles.find(p => p.name === binding.profile);
         return <li key={binding.profile} className={`external-access-binding${inDraft ? "" : " removed"}`}>
           <label className="external-access-option">
@@ -431,7 +460,7 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
             <span>
               <span className="external-access-profile-name">{binding.profile}</span>
               {binding.app_id && <small>{t("externalAccess.feishuAppId", { id: binding.app_id })}</small>}
-              <ScopeLabel binding={binding} draft={inDraft ? scopeDrafts[binding.profile] : undefined} />
+              <ScopeLabel binding={binding} />
             </span>
           </label>
           <span className="external-access-binding-state" id={`${listId}-${binding.profile}-status`} role="status">
@@ -442,8 +471,8 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
               : <><span className="external-access-dot saved" aria-hidden="true" />{t("externalAccess.feishuBindingSaved")}</>}
             {inDraft && !binding.running && profile?.ready !== false
               && <button type="button" className="secondary external-access-connect" disabled={disabled || !inDraft}
-                aria-label={t("externalAccess.feishuConnect") + " " + binding.profile}
-                onClick={() => onConnect(sessionId, binding.profile)}>{t("externalAccess.feishuConnect")}</button>}
+                aria-label={connectLabel + " " + binding.profile}
+                onClick={() => onConnect(sessionId, binding.profile)}>{connectLabel}</button>}
             {inDraft && scopesSupported && <button type="button" className="secondary external-access-group-entry" disabled={disabled}
               onClick={event => onOpenGroups(binding, event.currentTarget)}
               aria-label={`${t("externalAccess.feishuManageGroups")} · ${binding.profile}`}>
@@ -455,10 +484,10 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
     </ul>}
 
     {/* 1. What this machine already has: check any number of ready profiles. */}
-    {projection.profiles.length > 0
-      ? <h3 className="external-access-feishu-section">{t("externalAccess.feishuLocalBots", { count: projection.profiles.length })}</h3>
-      : <p className="external-access-hint">{t("externalAccess.feishuNoProfiles")}</p>}
-    {projection.profiles.map(profile => <label key={profile.name} className={`external-access-option${candidates.includes(profile.name) ? " candidate" : ""}`}>
+    {available.length > 0
+      ? <h3 className="external-access-feishu-section">{t("externalAccess.feishuLocalBots", { count: available.length })}</h3>
+      : bindings.length ? null : <p className="external-access-hint">{t("externalAccess.feishuNoProfiles")}</p>}
+    {available.map(profile => <div key={profile.name} className="external-access-local"><label className={`external-access-option${candidates.includes(profile.name) ? " candidate" : ""}`}>
       <input type="checkbox" name="external-access-feishu" value={profile.name} checked={saved.has(profile.name)} disabled={disabled || !profile.ready}
         onChange={event => { toggle(profile.name, event.target.checked); setAppId(profile.app_id); }} />
       <span>
@@ -466,7 +495,14 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
         <small>{t("externalAccess.feishuAppId", { id: profile.app_id })}</small>
         {!profile.ready && <small className="external-access-not-ready">{t(notReadyMessageKey(profile))}</small>}
       </span>
-    </label>)}
+    </label>
+      {projection.feishu_save_and_connect_supported && scopesSupported && saved.has(profile.name) && <button type="button"
+        className="secondary external-access-group-entry" disabled={disabled}
+        aria-label={`${t("externalAccess.feishuManageGroups")} · ${profile.name}`}
+        onClick={event => onOpenGroups({ profile: profile.name, app_id: profile.app_id, running: false }, event.currentTarget)}>
+        {t("externalAccess.feishuManageGroups")}<ChevronRight size={14} aria-hidden="true" />
+      </button>}
+    </div>)}
 
     {/* 2. Connect a new bot by App ID: the Host checks the local Lark CLI before anything is saved. */}
     <div className="external-access-appid">
@@ -502,8 +538,7 @@ function FeishuTab({ projection, draft, busy, setDraft, sessionId, onAskAgent, p
   </fieldset>;
 }
 
-/** The saved summary stays authoritative; a requested count is marked as unsaved. */
-function ScopeLabel({ binding, draft }: { binding: ExternalAccessBinding; draft?: ScopeDrafts[string] }) {
+function ScopeLabel({ binding }: { binding: ExternalAccessBinding }) {
   const t = useT();
   const label = (scope: FeishuScope) => {
     const count = scopeIds(scope).length;
@@ -511,6 +546,6 @@ function ScopeLabel({ binding, draft }: { binding: ExternalAccessBinding; draft?
   };
   const saved = bindingScope(binding);
   return <small className="external-access-scope-label" data-testid="feishu-scope-label">
-    {label(saved)}{draft && !sameScope(draft.scope, saved) && <span className="external-access-scope-draft">{t("externalAccess.feishuScopeDraft", { scope: label(draft.scope) })}</span>}
+    {label(saved)}
   </small>;
 }

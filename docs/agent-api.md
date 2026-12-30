@@ -224,6 +224,26 @@ the same list (see above). No supplied name or chat-name match can authorize a g
   applies when the authority list exceeds 16 KiB (names are bounded separately and
   never crowd IDs out). Every refusal leaves the saved settings and the running
   listener untouched and is recorded as one code-only line in the bounded runtime log.
+- **Save and connect** (advertised as `feishu_save_and_connect_supported:true`): the settings PUT may
+  opt in with `"save_and_connect": true` and connect in the same request what it adds or changes. The
+  Host starts only the bindings the PUT newly adds (private-only or with groups, in the same PUT) or
+  whose scope it changes; an unchanged binding is never touched (running keeps its child, offline
+  stays offline), a removal starts nothing, and a PUT naming exactly the saved list starts nothing.
+  The client echoes the App ID it displayed for every target, `"expected_app_ids": {"<profile>":
+  "<app_id>"}` (new profile: the App ID from `profiles[]`; changed binding: the saved one). Every
+  check runs before anything is saved or proven: the flag without any binding field is
+  `422 save_and_connect_without_bindings`; a missing echo is `422 feishu_app_id_expected`; an echo that
+  differs from the App ID about to be saved is `409 feishu_profile_mismatch` (a stale tab never
+  connects a bot it did not see); more than four targets is `422 feishu_connect_limit` (connect the
+  rest with **Connect**). Group consent is unchanged (`confirm_group` in the same PUT). The response is
+  the ordinary projection: per binding `running` and `error`, built after every start settled, so
+  `running:true` means adopted. A start that fails leaves the binding saved with `running:false` and
+  the activation code in `error`; retry it with the panel's **Connect** action, never by replaying the
+  PUT (a replay names no target). The accepted save is owned by the Host: a client that disconnects
+  mid-save cancels nothing, the final state is read from GET, and the runtime log carries
+  `external_access_put` (`ok`, `ok_detached`, or the refusal code) plus one `external_access_connect`
+  line per start. An older Host answers the unknown field with the framework's rejection, so gate the
+  action on the capability flag. A plain save without the flag behaves exactly as before.
 - The user can change mode or groups while the Host, Agent, and Turn are running.
   A successful change of the selected set revokes that listener, its old request
   permits and reconnect authorizations; a save that only reorders the same IDs

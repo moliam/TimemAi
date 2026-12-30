@@ -1513,10 +1513,12 @@ impl Job {
                     admitted_at: now,
                 });
             }
-            Err(_) if group.is_some() => self.state.runtime_log.record(
-                "feishu_request_refused",
-                json!({"reason": "group_admission_refused"}),
-            ),
+            // A group request is never answered with the refusal text (the
+            // group sees nothing), so the code is the only evidence: name it.
+            Err(reason) if group.is_some() => self
+                .state
+                .runtime_log
+                .record("feishu_request_refused", json!({"reason": reason})),
             Err("session_busy") => {
                 self.send(
                     message_id,

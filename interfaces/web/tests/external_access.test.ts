@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { draftFrom, generalConnection, canSubmit, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeMessageKey, projectedBindings, resolveAppId, sameProfiles, toggleProfile, type ExternalAccessProfile, type ExternalAccessProjection, type FeishuProbeResult } from "../src/external_access";
+import { planAccessSave, rebaseAccessDraft, draftFrom, generalConnection, canSubmit, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeMessageKey, projectedBindings, resolveAppId, sameProfiles, toggleProfile, type ExternalAccessProfile, type ExternalAccessProjection, type FeishuProbeResult } from "../src/external_access";
 import { getLocale, setLocale, t } from "../src/i18n";
 
 const profiles: ExternalAccessProfile[] = [
@@ -89,7 +89,7 @@ describe("external access App ID resolution", () => {
 
 describe("external access probe result mapping", () => {
   const cases: [FeishuProbeResult, string, string][] = [
-    [{ status: "ready", profile: { name: "a", app_id: "cli_a", ready: true } }, "externalAccess.feishuProbeReady", "配置检测通过：a。请保存以启动监听。"],
+    [{ status: "ready", profile: { name: "a", app_id: "cli_a", ready: true } }, "externalAccess.feishuProbeReady", "配置检测通过：a。"],
     [{ status: "unauthenticated", reason: "feishu_profile_not_authenticated", hint: "login" }, "externalAccess.feishuProbeUnauthenticated", "Lark CLI 还没有登录这个机器人"],
     [{ status: "unavailable", reason: "feishu_subscription_unavailable", hint: "bot_event_subscription" }, "externalAccess.feishuProbeUnavailable", "还没有开通消息接收能力"],
     [{ status: "unavailable", reason: "feishu_profile_mismatch", hint: "recreate_profile" }, "externalAccess.feishuProbeMismatch", "本机配置与这个 App ID 不一致"],
@@ -254,5 +254,41 @@ describe("feishu scope wire helpers", () => {
     for (const key of ["externalAccess.feishuScopePrivate", "externalAccess.feishuGroupsConfirm", "externalAccess.feishuGroupsRisk"]) {
       expect(() => t(key as never)).not.toThrow();
     }
+  });
+});
+
+
+describe("explicit Feishu save and connect", () => {
+  const host = projection({ ...bound("team-a", "team-b"), mem_epoch: 5, feishu_multi_group_supported: true, feishu_save_and_connect_supported: true,
+    profiles: [...profiles, { name: "new", app_id: "cli_new", ready: true }] });
+  const draft = { general_enabled: true, feishu_profiles: ["team-a", "new"] };
+  const scope = { mode: "private_and_group" as const, chat_id: "oc_group", group_name: "Display only" };
+  it("pins the saved identity for a changed offline binding and never submits other edits", () => {
+    const edit = { profile: "team-a", scope, confirmed: true };
+    expect(planAccessSave(host, draft, { ...edit, confirmed: false })).toBeUndefined();
+    expect(planAccessSave(host, draft, { ...edit, profile: "team-b" })).toBeUndefined();
+    expect(planAccessSave(host, draft, edit)?.payload).toEqual({
+      ...draftFrom(host), mem_epoch: 5, save_and_connect: true, expected_app_ids: { "team-a": "cli_team-a" },
+      previous: { ...draftFrom(host), feishu_scopes: ["team-a", "team-b"].map(profile => ({ profile, scope: { mode: "private_only" } })) },
+      feishu_scopes: [{ profile: "team-a", scope: { mode: "private_and_group", chat_id: "oc_group" }, confirm_group: true }],
+    });
+    expect(planAccessSave({ ...host, feishu_bindings: [{ profile: "team-a", running: false }] }, draft, edit)).toBeUndefined();
+  });
+  it("adds a selected new bot with its displayed ID in one operation", () => {
+    const plan = planAccessSave(host, draft, { profile: "new", scope, confirmed: true })!;
+    expect(plan.targets).toEqual(["new"]);
+    expect(plan.payload).toMatchObject({ general_enabled: null, feishu_profiles: ["team-a", "team-b", "new"], expected_app_ids: { new: "cli_new" }, save_and_connect: true });
+    expect(planAccessSave(host, draft, "feishu")?.payload).toEqual({ ...draft, general_enabled: null, previous: draftFrom(host), mem_epoch: 5, save_and_connect: true, expected_app_ids: { new: "cli_new" } });
+  });
+  it("never opts in on General, removal, unchanged scopes or old Hosts", () => {
+    expect(planAccessSave(host, draft, "general")?.payload).toEqual({ ...draftFrom(host), general_enabled: true, previous: draftFrom(host), mem_epoch: 5 });
+    expect(planAccessSave(host, { ...draft, feishu_profiles: ["team-a"] }, "feishu")?.payload).not.toHaveProperty("save_and_connect");
+    expect(planAccessSave(host, draft, { profile: "team-a", scope: { mode: "private_only" }, confirmed: false })).toBeUndefined();
+    const old = planAccessSave({ ...host, feishu_save_and_connect_supported: undefined }, draft, { profile: "team-a", scope, confirmed: true })!;
+    expect(old.payload).not.toHaveProperty("save_and_connect");
+    expect(old.payload).not.toHaveProperty("expected_app_ids");
+  });
+  it("rebases only unsent changes, not stale sibling settings", () => {
+    expect(rebaseAccessDraft(draftFrom(host), draft, { general_enabled: false, feishu_profiles: ["team-b", "other"] })).toEqual({ general_enabled: true, feishu_profiles: ["other", "new"] });
   });
 });

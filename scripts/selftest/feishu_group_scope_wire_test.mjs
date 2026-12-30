@@ -5,7 +5,7 @@
 // only on a group edit, exact recovery Start fields, ordinary PUT for the
 // initial private binding. Run: node <this file>.
 import assert from "node:assert/strict";
-import { MAX_GROUP_IDS, addsGroupId, draftScope, groupsScope, previousOf, sameAuthority, scopeEditsPutBody, scopeIds, scopePutBody, privatePutBody, startBody, wireScope } from "../feishu_group_scope_wire.mjs";
+import { MAX_CONNECT_TARGETS, MAX_GROUP_IDS, addsGroupId, connectFlagWithoutBindings, connectPutBody, connectTargets, displayedAppIds, draftScope, expectedAppIds, groupsScope, previousOf, sameAuthority, scopeEditsPutBody, scopeIds, scopePutBody, privatePutBody, startBody, wireScope } from "../feishu_group_scope_wire.mjs";
 
 // Mirror of the frozen handler's accept rules (strict side).
 const WIRE_SCOPE_KEYS = { private_only: ["mode"], private_and_group: ["mode", "chat_id"], private_and_groups: ["mode", "chat_ids"] };
@@ -102,4 +102,72 @@ assert.deepEqual(scopeIds({ mode: "private_only" }), [], "scopeIds private");
 console.log("SAMPLE scope PUT private→multi:", JSON.stringify(toMulti));
 console.log("SAMPLE scope PUT multi→{A} (narrowing):", JSON.stringify(narrowA));
 console.log("SAMPLE recovery Start (multi):", JSON.stringify(sm));
-console.log("WIRE ENVELOPE SELF-TEST PASS: strict scopes (scalar + multi), ordered previous from GET bindings, confirm only on added IDs, exact Start, limits");
+// ---- 7. save-and-connect (frozen contract: feishu_save_and_connect_supported Hosts)
+// A real-shaped GET after a legacy private save + Connect, with the local
+// profile list the panel renders (name + app_id) — the client's displayed
+// identity, the only source the echo may come from.
+const GET_RUNNING = { mem_epoch: 11, general_enabled: false, general_attachments_enabled: false, feishu_profile: "smoke-profile", feishu_running: true,
+  feishu_bindings: [{ profile: "smoke-profile", app_id: "cli_smoke", running: true, scope: { mode: "private_only" }, error: null }],
+  profiles: [{ name: "smoke-profile", app_id: "cli_smoke", ready: true, token_status: "valid" }, { name: "w3-second", app_id: "cli_second", ready: true, token_status: "valid" }],
+  feishu_scopes_supported: true, feishu_multi_group_supported: true, feishu_save_and_connect_supported: true };
+const PUT_KEYS_LEGACY = ["feishu_profiles", "general_enabled", "mem_epoch", "previous"];
+const PUT_KEYS_CONNECT = [...PUT_KEYS_LEGACY, "expected_app_ids", "save_and_connect"].sort();
+const assertConnectPut = (body, what) => {
+  assert.deepEqual(Object.keys(body).sort(), PUT_KEYS_CONNECT, `${what}: save-and-connect PUT keys (no feishu_scopes when there is no scope edit)`);
+  assert.equal(body.save_and_connect, true, `${what}: the opt-in flag`);
+};
+// 7a. displayedAppIds: both sources, saved binding wins for a name in both (same ID here), never a name-only entry
+const shown = displayedAppIds(GET_RUNNING);
+assert.equal(shown.get("smoke-profile"), "cli_smoke", "saved binding App ID is displayed for an existing binding");
+assert.equal(shown.get("w3-second"), "cli_second", "local profile App ID is displayed for a new binding");
+assert.equal(displayedAppIds({ feishu_bindings: [{ profile: "x" }], profiles: [{ name: "y" }] }).size, 0, "an entry without an App ID is not a displayed identity");
+// 7b. connectTargets: newly added only; an unchanged kept binding is NOT a target
+assert.deepEqual(connectTargets(GET_RUNNING, ["smoke-profile", "w3-second"]), ["w3-second"], "newly added profile is the only start target");
+assert.deepEqual(connectTargets(GET_RUNNING, ["smoke-profile"]), [], "the same list again names no target: nothing is started");
+assert.deepEqual(connectTargets(GET_RUNNING, ["w3-second"]), ["w3-second"], "remove-only + add: the removed one is not a target (it is revoked)");
+// 7c. positive new bot: profiles list + flag + identity echo for the new target ONLY; the sibling needs no entry
+const addNew = connectPutBody(GET_RUNNING, ["smoke-profile", "w3-second"]);
+assertConnectPut(addNew, "new bot");
+assert.deepEqual(addNew.feishu_profiles, ["smoke-profile", "w3-second"], "complete ordered list");
+assert.deepEqual(addNew.previous.feishu_profiles, ["smoke-profile"], "previous = saved list");
+assert.deepEqual(addNew.expected_app_ids, { "w3-second": "cli_second" }, "echo exactly the start target's displayed App ID, never the sibling");
+assert.ok(!("feishu_scopes" in addNew) && !("feishu_scopes" in addNew.previous), "a list-only PUT carries no scope fields (legacy ordinary PUT shape + flag + echo)");
+console.log("SAMPLE save-and-connect PUT (new bot):", JSON.stringify(addNew));
+// 7d. scope-changed existing target: echo the SAVED binding's App ID; the confirm flag stays on the group edit
+const expandC = connectPutBody(GET_RUNNING, ["smoke-profile"], [["smoke-profile", draftScope(["oc_group_a"])]]);
+assert.deepEqual(Object.keys(expandC).sort(), [...PUT_KEYS_CONNECT, "feishu_scopes"].sort(), "scope edit keys");
+assert.deepEqual(expandC.expected_app_ids, { "smoke-profile": "cli_smoke" }, "existing changed target echoes its displayed (saved) App ID");
+assert.equal(expandC.feishu_scopes[0].confirm_group, true, "group consent stays in the same PUT");
+assertScopeEdit(expandC.feishu_scopes[0], "connect edit");
+console.log("SAMPLE save-and-connect PUT (scope changed):", JSON.stringify(expandC));
+// 7e. new bot + group selection in ONE PUT (direct new-bot setup): two identities when both are targets
+const both = connectPutBody(GET_RUNNING, ["smoke-profile", "w3-second"], [["w3-second", draftScope(["oc_group_a"])]]);
+assert.deepEqual(connectTargets(GET_RUNNING, ["smoke-profile", "w3-second"], [["w3-second", draftScope(["oc_group_a"])]]), ["w3-second"], "an unsaved profile's scope edit is a new binding, named once");
+assert.deepEqual(both.expected_app_ids, { "w3-second": "cli_second" }, "echo for the new target (its displayed local-profile App ID)");
+assert.deepEqual(both.feishu_scopes, [{ profile: "w3-second", scope: { mode: "private_and_group", chat_id: "oc_group_a" }, confirm_group: true }], "new binding's group selection with consent");
+// 7f. pure narrowing is a scope change ⇒ a target ⇒ echo; reordering is not a change ⇒ no target
+const GET_MULTI_RUNNING = { ...GET_RUNNING, feishu_bindings: [{ profile: "smoke-profile", app_id: "cli_smoke", running: true, scope: { mode: "private_and_groups", chat_ids: ["oc_group_a", "oc_group_b"], group_names: { oc_group_a: "A", oc_group_b: "B" } }, error: null }] };
+assert.deepEqual(connectTargets(GET_MULTI_RUNNING, ["smoke-profile"], [["smoke-profile", draftScope(["oc_group_a"])]]), ["smoke-profile"], "narrowing changes the audience ⇒ start target");
+assert.deepEqual(connectTargets(GET_MULTI_RUNNING, ["smoke-profile"], [["smoke-profile", groupsScope(["oc_group_b", "oc_group_a"])]]), [], "a pure reorder is no change ⇒ not a target (the UI never sends it)");
+// 7g. no displayed ID for a target ⇒ no echo field at all (the Host refuses feishu_app_id_expected; the driver never invents one)
+const blind = connectPutBody({ ...GET_RUNNING, profiles: [] }, ["smoke-profile", "w3-second"]);
+assert.ok(!("expected_app_ids" in blind), "a target without a displayed App ID produces no echo (never a guessed ID)");
+assert.equal(expectedAppIds({ profiles: [] }, ["w3-second"]), null, "expectedAppIds reports the gap instead of guessing");
+// 7h. the two refusals the driver must be able to produce: flag without binding content; more than four targets
+const flagOnly = connectFlagWithoutBindings(GET_RUNNING);
+assert.deepEqual(Object.keys(flagOnly).sort(), ["general_enabled", "mem_epoch", "previous", "save_and_connect"], "a general-flags-only PUT with the flag");
+assert.ok(!("feishu_profiles" in flagOnly) && !("feishu_scopes" in flagOnly), "names no binding: the Host answers save_and_connect_without_bindings");
+assert.equal(MAX_CONNECT_TARGETS, 4, "contract: at most four start targets per PUT (feishu_connect_limit above)");
+const five = ["p1", "p2", "p3", "p4", "p5"].map((n) => ({ name: n, app_id: `cli_${n}` }));
+const GET_FIVE = { ...GET_RUNNING, profiles: [...GET_RUNNING.profiles, ...five] };
+assert.deepEqual(connectTargets(GET_FIVE, ["smoke-profile", ...five.map((p) => p.name)]), five.map((p) => p.name), "five new profiles are five start targets");
+assert.deepEqual(expectedAppIds(GET_FIVE, five.map((p) => p.name)), Object.fromEntries(five.map((p) => [p.name, p.app_id])), "the driver can echo all five (the Host refuses the count before persist)");
+// 7i. a stale tab's echo: the tab displays App A for a saved binding; the Host compares against what it is about to persist
+//     (the saved row). The driver echoes what it saw — it never refreshes the ID behind the user's back.
+const staleView = JSON.parse(JSON.stringify(GET_RUNNING)); staleView.feishu_bindings[0].app_id = "cli_OLD";
+assert.deepEqual(connectPutBody(staleView, ["smoke-profile"], [["smoke-profile", draftScope(["oc_group_a"])]]).expected_app_ids, { "smoke-profile": "cli_OLD" }, "the echo is the displayed ID, exactly (the Host answers feishu_profile_mismatch on drift)");
+// 7j. the legacy bodies never carry the flag or the echo (byte-for-byte legacy save)
+for (const legacy of [privatePutBody(GET_RUNNING, "smoke-profile"), scopePutBody(GET_RUNNING, "smoke-profile", "private_only"), scopeEditsPutBody(GET_MULTI_RUNNING, [["smoke-profile", draftScope(["oc_group_a"])]])]) {
+  assert.ok(!("save_and_connect" in legacy) && !("expected_app_ids" in legacy), "legacy PUT carries neither the flag nor an echo");
+}
+console.log("WIRE ENVELOPE SELF-TEST PASS: strict scopes (scalar + multi), ordered previous from GET bindings, confirm only on added IDs, exact Start, limits; save-and-connect: flag + identity echo for exactly the start targets (new and scope-changed), no echo without a displayed ID, five targets derivable, legacy bodies untouched");

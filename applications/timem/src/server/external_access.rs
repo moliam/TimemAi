@@ -650,6 +650,16 @@ pub(super) struct Update {
     #[serde(default)]
     feishu_profiles: Option<Vec<String>>,
     feishu_scopes: Option<Vec<ScopeEdit>>,
+    /// Opt-in: after the save lands, start every binding this PUT adds or
+    /// whose scope it changes (never an unchanged one). Absent or `false`
+    /// is the legacy save-only PUT, unchanged.
+    #[serde(default)]
+    save_and_connect: bool,
+    /// Under `save_and_connect`: the App ID the user saw for every start
+    /// target, keyed by profile name. The Host refuses to save or start a
+    /// bot whose current identity is not the one shown on screen.
+    #[serde(default)]
+    expected_app_ids: Option<HashMap<String, String>>,
     previous: Previous,
 }
 
@@ -839,6 +849,9 @@ fn error((status, code): Failure) -> Response {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Ok,
+    /// An opted-in save whose client left before the owned task finished;
+    /// the save and its activations completed all the same.
+    Detached,
     /// A code the route answers with (one of the `Failure` constants of this
     /// module or a `feishu_*` resolution/start code); never free text.
     Code(&'static str),
@@ -848,6 +861,7 @@ impl Outcome {
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Detached => "ok_detached",
             Self::Code(code) => code,
         }
     }
@@ -959,6 +973,7 @@ fn projection(
         "feishu_bindings": bindings,
         "feishu_scopes_supported": true,
         "feishu_multi_group_supported": true,
+        "feishu_save_and_connect_supported": true,
         "profiles": profiles,
         "feishu_error": primary.as_ref().and_then(|b| b["error"].as_str()),
     }))
@@ -2217,21 +2232,47 @@ pub(super) async fn put(
     request: Result<Json<Update>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = Instant::now();
-    let outcome = match put_inner(state.clone(), peer, id.clone(), auth, headers, request).await {
-        Ok(response) => response,
-        Err((status, code)) => {
-            note(
-                &state,
-                "external_access_put",
-                known_session(&state, &id),
-                Outcome::Code(code),
-                started,
-                None,
-            );
-            return error((status, code));
+    match put_inner(state.clone(), peer, id.clone(), auth, headers, request).await {
+        Ok(put) => put.response,
+        Err(Refused {
+            failure: (status, code),
+            logged,
+        }) => {
+            // A refusal of an owned (opted-in) save is logged by the task
+            // that produced it, so the code is never written twice.
+            if !logged {
+                note(
+                    &state,
+                    "external_access_put",
+                    known_session(&state, &id),
+                    Outcome::Code(code),
+                    started,
+                    None,
+                );
+            }
+            error((status, code))
         }
-    };
-    outcome
+    }
+}
+
+/// A finished PUT. (An owned task's success line is written by the task.)
+struct Finished {
+    response: Response,
+}
+
+/// A refused PUT, with whether its line was already written.
+struct Refused {
+    failure: Failure,
+    logged: bool,
+}
+
+impl From<Failure> for Refused {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            logged: false,
+        }
+    }
 }
 
 async fn put_inner(
@@ -2241,9 +2282,9 @@ async fn put_inner(
     auth: AuthQuery,
     headers: HeaderMap,
     request: Result<Json<Update>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, Failure> {
+) -> Result<Finished, Refused> {
     if !authorized(&state, &auth, &headers, peer) {
-        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized").into());
     }
     let Json(update) = match request {
         Ok(update) => update,
@@ -2254,22 +2295,105 @@ async fn put_inner(
                 .is_some_and(|(_, path)| path.starts_with(['[', '.', ':']))
                 || data.body_text().contains(": previous.feishu_scopes") =>
         {
-            return Err(GROUP_INVALID);
+            return Err(GROUP_INVALID.into());
         }
         // The framework's own rejection (malformed JSON, a wrong type
         // outside the scope fields) keeps its response as before.
-        Err(rejection) => return Ok(rejection.into_response()),
+        Err(rejection) => {
+            return Ok(Finished {
+                response: rejection.into_response(),
+            })
+        }
     };
     if update.feishu_scopes.is_some() && update.previous.feishu_scopes.is_none() {
-        return Err(STALE);
+        return Err(STALE.into());
     }
     let requested = match update.requested() {
         Ok(requested) => requested,
-        Err(failure) => return Err(failure),
+        Err(failure) => return Err(failure.into()),
     };
-    let Ok(_update) = state.external_access.update.try_lock() else {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
+    // The permit is taken on a shared handle, so the guard is `'static`
+    // and can travel into the owned task below.
+    let update_gate = Arc::clone(&state.external_access.update);
+    let Ok(permit) = update_gate.try_lock_owned() else {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "external_access_busy").into());
     };
+    if !update.save_and_connect {
+        return apply_update(state, &id, update, requested, permit)
+            .await
+            .map(|response| Finished { response })
+            .map_err(|failure| Refused {
+                failure,
+                logged: false,
+            });
+    }
+    if let Err(failure) = save_and_connect_names_bindings(&update, &requested) {
+        return Err(Refused {
+            failure,
+            logged: false,
+        });
+    }
+    // An opted-in save owns its listener starts, which can take as long as
+    // the start timeout allows. A cancelled HTTP handler drops every future
+    // it awaits, so the lock guard alone would not keep the work alive: the
+    // accepted save runs as a Host-owned task that holds the permit from
+    // the persist through the last activation. The handler only relays its
+    // result; when the client is gone the task still finishes, writes its
+    // own diagnostic line, and the projection (not the lost response) is
+    // the truth.
+    let started = Instant::now();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Finished, Refused>>();
+    let task_state = state.clone();
+    let task_id = id.clone();
+    tokio::spawn(async move {
+        let outcome = apply_update(task_state.clone(), &task_id, update, requested, permit).await;
+        let result = outcome
+            .map(|response| Finished { response })
+            .map_err(|failure| Refused {
+                failure,
+                logged: true,
+            });
+        // The diagnostic line is written by the task itself, so a save whose
+        // client left before it finished is still recorded, with its own
+        // outcome label.
+        let outcome = match &result {
+            Ok(_) if tx.is_closed() => Outcome::Detached,
+            Ok(_) => Outcome::Ok,
+            Err(refused) => Outcome::Code(refused.failure.1),
+        };
+        note(
+            &task_state,
+            "external_access_put",
+            known_session(&task_state, &task_id),
+            outcome,
+            started,
+            None,
+        );
+        let _ = tx.send(result);
+    });
+    // Dropping this future (a cancelled handler) drops the receiver, not the
+    // task: the save keeps running to the end of its activations.
+    match rx.await {
+        Ok(result) => result,
+        // The task ended without a result: it panicked, which is a Host
+        // defect reported as unavailable and left to the panic hook.
+        Err(_) => Err(Refused {
+            failure: UNAVAILABLE,
+            logged: false,
+        }),
+    }
+}
+
+/// Everything after the update permit: the stale/frozen checks, the CLI
+/// resolution and proof, the persist, the revoked listeners and — for an
+/// opted-in save — the activations of the start targets.
+async fn apply_update(
+    state: AppState,
+    id: &str,
+    update: Update,
+    requested: Requested,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Response, Failure> {
     let epoch = update.mem_epoch;
     // Refuse a stale/frozen group change before consulting the external CLI.
     if update.feishu_scopes.is_some() {
@@ -2284,7 +2408,7 @@ async fn put_inner(
         }
     }
     let saved = match state.sessions.lock() {
-        Ok(sessions) => match sessions.get(&id) {
+        Ok(sessions) => match sessions.get(id) {
             Some(session) => {
                 if update.feishu_scopes.is_some() {
                     if let Some(failure) = frozen_failure(session) {
@@ -2320,15 +2444,51 @@ async fn put_inner(
             }
         }
     };
+    // An opted-in save decides everything that decides whether it may start
+    // anything BEFORE the group proof reads the CLI: which bindings it will
+    // start (a profile the list adds, or a retained one whose requested
+    // scope differs from the saved audience), whether that is within the
+    // per-save bound, and whether each one is the identity the user saw.
+    // Derived from the requested edits, so the proof below only ever runs
+    // for a save that is otherwise accepted.
+    let targets = if update.save_and_connect {
+        let targets = requested_start_targets(&update, &saved, &next)?;
+        check_connect_limit(&targets)?;
+        pin_identities(&update, &targets)?;
+        targets
+    } else {
+        Vec::new()
+    };
     if let Some(edits) = &update.feishu_scopes {
         next = match apply_scope_edits(&state, &saved, next, edits, update.general_enabled).await {
             Ok(next) => next,
             Err(failure) => return Err(failure),
         };
     }
-    let worker = state.clone();
-    let key = id.clone();
     apply_general_files(&update, &saved, &mut next)?;
+    // The proof may only narrow what the request asked for in names, never
+    // the authority (it proves the same IDs); the set of start targets is
+    // the one decided above. A binding the edits turn out not to change
+    // (a reorder, an identical set) is dropped here, before anything starts.
+    let targets = if update.save_and_connect {
+        // The settled targets carry the scope the proof left (a new bot's
+        // requested group audience, proven IDs in place of the request's),
+        // so activation checks the authority that was just saved. Only a
+        // binding that was a requested target with the same App ID is kept:
+        // the identity pin covered exactly that pair.
+        start_targets(&saved, &next)
+            .into_iter()
+            .filter(|settled| {
+                targets.iter().any(|pinned| {
+                    pinned.profile == settled.profile && pinned.app_id == settled.app_id
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let worker = state.clone();
+    let key = id.to_owned();
     let candidate = next.clone();
     let previous = update.previous;
     let revoked = match tokio::task::spawn_blocking(move || {
@@ -2342,16 +2502,190 @@ async fn put_inner(
     };
     // Dropping a revoked binding aborts its task and kills its process group.
     drop(revoked);
-    // Saving settings never starts a connection. A binding the user just
-    // added, and one whose child exited, both show as "saved, not running"
-    // in the panel; the user connects it from there with an explicit action
-    // that names the verified identity (see `recover`). A child that is
-    // running keeps running across a save that leaves its binding unchanged.
+    // A plain save never starts a connection: a binding the user just added,
+    // and one whose child exited, both show as "saved, not running" and the
+    // user connects it with the panel's explicit action (see `recover`). A
+    // child that is running keeps running across a save that leaves its
+    // binding unchanged.
+    if !targets.is_empty() {
+        connect_targets(&state, id, epoch, targets).await;
+    }
     let profiles = match feishu_process::profiles().await {
         Ok(profiles) => (profiles, None),
         Err(failure) => (Vec::new(), Some(failure)),
     };
-    Ok(projection(&state, &id, epoch, profiles.0, profiles.1))
+    Ok(projection(&state, id, epoch, profiles.0, profiles.1))
+}
+
+/// Start targets of one opted-in save: at most this many, so the save's
+/// activations stay bounded whatever the number of bindings.
+const MAX_CONNECTS_PER_SAVE: usize = 4;
+
+/// More start targets than one save may activate: refused before anything is
+/// written, with a code the panel can act on (connect the rest by hand).
+fn check_connect_limit(targets: &[StartTarget]) -> Result<(), Failure> {
+    if targets.len() > MAX_CONNECTS_PER_SAVE {
+        Err((StatusCode::UNPROCESSABLE_ENTITY, "feishu_connect_limit"))
+    } else {
+        Ok(())
+    }
+}
+
+/// One binding an opted-in save will start after it is saved.
+struct StartTarget {
+    profile: String,
+    app_id: String,
+    scope: FeishuScope,
+}
+
+/// The bindings of `next` that are start targets judged against `saved`:
+/// present with a verified App ID and a valid scope, and either absent from
+/// `saved` or saved with a different App ID or audience. A binding that is
+/// unchanged is never a target, whether its child runs or not. Used for the
+/// requested set (before the proof) and the settled set (after it).
+fn start_targets(
+    saved: &ExternalAccessSettings,
+    next: &ExternalAccessSettings,
+) -> Vec<StartTarget> {
+    next.feishu_bindings()
+        .into_iter()
+        .filter_map(|binding| {
+            let app_id = binding.app_id?;
+            let changed = saved.feishu_binding(&binding.profile).is_none_or(|old| {
+                old.app_id.as_deref() != Some(app_id.as_str()) || old.scope != binding.scope
+            });
+            (changed && binding.scope.valid()).then_some(StartTarget {
+                profile: binding.profile,
+                app_id,
+                scope: binding.scope,
+            })
+        })
+        .collect()
+}
+
+/// The start targets of an opted-in save as the request asks for them,
+/// decided before the group proof: every binding the list adds (already
+/// resolved to an App ID by `list_settings`, so a new private-only bot is a
+/// target too) and every retained binding a scope edit asks to change (its
+/// requested audience differs from the saved one; a reorder or an identical
+/// set asks for no change). A target without a verified App ID or with an
+/// invalid scope is not a target: it is saved, not started, as before.
+fn requested_start_targets(
+    update: &Update,
+    saved: &ExternalAccessSettings,
+    next: &ExternalAccessSettings,
+) -> Result<Vec<StartTarget>, Failure> {
+    let mut targets: Vec<StartTarget> = start_targets(saved, next);
+    if let Some(edits) = &update.feishu_scopes {
+        for edit in edits {
+            let Some(binding) = next.feishu_binding(&edit.profile) else {
+                continue;
+            };
+            if !edit.scope.valid() {
+                continue;
+            }
+            // A profile the list just adds is a target whatever scope the
+            // edit names; the edit's audience is the one about to be saved.
+            // A retained binding is a target only when the edit changes its
+            // saved audience.
+            let requested_change = saved.feishu_binding(&edit.profile).is_none_or(|old| {
+                old.app_id.as_deref() != binding.app_id.as_deref()
+                    || !same_audience(&old.scope, &edit.scope)
+            });
+            if !requested_change {
+                continue;
+            }
+            let Some(app_id) = binding.app_id else {
+                continue;
+            };
+            match targets
+                .iter_mut()
+                .find(|target| target.profile == edit.profile)
+            {
+                Some(target) => target.scope = edit.scope.clone(),
+                None => targets.push(StartTarget {
+                    profile: edit.profile.clone(),
+                    app_id,
+                    scope: edit.scope.clone(),
+                }),
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Pin every start target to the App ID the user saw, compared with the App
+/// ID the Host is about to save for it (the fresh resolution for a profile
+/// the list adds, the saved one for a binding an edit changes): a missing
+/// entry or a different one stops the save before any proof or write.
+fn pin_identities(update: &Update, targets: &[StartTarget]) -> Result<(), Failure> {
+    for target in targets {
+        if expected_app_id(update, &target.profile)? != target.app_id {
+            return Err((StatusCode::CONFLICT, "feishu_profile_mismatch"));
+        }
+    }
+    Ok(())
+}
+
+/// Under `save_and_connect`, refuse a PUT that names no binding at all: a
+/// General-flags-only edit has nothing to connect, and a silent no-op would
+/// hide a client that lost its binding fields.
+fn save_and_connect_names_bindings(update: &Update, requested: &Requested) -> Result<(), Failure> {
+    if update.feishu_scopes.is_some() || matches!(requested, Requested::List(_)) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "save_and_connect_without_bindings",
+        ))
+    }
+}
+
+/// The App ID the user saw for `profile`, or the code that stops the save.
+fn expected_app_id<'a>(update: &'a Update, profile: &str) -> Result<&'a str, Failure> {
+    update
+        .expected_app_ids
+        .as_ref()
+        .and_then(|expected| expected.get(profile))
+        .map(String::as_str)
+        .ok_or((StatusCode::UNPROCESSABLE_ENTITY, "feishu_app_id_expected"))
+}
+
+/// Start every target through the verified activation path, one after the
+/// other, each under the save's permit. A start that fails is saved (the
+/// settings are already durable) and recorded on its row like a failed
+/// panel Connect, so the user retries it from there; nothing is rolled back.
+async fn connect_targets(state: &AppState, id: &str, epoch: u64, targets: Vec<StartTarget>) {
+    for target in targets {
+        let started = Instant::now();
+        let outcome = match activate(
+            state,
+            id,
+            epoch,
+            &target.profile,
+            &target.app_id,
+            None,
+            &target.scope,
+        )
+        .await
+        {
+            Ok(()) => Outcome::Ok,
+            Err(reason) => {
+                if reason != "external_access_conflict" {
+                    record_activation_failure(state, id, epoch, &target.profile, reason);
+                }
+                Outcome::Code(reason)
+            }
+        };
+        note(
+            state,
+            "external_access_connect",
+            Some(id),
+            outcome,
+            started,
+            None,
+        );
+    }
 }
 
 /// Keep the reason a binding did not start so the projection can show it per

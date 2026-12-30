@@ -848,7 +848,7 @@ async function main() {
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return !current.probeButton.disabled && current; }, "probe enabled for a well-formed App ID");
     await browser.evaluate(`document.querySelector('dialog.external-access .external-access-probe').click()`);
     state = await waitFor(async () => { const current = await browser.evaluate(panelState); return /Lark CLI 还没有登录/.test(current.text) && !current.feishu.find((row) => row.value === "team-c").checked && current; }, "unauthenticated probe explains login without selecting");
-    assert(/lark-cli auth login/.test(state.text) && /再点「检测并连接」/.test(state.text), `login guidance tells the user exactly what to run and where to return: ${state.text}`);
+    assert(/lark-cli auth login/.test(state.text) && /再点「检测配置」/.test(state.text), `login guidance tells the user exactly what to run and where to return: ${state.text}`);
     // 7c-2: A bot this machine has never seen -> "add it locally first", nothing selected, nothing PUT.
     host.state.probeOutcomes.push({ status: "not_found", reason: "feishu_profile_not_found", hint: "create_profile" });
     await type("cli_newbie");

@@ -26,6 +26,23 @@
 // - The initial private binding uses the ordinary settings PUT (no
 //   `feishu_scopes` at all). The recovery Start carries exactly
 //   {session_id, profile, ticket, mem_epoch[, feishu_scope]}.
+// // - Save-and-connect (frozen contract, Host advertises
+//   `feishu_save_and_connect_supported:true`): the SAME PUT bodies gain one
+//   optional field `save_and_connect:true`. After a successful persist the
+//   Host starts only the retained bindings this PUT newly added or whose
+//   scope changed (the verified activate path); unchanged bindings are not
+//   touched, a remove-only PUT starts nothing. With the flag the client must
+//   echo the App ID it DISPLAYED for every start target —
+//   `expected_app_ids:{profile:app_id}` from GET `profiles[].app_id` (a new
+//   binding) or GET `feishu_bindings[].app_id` (an existing one) — never
+//   names only: a missing entry is 422 `feishu_app_id_expected`, a different
+//   one 409 `feishu_profile_mismatch`, and nothing is saved or started. The
+//   flag with no binding content is 422 `save_and_connect_without_bindings`;
+//   more than four start targets is 422 `feishu_connect_limit` before the
+//   persist. The response is the ordinary projection (per-binding
+//   `running`/`error` only): a start that failed leaves the binding saved,
+//   `running:false`, with its code in `error`; retry is the existing
+//   claim/Start, never a replayed PUT.
 // - Limits are the Host's: at most 200 IDs per binding (422
 //   feishu_group_limit above), the whole saved settings bounded to 16 KiB
 //   (413 feishu_bindings_limit), invalid/duplicate IDs refused (422
@@ -80,3 +97,55 @@ export const privatePutBody = (current, profile) => {
   return { mem_epoch: current.mem_epoch, previous: { general_enabled: current.general_enabled, general_attachments_enabled: current.general_attachments_enabled, feishu_profiles: profiles }, general_enabled: current.general_enabled, feishu_profiles: profiles.includes(profile) ? profiles : [...profiles, profile] };
 };
 export const startBody = (id, profile, ticket, memEpoch, scope) => ({ session_id: id, profile, ticket, mem_epoch: memEpoch, ...(scope ? { feishu_scope: wireScope(scope) } : {}) });
+
+// ---- save-and-connect (opt-in flag on the same PUT bodies)
+export const MAX_CONNECT_TARGETS = 4;
+// App IDs the client saw: local profiles by name (GET `profiles`) and saved
+// bindings by name (GET `feishu_bindings`). Only these two sources; the
+// client never invents an ID from the name.
+export const displayedAppIds = (current) => {
+  const ids = new Map();
+  for (const p of current?.profiles ?? []) if (p && typeof p.name === "string" && typeof p.app_id === "string") ids.set(p.name, p.app_id);
+  for (const b of bindingsOf(current ?? {})) if (typeof b.app_id === "string") ids.set(b.profile, b.app_id);
+  return ids;
+};
+// The bindings this PUT asks the Host to START: kept bindings it newly adds
+// (not in the saved list) and kept bindings whose scope edit changes the
+// canonical audience. An edit for an unsaved profile is a new binding.
+export const connectTargets = (current, profiles, edits = []) => {
+  const saved = new Map(bindingsOf(current ?? {}).map((b) => [b.profile, b.scope]));
+  const targets = [];
+  for (const profile of profiles) if (!saved.has(profile) && !targets.includes(profile)) targets.push(profile);
+  for (const [profile, scope] of edits) {
+    if (!saved.has(profile) || !sameAuthority(saved.get(profile), scope)) { if (!targets.includes(profile)) targets.push(profile); }
+  }
+  return targets;
+};
+// The identity echo for exactly the start targets, taken from what the
+// client displayed. Returns null when the client cannot echo a target (no
+// displayed ID): the caller must then not pretend — the Host would refuse
+// with feishu_app_id_expected.
+export const expectedAppIds = (current, targets) => {
+  const shown = displayedAppIds(current);
+  const out = {};
+  for (const t of targets) { const id = shown.get(t); if (!id) return null; out[t] = id; }
+  return out;
+};
+// One save-and-connect PUT: a complete `feishu_profiles` list plus optional
+// scope edits, the flag, and the identity echo for every start target.
+// `previous` follows the same rules as the legacy bodies (complete saved
+// picture from the GET projection).
+// `previous` follows the UI's own two shapes: a list-only save sends the
+// profiles picture (no scope fields at all, like `privatePutBody`); a save
+// with a scope delta adds the complete ordered `feishu_scopes`.
+export const connectPutBody = (current, profiles, edits = []) => {
+  const targets = connectTargets(current, profiles, edits);
+  const expected = expectedAppIds(current, targets);
+  const previous = edits.length ? previousOf(current) : { general_enabled: current.general_enabled, general_attachments_enabled: current.general_attachments_enabled, feishu_profiles: bindingsOf(current).map((b) => b.profile) };
+  const feishu_scopes = edits.length ? scopeEditsPutBody(current, edits).feishu_scopes : undefined;
+  return { mem_epoch: current.mem_epoch, previous, general_enabled: current.general_enabled, feishu_profiles: profiles,
+    ...(feishu_scopes ? { feishu_scopes } : {}), save_and_connect: true, ...(expected ? { expected_app_ids: expected } : {}) };
+};
+// A general-flags-only edit with the flag: what a confused client would
+// send. Kept for the refusal check only.
+export const connectFlagWithoutBindings = (current) => ({ mem_epoch: current.mem_epoch, previous: { general_enabled: current.general_enabled, general_attachments_enabled: current.general_attachments_enabled }, general_enabled: current.general_enabled, save_and_connect: true });

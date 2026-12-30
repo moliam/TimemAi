@@ -3955,3 +3955,717 @@ async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
         serde_json::json!({"mode":"private_only"})
     );
 }
+
+// ---- Save and connect (opt-in PUT) --------------------------------------
+
+/// One opted-in PUT body: the whole list, the prior picture and the App ID
+/// the user saw for every profile this save will start.
+#[cfg(unix)]
+fn connect_put_body(epoch: u64, previous: &[&str], next: &[&str], expected: Value) -> Value {
+    let mut body = json!({
+        "mem_epoch": epoch,
+        "previous": {"feishu_profiles": previous},
+        "feishu_profiles": next,
+        "save_and_connect": true,
+    });
+    if !expected.is_null() {
+        body["expected_app_ids"] = expected;
+    }
+    body
+}
+
+#[cfg(unix)]
+fn binding_row(body: &Value, profile: &str) -> Value {
+    body["feishu_bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["profile"] == profile)
+        .cloned()
+        .unwrap_or_else(|| panic!("no binding row for {profile}: {body}"))
+}
+
+/// The primary action: the save lands and the binding the user added is
+/// running in the same PUT, through the verified start (one consumer child,
+/// the reconnect intent persisted). The response is the ordinary projection
+/// with the per-binding status; nothing else is added to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn save_and_connect_starts_the_binding_the_save_added() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &[], &["team-a"], json!({"team-a": "cli_a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feishu_save_and_connect_supported"], true);
+    assert_eq!(body["feishu_bindings"].as_array().unwrap().len(), 1);
+    let row = binding_row(&body, "team-a");
+    assert_eq!(row["app_id"], "cli_a");
+    assert_eq!(
+        row["running"], true,
+        "adopted before the projection: {body}"
+    );
+    assert_eq!(row["error"], Value::Null);
+    assert!(state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert_eq!(consume_children(&cli), 1, "exactly one consumer child");
+    let store = current_session_store(&state).unwrap();
+    let stored = store.load_session("session-0").unwrap().unwrap();
+    assert_eq!(
+        stored.external_access.feishu_bindings()[0]
+            .app_id
+            .as_deref(),
+        Some("cli_a")
+    );
+    assert!(stored.external_access.reconnect_requested("team-a"));
+    assert_eq!(
+        body.as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| k.contains("connect"))
+            .count(),
+        1,
+        "only the capability flag is added: no summary arrays"
+    );
+}
+
+/// A plain save (no flag) is unchanged: the binding is saved and nothing
+/// starts, even though the body could have carried the opt-in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_save_without_the_opt_in_still_starts_nothing() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let mut body = connect_put_body(epoch, &[], &["team-a"], json!({"team-a": "cli_a"}));
+    body.as_object_mut().unwrap().remove("save_and_connect");
+    body.as_object_mut().unwrap().remove("expected_app_ids");
+    let (status, body) = scope_put(&state, "session-0", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(binding_row(&body, "team-a")["running"], false);
+    assert!(state.external_access.locked().unwrap().bindings.is_empty());
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// Only what changed starts: a retained binding whose scope changed in the
+/// PUT connects, an unchanged sibling (offline, saved) is left alone, and
+/// the response shows each truthfully. The user confirms the broadening
+/// as before and echoes the App ID seen for the changed binding.
+#[cfg(unix)]
+#[tokio::test]
+async fn save_and_connect_starts_a_scope_change_but_not_an_unchanged_sibling() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |_| saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]),
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    let prior = FeishuScope::PrivateOnly;
+    let narrowed_or_reordered = FeishuScope::PrivateOnly;
+    let alpha = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    };
+    let body = json!({
+        "mem_epoch": epoch,
+        "save_and_connect": true,
+        "expected_app_ids": {"team-a": "cli_a"},
+        "feishu_scopes": [
+            {"profile": "team-a", "scope": alpha, "confirm_group": true},
+            {"profile": "team-b", "scope": narrowed_or_reordered},
+        ],
+        "previous": {
+            "feishu_profiles": ["team-a", "team-b"],
+            "feishu_scopes": [
+                {"profile": "team-a", "scope": prior},
+                {"profile": "team-b", "scope": prior},
+            ],
+        },
+    });
+    let (status, body) = scope_put(&state, "session-0", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(binding_row(&body, "team-a")["running"], true, "{body}");
+    assert_eq!(
+        binding_row(&body, "team-b")["running"],
+        false,
+        "unchanged: left offline"
+    );
+    assert!(state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-b", epoch));
+    assert_eq!(consume_children(&cli), 1);
+    let saved = state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .clone();
+    assert_eq!(saved.feishu_binding("team-a").unwrap().scope, alpha);
+}
+
+/// An unchanged binding that is already running keeps its child across an
+/// opted-in save that names exactly the saved list: nothing restarts, the
+/// same consumer keeps running.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unchanged_running_binding_keeps_its_child_across_save_and_connect() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let body = claim_recovery(&state, Purpose::Manual).await.unwrap();
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    let started = recover(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        web_headers(),
+        Json(start_request(&ticket, epoch, "session-0", "team-a")),
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let pid = state.external_access.locked().unwrap().bindings[&Key::new("session-0", "team-a")]
+        .link
+        .as_ref()
+        .unwrap()
+        .pid_for_test();
+    // The list names exactly what is saved; no binding changed.
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &["team-a"], &["team-a"], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(binding_row(&body, "team-a")["running"], true);
+    assert_eq!(
+        state.external_access.locked().unwrap().bindings[&Key::new("session-0", "team-a")]
+            .link
+            .as_ref()
+            .unwrap()
+            .pid_for_test(),
+        pid,
+        "the same child, not a replacement"
+    );
+    assert_eq!(consume_children(&cli), 1);
+}
+
+/// A save that only removes bindings starts nothing and keeps the others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remove_only_save_and_connect_starts_nothing() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(
+        &state,
+        |_| saved_feishu_many(&[("team-a", "cli_a"), ("team-b", "cli_b")]),
+        1,
+    );
+    let epoch = *state.mem_epoch.read().unwrap();
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &["team-a", "team-b"], &["team-a"], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["feishu_bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(binding_row(&body, "team-a")["running"], false);
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// The opt-in without any binding field names nothing to connect: refused
+/// before anything is saved.
+#[cfg(unix)]
+#[tokio::test]
+async fn save_and_connect_without_bindings_is_refused_and_saves_nothing() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        json!({"mem_epoch": epoch, "general_enabled": true, "save_and_connect": true,
+               "previous": {"feishu_profiles": ["team-a"], "general_enabled": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "save_and_connect_without_bindings");
+    assert_eq!(
+        state.sessions.lock().unwrap()["session-0"]
+            .external_access
+            .general_enabled,
+        None,
+        "the General flag in the refused PUT did not land"
+    );
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// More start targets than one save may activate: refused before the
+/// persist. The derivation is a pure function of the saved and the next
+/// settings, so the bound is checked where it is decided; the handler
+/// applies it before the persist (see `apply_update`).
+#[test]
+fn too_many_start_targets_are_refused_before_anything_is_saved() {
+    let saved = ExternalAccessSettings::default();
+    let next = saved_feishu_many(&[
+        ("team-a", "cli_a"),
+        ("team-b", "cli_b"),
+        ("team-c", "cli_c"),
+        ("team-d", "cli_d"),
+        ("team-e", "cli_e"),
+    ]);
+    let targets = start_targets(&saved, &next);
+    assert_eq!(targets.len(), 5, "every added binding is a start target");
+    let (status, code) = check_connect_limit(&targets).unwrap_err();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "feishu_connect_limit");
+    // Exactly the bound is accepted, and an unchanged binding is never a
+    // target even when the save names it.
+    let four = saved_feishu_many(&[
+        ("team-a", "cli_a"),
+        ("team-b", "cli_b"),
+        ("team-c", "cli_c"),
+        ("team-d", "cli_d"),
+    ]);
+    assert_eq!(start_targets(&saved, &four).len(), 4);
+    assert_eq!(check_connect_limit(&start_targets(&saved, &four)), Ok(()));
+    let unchanged = start_targets(&four, &four);
+    assert!(unchanged.is_empty());
+    // A retained binding whose scope changed is a target; one re-identified
+    // under the same name is one too (the list path only reaches it through
+    // an explicit re-add).
+    let mut rescoped = four.clone();
+    // `team-b` is the second binding: it lives in `feishu_bindings`.
+    assert_eq!(rescoped.feishu_bindings[0].profile, "team-b");
+    rescoped.feishu_bindings[0].set_scope(FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    });
+    let targets = start_targets(&four, &rescoped);
+    assert_eq!(
+        targets
+            .iter()
+            .map(|t| t.profile.as_str())
+            .collect::<Vec<_>>(),
+        ["team-b"]
+    );
+}
+
+/// The identity pin: a new profile whose displayed App ID is missing is
+/// refused, and one that no longer matches is refused as a mismatch. In both
+/// cases nothing is saved and nothing starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_new_binding_connects_only_with_the_app_id_the_user_saw() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &[], &["team-a"], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "feishu_app_id_expected");
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &[], &["team-a"], json!({"team-a": "cli_other"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "feishu_profile_mismatch");
+    assert!(state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .feishu_bindings()
+        .is_empty());
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// A stale tab cannot connect a bot it did not see: the saved row names App
+/// B for a profile the tab still believes is App A; the scope edit passes the
+/// ordinary staleness check (same names), yet the pin refuses the start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stale_tab_cannot_connect_a_reidentified_binding() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_b"), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let prior = FeishuScope::PrivateOnly;
+    let alpha = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    };
+    let body = json!({
+        "mem_epoch": epoch,
+        "save_and_connect": true,
+        "expected_app_ids": {"team-a": "cli_a"},
+        "feishu_scopes": [{"profile": "team-a", "scope": alpha, "confirm_group": true}],
+        "previous": {"feishu_profiles": ["team-a"], "feishu_scopes": [{"profile": "team-a", "scope": prior}]},
+    });
+    let (status, body) = scope_put(&state, "session-0", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "feishu_profile_mismatch");
+    let saved = state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .clone();
+    assert_eq!(
+        saved.feishu_binding("team-a").unwrap().scope,
+        prior,
+        "scope unchanged"
+    );
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// A start that fails after the save is durable: the binding is saved, shows
+/// `running:false` with the activation code on its row, the sibling is
+/// untouched, and the code is in the runtime log under its own route.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_start_after_the_save_is_saved_disconnected_with_its_code() {
+    let cli = FakeCli::install();
+    std::fs::write(cli.root.join("consume_fail"), "").unwrap();
+    let mut state = crate::server::tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log =
+        crate::runtime_log::RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let (status, body) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &[], &["team-a"], json!({"team-a": "cli_a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the save itself succeeded: {body}");
+    let row = binding_row(&body, "team-a");
+    assert_eq!(row["app_id"], "cli_a", "saved with its App ID");
+    assert_eq!(row["running"], false);
+    let error = row["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("feishu_") && !error.is_empty(),
+        "the activation code on the row: {error}"
+    );
+    let saved = state.sessions.lock().unwrap()["session-0"]
+        .external_access
+        .clone();
+    assert_eq!(saved.feishu_bindings()[0].app_id.as_deref(), Some("cli_a"));
+    assert!(!state
+        .external_access
+        .running_binding("session-0", "team-a", epoch));
+    let (lines, deadline) = (
+        Vec::<Value>::new(),
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    );
+    let mut lines = lines;
+    while lines
+        .iter()
+        .all(|line| line["stage"] != "external_access_put")
+    {
+        lines = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no PUT line yet: {lines:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let connect_line = lines
+        .iter()
+        .find(|line| line["stage"] == "external_access_connect")
+        .expect("one line per start");
+    assert_eq!(connect_line["fields"]["outcome"], error);
+    assert!(lines
+        .iter()
+        .any(|line| line["stage"] == "external_access_put" && line["fields"]["outcome"] == "ok"));
+}
+
+/// The accepted save is owned by the Host, not by the HTTP handler: with
+/// the start paused, the client's future is dropped (the handler is
+/// cancelled) — the save still finishes its activation, the binding runs,
+/// and the log says the client was gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_client_that_leaves_mid_save_does_not_cancel_the_accepted_work() {
+    let cli = FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log =
+        crate::runtime_log::RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    sessions_with(&state, |_| ExternalAccessSettings::default(), 1);
+    let epoch = *state.mem_epoch.read().unwrap();
+    let release = test_api::pause_before_spawn(&state);
+    let handler = tokio::spawn({
+        let state = state.clone();
+        let update: Update = serde_json::from_value(connect_put_body(
+            epoch,
+            &[],
+            &["team-a"],
+            json!({"team-a": "cli_a"}),
+        ))
+        .unwrap();
+        async move {
+            put(
+                State((state, 0)),
+                ConnectInfo(loopback()),
+                Path("session-0".to_owned()),
+                Query(AuthQuery { token: None }),
+                web_headers(),
+                Ok(Json(update)),
+            )
+            .await
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !test_api::start_is_paused(&state) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        test_api::start_is_paused(&state),
+        "the save reached its pause"
+    );
+    // The save is durable already; the client goes away: its handler is
+    // dropped, response never read.
+    assert_eq!(
+        state.sessions.lock().unwrap()["session-0"]
+            .external_access
+            .feishu_bindings()[0]
+            .app_id
+            .as_deref(),
+        Some("cli_a")
+    );
+    handler.abort();
+    let _ = handler.await;
+    release.send(()).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !state
+        .external_access
+        .running_binding("session-0", "team-a", epoch)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        state
+            .external_access
+            .running_binding("session-0", "team-a", epoch),
+        "the owned task finished the activation after the client left"
+    );
+    assert_eq!(consume_children(&cli), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        // The log writer may land the file a moment after the line is
+        // recorded; a missing file is simply "not yet".
+        let lines: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if lines.iter().any(|line| {
+            line["stage"] == "external_access_put" && line["fields"]["outcome"] == "ok_detached"
+        }) {
+            assert!(lines
+                .iter()
+                .any(|line| line["stage"] == "external_access_connect"
+                    && line["fields"]["outcome"] == "ok"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no detached line: {lines:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The update gate is free again: a second save is not refused as busy.
+    let (status, _) = scope_put(
+        &state,
+        "session-0",
+        connect_put_body(epoch, &["team-a"], &["team-a"], Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(consume_children(&cli), 1, "the retry-PUT started nothing");
+}
+
+/// The capability is advertised on the plain GET, so a Web client gates the
+/// primary action on it instead of probing with a PUT.
+#[cfg(unix)]
+#[tokio::test]
+async fn get_advertises_save_and_connect_support() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let response = get(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path("session-0".to_owned()),
+        Query(AuthQuery { token: None }),
+        web_headers(),
+    )
+    .await;
+    let (status, body) = json_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["feishu_save_and_connect_supported"], true);
+    assert_eq!(consume_children(&cli), 0);
+}
+
+/// The direct new-bot setup: one PUT adds a bot AND selects one of its
+/// groups (consent and the displayed App ID in the same PUT). The binding
+/// is saved with the proven group audience and started under exactly that
+/// audience — not under the private scope the list alone would have saved
+/// (that start would be refused at `saved_binding_matches` and the row
+/// would show saved-but-disconnected). The real consumer child of the new
+/// bot is the proof that the activation used the saved authority.
+#[cfg(unix)]
+#[tokio::test]
+async fn save_and_connect_adds_a_bot_with_its_group_in_one_put() {
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    sessions_with(&state, |_| saved_feishu("team-a", "cli_a"), 1);
+    let id = "session-0";
+    let epoch = *state.mem_epoch.read().unwrap();
+    let alpha = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    };
+    let body = json!({
+        "mem_epoch": epoch,
+        "save_and_connect": true,
+        "expected_app_ids": {"team-b": "cli_b"},
+        "feishu_profiles": ["team-a", "team-b"],
+        // The client echoes the complete saved scope list as it saw it.
+        "previous": {
+            "feishu_profiles": ["team-a"],
+            "feishu_scopes": [{"profile": "team-a", "scope": FeishuScope::PrivateOnly}],
+        },
+        "feishu_scopes": [{"profile": "team-b", "scope": alpha, "confirm_group": true}],
+    });
+    let (status, body) = scope_put(&state, id, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = binding_row(&body, "team-b");
+    assert_eq!(row["app_id"], "cli_b");
+    assert_eq!(
+        projected_scope(&row["scope"]),
+        Some(alpha.clone()),
+        "saved with the proven group audience: {body}"
+    );
+    assert_eq!(
+        row["running"], true,
+        "started under the saved audience: {body}"
+    );
+    assert_eq!(row["error"], Value::Null);
+    assert_eq!(
+        consume_children(&cli),
+        1,
+        "one consumer child, for the new bot"
+    );
+    assert!(
+        cli.calls_containing("team-b event consume im.message.receive_v1 --as bot --dry-run") >= 1
+    );
+    assert!(state.external_access.running_binding(id, "team-b", epoch));
+    assert_eq!(
+        binding_row(&body, "team-a")["running"],
+        false,
+        "the sibling is untouched"
+    );
+}
+
+/// An existing, previously offline bot whose scope the PUT changes is
+/// connected in the same PUT, under the new authority: the owner's real @
+/// in the added group is admitted through the connection the save started,
+/// and a joined-but-unselected group stays silent. (This is the one path a
+/// legacy scope save leaves "saved, not running".)
+#[cfg(unix)]
+#[tokio::test]
+async fn save_and_connect_of_a_scope_change_serves_the_added_group() {
+    use crate::server::agent_api;
+    let cli = FakeCli::install();
+    let state = crate::server::tests::routing_test_state();
+    // Admission runs a real Turn, so the Agent needs a real worker with a
+    // real working directory (the fixture the other admission tests use).
+    let id = crate::server::tests::register_real_worker(&state, "FEISHU_SAVE_CONNECT_SCOPE");
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .external_access = saved_feishu("team-a", "cli_a");
+    let epoch = *state.mem_epoch.read().unwrap();
+    let prior = FeishuScope::PrivateOnly;
+    let alpha = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_alpha".into(),
+    };
+    let body = json!({
+        "mem_epoch": epoch,
+        "save_and_connect": true,
+        "expected_app_ids": {"team-a": "cli_a"},
+        "feishu_scopes": [{"profile": "team-a", "scope": alpha, "confirm_group": true}],
+        "previous": {"feishu_profiles": ["team-a"], "feishu_scopes": [{"profile": "team-a", "scope": prior}]},
+    });
+    // Before: the binding is saved and offline, exactly what a legacy scope
+    // save leaves behind.
+    assert!(!state.external_access.running_binding(&id, "team-a", epoch));
+    let (status, body) = scope_put(&state, &id, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(binding_row(&body, "team-a")["running"], true, "{body}");
+    assert_eq!(consume_children(&cli), 1);
+    // The owner's @ in the added group is admitted through the connection
+    // the save started.
+    let known = agent_api::test_api::admitted(&state, &id)
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .collect::<Vec<_>>();
+    cli.push_event(
+        &json!({"type":feishu_process::EVENT,"message_type":"text","message_id":"om_scope_alpha",
+        "sender_id":"ou_usera","sender_type":"user","chat_type":"group","chat_id":"oc_alpha",
+        "content":"@Bot A question","mentions":[{"id":"ou_bota","key":"@_user_1","name":"Bot A"}]}),
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let (_, text, _) = loop {
+        if let Some(admitted) = agent_api::test_api::admitted(&state, &id)
+            .into_iter()
+            .find(|(key, _, _)| !known.contains(key))
+        {
+            break admitted;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the @ in the added group was not admitted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(
+        text.contains("\"type\":\"group\"") && text.ends_with("question"),
+        "{text}"
+    );
+    // A joined but unselected group is not in the audience: nothing admitted.
+    let known = agent_api::test_api::admitted(&state, &id)
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .collect::<Vec<_>>();
+    cli.push_event(
+        &json!({"type":feishu_process::EVENT,"message_type":"text","message_id":"om_silent_beta",
+        "sender_id":"ou_usera","sender_type":"user","chat_type":"group","chat_id":"oc_beta",
+        "content":"@Bot A silent","mentions":[{"id":"ou_bota","key":"@_user_1","name":"Bot A"}]}),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let after = agent_api::test_api::admitted(&state, &id);
+    assert!(
+        after.iter().all(|(key, _, _)| known.contains(key)),
+        "the unselected group was not admitted: {after:?}"
+    );
+}

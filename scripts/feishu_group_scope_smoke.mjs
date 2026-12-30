@@ -33,7 +33,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { MAX_GROUP_IDS, draftScope, groupsScope, privatePutBody, scopeIds, sameAuthority, scopeEditsPutBody, scopePutBody, startBody, wireScope } from "./feishu_group_scope_wire.mjs";
+import { MAX_CONNECT_TARGETS, MAX_GROUP_IDS, connectFlagWithoutBindings, connectPutBody, connectTargets, draftScope, groupsScope, privatePutBody, scopeIds, sameAuthority, scopeEditsPutBody, scopePutBody, startBody, wireScope } from "./feishu_group_scope_wire.mjs";
 
 const binary = resolve(process.argv[2]);
 const evidencePath = resolve(process.argv[3]);
@@ -74,7 +74,7 @@ const model = createServer(async (req, res) => {
   const frames = JSON.stringify(parsed.messages);
   const keys = [...new Set(Array.from(frames.matchAll(/EXTERNAL_REQUEST_WHILE_WORKING request_id=(req_[0-9a-f]{32})/g), (m) => m[1]))];
   const keyText = (id) => (frames.split(`request_id=${id}`)[1] ?? "").split("EXTERNAL_REQUEST_WHILE_WORKING")[0];
-  const tagOf = (id) => keyText(id).match(/w3-(dm-plain|hold-dm|hold-after|comb-dm|group-a|thread|group-b|stranger|noment|nomention-false|cmd-status|live-group|live-after|sentinel|live-sentinel|multi-a2|multi-a|multi-b2|multi-b|multi-c|multi-sentinel|generic)\b/)?.[0] ?? null;
+  const tagOf = (id) => keyText(id).match(/w3-(dm-plain|hold-dm|hold-after|comb-dm|group-a|thread|group-b|stranger|noment|nomention-false|cmd-status|live-group|live-after|sentinel|live-sentinel|multi-a2|multi-a|multi-b2|multi-b|multi-c|multi-sentinel|s1-second|s2-sentinel|s3-group|s3b-group|s3b-dm|s7-second|generic)\b/)?.[0] ?? null;
   // Admission is observed from the model's own input, never from what the
   // mock chooses to answer.
   for (const id of keys) if (!modelSaw.has(id)) { modelSaw.add(id); admittedKeys.set(tagOf(id), id); record("admitted", { key: id.slice(0, 12), tag: tagOf(id) }); }
@@ -192,11 +192,32 @@ const listingDown = async (down) => down ? writeFile(`${groupList}.down`, "") : 
 // One JSON line per group-related fake CLI call ({kind,args,...}), as written
 // since the first call; the proof bound is read from here, never from clocks.
 const groupCalls = async () => existsSync(`${repliesPath}.groups-argv`) ? (await readFile(`${repliesPath}.groups-argv`, "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+// Save-and-connect phases (S1-S7) use a second local bot, a per-consumer
+// ledger the fake CLI appends to on every `event consume` start, and a
+// per-profile failure knob (the named profile's consumer exits before its
+// ready marker). All three are opt-in on the mock side; the legacy phases
+// never read them.
+const SECOND = "w3-second", SECOND_APP = "cli_second";
+const consumerLog = join(mem, "consumers.ndjson");
+// Five more valid local bots (name → App ID), read by the fake CLI per call,
+// so the connect-limit refusal is reached with names the Host can resolve.
+const EXTRA = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`w3-p${i + 1}`, `cli_w3_p${i + 1}`]));
+const extraProfiles = join(mem, "extra-profiles.json");
+await writeFile(extraProfiles, JSON.stringify(EXTRA));
+// Per-target ready gate: while the file names a profile, that profile's new
+// consumer stays alive without its ready marker (a start held in flight).
+const readyGate = async (profile) => profile ? writeFile(`${repliesPath}.ready-gate`, profile) : rm(`${repliesPath}.ready-gate`, { force: true });
+const consumers = async () => existsSync(consumerLog) ? (await readFile(consumerLog, "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const consumerFail = async (profile) => profile ? writeFile(`${repliesPath}.consumer-fail`, profile) : rm(`${repliesPath}.consumer-fail`, { force: true });
 const env = { PATH: `${join(mem, "bin")}:/usr/bin:/bin`, HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TMPDIR: mem,
   LARK_MOCK_REPLIES: repliesPath, LARK_MOCK_MANAGED_STOP: `${repliesPath}.stop`, LARK_MOCK_MANAGED_EVENTS_LIVE: liveEvents, LARK_MOCK_GROUP_LIST: groupList,
+  LARK_MOCK_SECOND_PROFILE: SECOND, LARK_MOCK_EXTRA_PROFILES: extraProfiles, LARK_MOCK_CONSUMER_LOG: consumerLog,
+  LARK_MOCK_CONSUMER_FAIL_FILE: `${repliesPath}.consumer-fail`, LARK_MOCK_READY_GATE_FILE: `${repliesPath}.ready-gate`,
   TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native",
   TIMEM_BASE_URL: `http://127.0.0.1:${modelPort}/v1`, TIMEM_MODEL: "w3-feishu-group", TIMEM_WORK_INSTRUCTIONS: "off", TIMEM_FEISHU_CLI_PATH: join(mem, "bin", "lark-cli") };
-const host = spawn(binary, ["--no-open", "--space", mem, "--port", String(PORT)], { cwd: mem, env, stdio: ["ignore", "pipe", "pipe"] });
+// `--debug` only so the bounded runtime log exists (the Host prints its path
+// on stdout); it changes no product behaviour the driver asserts on.
+const host = spawn(binary, ["--no-open", "--debug", "--space", mem, "--port", String(PORT)], { cwd: mem, env, stdio: ["ignore", "pipe", "pipe"] });
 let logs = ""; for (const s of [host.stdout, host.stderr]) s.on("data", (c) => { logs = (logs + c).slice(-80000); });
 const closed = new Promise((r) => host.once("close", r));
 const tail = () => logs.split("\n").filter((l) => !/resource_caps|config_error|scope_isolation/.test(l)).slice(-8).join("\n");
@@ -232,6 +253,29 @@ const savedScope = (body) => body.feishu_bindings?.find((b) => b.profile === "sm
 // The initial private binding goes through the ordinary settings PUT (the
 // legacy, W2-tested path): profiles list only, no `feishu_scopes` at all.
 const privatePut = async (id, current) => api(settingsPath(id), { method: "PUT", body: JSON.stringify(privatePutBody(current, "smoke-profile")) });
+// Save-and-connect: the same settings PUT with the opt-in flag and the identity
+// echo for exactly the start targets, built by the shared wire helper (the
+// offline envelope self-test validates these bodies). Recorded without
+// secrets (the bodies carry profile names and App IDs only — test fixtures).
+const connectPut = async (id, current, profiles, edits = []) => {
+  const body = connectPutBody(current, profiles, edits);
+  record("connect_put_command", { body });
+  return api(settingsPath(id), { method: "PUT", body: JSON.stringify(body) });
+};
+const connectPutRaw = async (id, current, body) => { record("connect_put_command", { body }); return api(settingsPath(id), { method: "PUT", body: JSON.stringify(body) }); };
+const bindingOf = (body, profile) => body.feishu_bindings?.find((b) => b.profile === profile) ?? null;
+// Per-profile consumer starts from the CLI's own ledger.
+const consumersFor = async (profile) => (await consumers()).filter((c) => c.profile === profile);
+// The Host's bounded runtime log (one JSON line per diagnostic, the route as
+// its key) exists only under `--debug`; the Host announces its path on stdout
+// ("Timem Web runtime log: <path>"). The path is taken from that line, never
+// guessed from a directory layout.
+let runtimeLogPath = null;
+const runtimeLogLines = async (route) => {
+  const m = logs.match(/Timem Web runtime log: (\S+)/); if (m) runtimeLogPath = m[1];
+  if (!runtimeLogPath || !existsSync(runtimeLogPath)) return [];
+  return (await readFile(runtimeLogPath, "utf8")).split("\n").filter(Boolean).filter((l) => l.includes(`"${route}"`));
+};
 async function connect(id, scopeForStart) {
   await armFreshConsumer();
   const offer = await claim(); const { items, ticket, mem_epoch } = offer.body;
@@ -279,6 +323,13 @@ try {
   // are what prove it), and is reported "unsupported on base" only under the
   // explicit legacy opt-out.
   if (!multiSupported && !allowBaseline) throw new Error(`feishu_multi_group_supported is not advertised by this Host (GET ${settingsPath(id)}); the multi-group contract is required. Set W3_FEISHU_DRIVER_ALLOW_BASELINE=1 only for a legacy single-group baseline run.`);
+  // Save-and-connect (frozen contract) is REQUIRED the same way: a Host that
+  // does not advertise it fails the strict run at the S phases (which are
+  // what prove it), and reports them "unsupported on base" only under the
+  // explicit legacy opt-out.
+  const connectSupported = initial.body.feishu_save_and_connect_supported === true;
+  record("capability_save_and_connect", { feishu_save_and_connect_supported: initial.body.feishu_save_and_connect_supported ?? null });
+  if (!connectSupported && !allowBaseline) throw new Error(`feishu_save_and_connect_supported is not advertised by this Host (GET ${settingsPath(id)}); the save-and-connect contract is required. Set W3_FEISHU_DRIVER_ALLOW_BASELINE=1 only for a legacy save-only baseline run.`);
 
   // ---------------------------------------------------------------- 1. default DM (private only)
   phase = "1 default DM";
@@ -688,6 +739,312 @@ try {
     summary.liveNarrowing = "narrowed on a live binding: save disconnects, released old request has no group send, old scope admits nothing across reconnect, same-PID private sentinel works";
   }
   record("phase_done", { ...summary });
+  // ================================================================ S. save-and-connect (frozen contract)
+  // Start state (end of phase 4): `smoke-profile` saved private_only, running
+  // through an explicit Connect; `w3-second` not saved yet.
+  if (!connectSupported) { summary.saveAndConnect = "unsupported on base"; record("skipped", { reason: "feishu_save_and_connect_supported absent on this Host" }); }
+  else {
+    const S0 = await settings(id);
+    assert.equal(bindingOf(S0.body, "smoke-profile")?.scope?.mode, "private_only", "S starts from the saved private binding");
+    assert.equal(bindingOf(S0.body, "smoke-profile")?.running, true, "S starts with smoke-profile running (explicit Connect from phase 4)");
+    assert.equal(bindingOf(S0.body, SECOND), null, "S starts without the second bot");
+    const secondShown = S0.body.profiles?.find((p) => p.name === SECOND);
+    record("second_profile", { shown: secondShown ?? null });
+    assert(secondShown && secondShown.app_id === SECOND_APP, `GET profiles lists the second bot with its App ID (the identity the user sees): ${JSON.stringify(secondShown)}`);
+
+    // ---------------------------------------------------------------- S1. positive: new bot saved AND connected in one PUT
+    phase = "S1 new bot saved and connected";
+    const ledgerBeforeS1 = await consumers();
+    const pidFileS1 = await readFile(`${repliesPath}.stop.pid`, "utf8").catch(() => null);
+    const s1 = await connectPut(id, S0.body, ["smoke-profile", SECOND]);
+    record("connect_put_result", { status: s1.status, bindings: s1.body.feishu_bindings, error: s1.body.error ?? null });
+    assert.equal(s1.status, 200, `S1 PUT: ${s1.status} ${JSON.stringify(s1.body).slice(0, 300)}`);
+    assert.equal(s1.body.feishu_save_and_connect_supported, true, "PUT projection advertises the capability too");
+    // The projection is the ONLY result surface: no summary arrays.
+    for (const k of ["save_and_connect", "connected", "skipped", "failed", "connect_results"]) assert.ok(!(k in s1.body), `no ${k} summary on the wire`);
+    const s1b = bindingOf(s1.body, SECOND);
+    assert(s1b, `second bot saved: ${JSON.stringify(s1.body.feishu_bindings)}`);
+    assert.equal(s1b.app_id, SECOND_APP, "new binding saved with the App ID resolved (and echoed) in this PUT");
+    assert.equal(s1b.scope?.mode, "private_only", "a new bot starts private-only");
+    assert.equal(s1b.running, true, `S1: new bot is running in the PUT response: ${JSON.stringify(s1b)}`);
+    assert.equal(s1b.error, null, `S1: no error on the new bot: ${JSON.stringify(s1b)}`);
+    // The unchanged sibling was not touched: still running, and its consumer
+    // was not restarted (no new consumer start for it in the ledger).
+    const s1a = bindingOf(s1.body, "smoke-profile");
+    assert.equal(s1a?.running, true, "unchanged sibling keeps running");
+    assert.equal(s1a?.scope?.mode, "private_only", "unchanged sibling keeps its scope");
+    assert.equal(host.pid, pid0, "same Host PID");
+    // Consumer ledger: exactly one new consumer, for the new bot; none for the sibling.
+    await waitFor(async () => (await consumers()).length === ledgerBeforeS1.length + 1, "exactly one new consumer started (for the new bot)");
+    const started = (await consumers()).slice(ledgerBeforeS1.length);
+    assert.deepEqual(started.map((c) => [c.profile, c.fail]), [[SECOND, false]], `only the new bot's consumer was started: ${JSON.stringify(started)}`);
+    assert.equal(await readFile(`${repliesPath}.stop.pid`, "utf8").catch(() => null), pidFileS1, "the sibling's consumer process is the same child (not restarted)");
+    // Real traffic through the new bot's own listener: its owner's DM is
+    // admitted and answered through w3-second (profile recorded per reply).
+    const sinceS1 = mark(); const repliesBeforeS1 = readReplies().length;
+    await event({ message_id: "om_s1_second", sender_id: "ou_owner2", chat_type: "p2p", chat_id: "oc_second", content: "w3-s1-second please" });
+    await admitted("w3-s1-second");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_s1_second" && r.text === "REPLY[w3-s1-second]"), "S1: reply on the second bot's own message");
+    await settled(sinceS1);
+    assert.equal(readReplies().slice(repliesBeforeS1).find((r) => r.message_id === "om_s1_second")?.profile, SECOND, "S1: the reply went out through the second bot");
+    summary.saveAndConnectNew = "one PUT (list + flag + identity echo) saved AND connected a new bot (running:true, error:null, App ID as displayed); unchanged sibling kept running with the same consumer child; a real DM answered through the new bot";
+
+    // ---------------------------------------------------------------- S2. unchanged stays untouched: the same list again + flag
+    phase = "S2 unchanged list + flag starts nothing";
+    const ledgerBeforeS2 = await consumers();
+    const s2 = await connectPut(id, s1.body, ["smoke-profile", SECOND]);
+    record("connect_put_result", { status: s2.status, bindings: s2.body.feishu_bindings });
+    assert.equal(s2.status, 200, `S2 PUT: ${s2.status} ${JSON.stringify(s2.body).slice(0, 300)}`);
+    assert.deepEqual(bindingOf(s2.body, SECOND) && [bindingOf(s2.body, SECOND).running, bindingOf(s2.body, SECOND).error], [true, null], "S2: second bot still running, no error");
+    assert.deepEqual([bindingOf(s2.body, "smoke-profile").running, bindingOf(s2.body, "smoke-profile").error], [true, null], "S2: sibling still running, no error");
+    assert.deepEqual(connectTargets(s1.body, ["smoke-profile", SECOND]), [], "S2: the same list names no start target");
+    assert.ok(!("expected_app_ids" in connectPutBody(s1.body, ["smoke-profile", SECOND])), "S2: no echo when there is no target");
+    // No new consumer at all: the window is closed by a sentinel through the
+    // running listener (the Host had every chance to restart before it).
+    const sinceS2 = mark();
+    await event({ message_id: "om_s2_dm", sender_id: OWNER, chat_type: "p2p", chat_id: "oc_dm", content: "w3-s2-sentinel please" });
+    await admitted("w3-s2-sentinel");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_s2_dm" && r.text === "REPLY[w3-s2-sentinel]"), "S2: sentinel answered through the untouched listener");
+    await settled(sinceS2);
+    assert.deepEqual(await consumers(), ledgerBeforeS2, "S2: no consumer was started for an unchanged list");
+    assert.equal(host.pid, pid0, "same Host PID");
+    summary.saveAndConnectUnchanged = "the same list + flag again: 200, every binding keeps running/error, zero new consumers (ledger unchanged across a sentinel window)";
+
+    // ---------------------------------------------------------------- S3. scope-changed existing bot (offline) connects in one PUT
+    // Lead: "incl previously offline". Take the existing bot offline the way a
+    // user leaves it: a LEGACY scope save (no flag) — the successful save
+    // stops the binding and nothing connects it (the panel shows
+    // saved/disconnected). Then change its scope WITH the flag: one action.
+    phase = "S3 scope-changed offline bot connects";
+    const s3setup = await scopePut(id, (await settings(id)).body, "private_and_group", "oc_group_b");
+    assert.equal(s3setup.status, 200, `S3 legacy save (expand to B): ${s3setup.status} ${JSON.stringify(s3setup.body).slice(0, 300)}`);
+    const s3off = bindingOf(s3setup.body, "smoke-profile");
+    assert.deepEqual([s3off?.scope?.mode, s3off?.scope?.chat_id, s3off?.running], ["private_and_group", "oc_group_b", false], `S3: the legacy save left the bot saved but offline: ${JSON.stringify(s3off)}`);
+    assert.equal(bindingOf(s3setup.body, SECOND)?.running, true, "S3: the other bot keeps running through the legacy save");
+    const S3 = await settings(id);
+    assert.equal(bindingOf(S3.body, "smoke-profile")?.running, false, "S3: GET confirms offline");
+    const ledgerBeforeS3 = await consumers();
+    const s3edit = await connectPut(id, S3.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope(["oc_group_b", "oc_group_a"])]]);
+    record("connect_put_result", { status: s3edit.status, bindings: s3edit.body.feishu_bindings });
+    assert.equal(s3edit.status, 200, `S3 PUT: ${s3edit.status} ${JSON.stringify(s3edit.body).slice(0, 300)}`);
+    const s3a = bindingOf(s3edit.body, "smoke-profile");
+    assert.deepEqual(wireScope(s3a?.scope), { mode: "private_and_groups", chat_ids: ["oc_group_a", "oc_group_b"] }, `S3: scope changed and saved: ${JSON.stringify(s3a?.scope)}`);
+    assert.equal(s3a?.running, true, `S3: the offline, scope-changed bot connected in the same PUT: ${JSON.stringify(s3a)}`);
+    assert.equal(s3a?.error, null, `S3: no error: ${JSON.stringify(s3a)}`);
+    assert.equal(bindingOf(s3edit.body, SECOND)?.running, true, "S3: the untouched sibling keeps running (not restarted, below)");
+    assert.equal(host.pid, pid0, "same Host PID");
+    // The echo named exactly the changed target with its displayed (saved) App ID; the sibling needed no entry.
+    const s3body = connectPutBody(S3.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope(["oc_group_b", "oc_group_a"])]]);
+    assert.deepEqual(s3body.expected_app_ids, { "smoke-profile": "cli_smoke" }, "S3: identity echo for the scope-changed target only");
+    assert.equal(s3body.feishu_scopes[0].confirm_group, true, "S3: adding A keeps the group consent in the same PUT");
+    // Consumer ledger: one new consumer for the changed bot, none for the sibling.
+    await waitFor(async () => (await consumers()).length === ledgerBeforeS3.length + 1, "S3: exactly one new consumer");
+    assert.deepEqual((await consumers()).slice(ledgerBeforeS3.length).map((c) => [c.profile, c.fail]), [["smoke-profile", false]], "S3: the consumer started for the changed bot only");
+    // Real @ in the newly authorized group A (added by this PUT) is admitted and answered; nothing else.
+    const sinceS3 = mark(); const repliesBeforeS3 = readReplies().length;
+    await event({ message_id: "om_s3_group", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_a", content: "@Fixture Bot w3-s3-group please", mentions: mention() });
+    await admitted("w3-s3-group");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_s3_group" && r.text === "REPLY[w3-s3-group]"), "S3: group @ answered under the scope connected in the same PUT");
+    await settled(sinceS3);
+    assert.deepEqual(readReplies().slice(repliesBeforeS3).map((r) => [r.message_id, r.profile]), [["om_s3_group", "smoke-profile"]], "S3: exactly one reply, on the group message, through the changed bot");
+    summary.saveAndConnectScopeChanged = "a previously OFFLINE binding (legacy scope save ⇒ saved, not running) whose scope changed was connected by the same PUT (running:true under the new authority, identity echo = displayed saved App ID, consent in the same PUT, one new consumer); a real @ in the added group answered; sibling untouched";
+
+    // ---------------------------------------------------------------- S3b. new bot + group selection in ONE PUT (direct new-bot setup)
+    // Lead: "new binding + groups same PUT for direct new-bot setup". The new
+    // bot must be RUNNING under the selected group (not merely saved with
+    // it): the activation must use the settled group scope, and a real @ in
+    // the selected group is answered. Remove the second bot first so this is
+    // a genuinely new binding.
+    phase = "S3b new bot + group in one PUT";
+    const s3bRm = await connectPut(id, (await settings(id)).body, ["smoke-profile"]);
+    assert.equal(bindingOf(s3bRm.body, SECOND), null, `S3b: second bot removed for a fresh add: ${JSON.stringify(s3bRm.body.feishu_bindings)}`);
+    const S3b = await settings(id);
+    assert.equal(bindingOf(S3b.body, SECOND), null, "S3b: GET confirms it is not saved");
+    const ledgerBeforeS3b = await consumers();
+    const s3bBody = connectPutBody(S3b.body, ["smoke-profile", SECOND], [[SECOND, draftScope(["oc_group_b"])]]);
+    assert.deepEqual(s3bBody.expected_app_ids, { [SECOND]: SECOND_APP }, "S3b: identity echo for the new target (its displayed local-profile App ID)");
+    assert.equal(s3bBody.feishu_scopes[0].confirm_group, true, "S3b: the group selection carries its consent in the same PUT");
+    const s3b = await connectPut(id, S3b.body, ["smoke-profile", SECOND], [[SECOND, draftScope(["oc_group_b"])]]);
+    record("connect_put_result", { status: s3b.status, bindings: s3b.body.feishu_bindings });
+    assert.equal(s3b.status, 200, `S3b PUT: ${s3b.status} ${JSON.stringify(s3b.body).slice(0, 300)}`);
+    const s3bb = bindingOf(s3b.body, SECOND);
+    assert.deepEqual([s3bb?.app_id, wireScope(s3bb?.scope)], [SECOND_APP, { mode: "private_and_group", chat_id: "oc_group_b" }], `S3b: saved with its App ID and the selected group: ${JSON.stringify(s3bb)}`);
+    assert.equal(s3bb?.running, true, `S3b: the new bot is RUNNING under the selected group (activation used the settled scope, not private-only): ${JSON.stringify(s3bb)}`);
+    assert.equal(s3bb?.error, null, `S3b: no error: ${JSON.stringify(s3bb)}`);
+    assert.equal(bindingOf(s3b.body, "smoke-profile")?.running, true, "S3b: sibling untouched");
+    assert.equal(host.pid, pid0, "same Host PID");
+    await waitFor(async () => (await consumers()).length === ledgerBeforeS3b.length + 1, "S3b: exactly one new consumer");
+    assert.deepEqual((await consumers()).slice(ledgerBeforeS3b.length).map((c) => [c.profile, c.fail]), [[SECOND, false]], "S3b: the consumer started for the new bot only");
+    // The new audience WORKS: the second bot's owner @-mentions it in the
+    // selected group B and gets the reply on that message, through w3-second.
+    // (The mock lists B as joined, so the same-save proof passes; C is joined
+    // but unselected and stays silent.)
+    const sinceS3b = mark(); const repliesBeforeS3b = readReplies().length; const admittedBeforeS3b = (await admittedTags()).length;
+    await event({ message_id: "om_s3b_group", sender_id: "ou_owner2", chat_type: "group", chat_id: "oc_group_b", content: "@Fixture Bot w3-s3b-group please", mentions: [{ id: "ou_bot2", key: "@_user_1", name: "Second Bot" }] });
+    await event({ message_id: "om_s3b_c", sender_id: "ou_owner2", chat_type: "group", chat_id: "oc_group_c", content: "@Fixture Bot w3-s3b-c please", mentions: [{ id: "ou_bot2", key: "@_user_1", name: "Second Bot" }] });
+    await event({ message_id: "om_s3b_dm", sender_id: "ou_owner2", chat_type: "p2p", chat_id: "oc_second", content: "w3-s3b-dm please" });
+    await admitted("w3-s3b-dm");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_s3b_group" && r.text === "REPLY[w3-s3b-group]"), "S3b: @ in the SELECTED group answered through the new bot");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_s3b_dm" && r.text === "REPLY[w3-s3b-dm]"), "S3b: DM to the new bot answered (window closed)");
+    await settled(sinceS3b);
+    assert.deepEqual((await admittedTags()).slice(admittedBeforeS3b).sort(), ["w3-s3b-dm", "w3-s3b-group"], `S3b: selected group admitted, unselected C not: ${JSON.stringify((await admittedTags()).slice(admittedBeforeS3b))}`);
+    assert.deepEqual(readReplies().slice(repliesBeforeS3b).map((r) => [r.message_id, r.profile]).sort(), [["om_s3b_dm", SECOND], ["om_s3b_group", SECOND]], "S3b: replies only on the two admitted messages, through the new bot");
+    assert(!readReplies().slice(repliesBeforeS3b).some((r) => r.message_id === "om_s3b_c"), "S3b: nothing for the unselected group");
+    summary.saveAndConnectNewWithGroup = "one PUT added a new bot WITH a selected group (consent in the same PUT, echo = displayed App ID): saved with that scope AND running (activation under the settled scope); the owner's @ in the selected group answered through the new bot, the joined-but-unselected group silent, DM works";
+
+    // ---------------------------------------------------------------- S4. explicit failure projection: saved, not running, code shown
+    phase = "S4 failed start projected per binding";
+    await consumerFail(SECOND);
+    // Remove the second bot (legacy save → revoked), then re-add it WITH the flag while its consumer dies at startup.
+    const S4 = await settings(id);
+    const s4rm = await connectPut(id, S4.body, ["smoke-profile"]);
+    assert.equal(s4rm.status, 200, `S4 remove: ${s4rm.status}`);
+    assert.equal(bindingOf(s4rm.body, SECOND), null, "S4: second bot removed (remove-only PUT with the flag starts nothing)");
+    await consumerFail(SECOND);
+    const ledgerBeforeS4 = await consumers();
+    const s4 = await connectPut(id, s4rm.body, ["smoke-profile", SECOND]);
+    record("connect_put_result", { status: s4.status, bindings: s4.body.feishu_bindings });
+    assert.equal(s4.status, 200, `S4 PUT (persist succeeded; the START failed): ${s4.status} ${JSON.stringify(s4.body).slice(0, 300)}`);
+    const s4b = bindingOf(s4.body, SECOND);
+    assert(s4b, "S4: the failed binding is SAVED");
+    assert.equal(s4b.app_id, SECOND_APP, "S4: saved with its App ID");
+    assert.equal(s4b.running, false, `S4: saved but NOT running: ${JSON.stringify(s4b)}`);
+    assert(typeof s4b.error === "string" && s4b.error.startsWith("feishu_"), `S4: the activation code is shown on the binding: ${JSON.stringify(s4b)}`);
+    record("s4_failure_code", { error: s4b.error });
+    // The sibling keeps running; the Host did not restart it; same PID.
+    assert.equal(bindingOf(s4.body, "smoke-profile")?.running, true, "S4: the sibling keeps running through the failed start");
+    assert.equal(host.pid, pid0, "same Host PID");
+    await waitFor(async () => (await consumersFor(SECOND)).some((c) => c.fail && !ledgerBeforeS4.some((o) => o.pid === c.pid)), "S4: the failing consumer start is in the ledger");
+    // GET (not the PUT body) is the truth after the fact: still saved, still not running, same code.
+    const s4get = await settings(id);
+    assert.deepEqual([bindingOf(s4get.body, SECOND)?.running, bindingOf(s4get.body, SECOND)?.error], [false, s4b.error], "S4: GET shows the same saved-but-disconnected state");
+    await consumerFail(null);
+    summary.saveAndConnectFailure = `a start that fails leaves the binding saved (App ID kept), running:false, error:${s4b.error}; sibling untouched; GET agrees with the PUT projection`;
+
+    // ---------------------------------------------------------------- S5. retry = the existing targeted Connect (never a replayed PUT)
+    phase = "S5 retry via existing Connect";
+    await armFreshConsumer();
+    const offer5 = await claim();
+    const item5s = offer5.body.items?.find((i) => i.session_id === id && i.profile === SECOND && i.feishu);
+    assert(offer5.status === 200 && item5s, `S5: the failed binding is offered for recovery: ${offer5.status} ${JSON.stringify(offer5.body.items ?? offer5.body).slice(0, 300)}`);
+    const start5 = await claim(startBody(id, SECOND, offer5.body.ticket, offer5.body.mem_epoch, item5s.scope));
+    record("start_command", { body: startBody(id, "REDACTED-SESSION", "REDACTED-TICKET", offer5.body.mem_epoch, item5s.scope), profile: SECOND });
+    assert(start5.status === 200 && start5.body.feishu_running === true, `S5: retry Start connects the failed binding: ${start5.status} ${JSON.stringify(start5.body).slice(0, 200)}`);
+    const s5 = await settings(id);
+    assert.deepEqual([bindingOf(s5.body, SECOND)?.running, bindingOf(s5.body, SECOND)?.error], [true, null], `S5: connected, error cleared: ${JSON.stringify(bindingOf(s5.body, SECOND))}`);
+    assert.equal(bindingOf(s5.body, "smoke-profile")?.running, true, "S5: sibling untouched by the retry");
+    assert.equal(host.pid, pid0, "same Host PID");
+    // A replayed identical PUT would name no target (the binding is now saved): nothing is started, nothing refused.
+    const ledgerBeforeS5 = await consumers();
+    const s5replay = await connectPut(id, s5.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope(["oc_group_a"])]]);
+    assert.equal(s5replay.status, 200, `S5: a replayed PUT is not an error: ${s5replay.status}`);
+    assert.deepEqual(connectTargets(s5.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope(["oc_group_a"])]]), [], "S5: the replay names no start target (same scope)");
+    assert.deepEqual(await consumers(), ledgerBeforeS5, "S5: the replay started nothing");
+    summary.saveAndConnectRetry = "retry = existing claim/Start on the failed binding (offered, connected, error cleared); a replayed identical PUT names no target and starts nothing";
+
+    // ---------------------------------------------------------------- S6. refusals before persist
+    phase = "S6 refusals";
+    const S6 = await settings(id);
+    const ledgerBeforeS6 = await consumers();
+    // Flag with no binding content.
+    const r1 = await connectPutRaw(id, S6.body, connectFlagWithoutBindings(S6.body));
+    record("connect_refused", { what: "flag without bindings", status: r1.status, code: r1.body?.error ?? null });
+    assert.equal(r1.status, 422, `flag without bindings: 422, got ${r1.status} ${JSON.stringify(r1.body).slice(0, 200)}`);
+    assert.equal(r1.body?.error, "save_and_connect_without_bindings", `flag without bindings code: ${JSON.stringify(r1.body)}`);
+    // Missing identity echo for a scope-changed target (sibling scope change on smoke-profile: group A → private).
+    const noEcho = connectPutBody(S6.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope([])]]);
+    delete noEcho.expected_app_ids;
+    const r2 = await connectPutRaw(id, S6.body, noEcho);
+    record("connect_refused", { what: "missing expected_app_ids", status: r2.status, code: r2.body?.error ?? null });
+    assert.equal(r2.status, 422, `missing echo: 422, got ${r2.status} ${JSON.stringify(r2.body).slice(0, 200)}`);
+    assert.equal(r2.body?.error, "feishu_app_id_expected", `missing echo code: ${JSON.stringify(r2.body)}`);
+    // A stale tab's echo (displays App A, the saved row is App B): refused, nothing saved.
+    const stale = connectPutBody(S6.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope([])]]);
+    stale.expected_app_ids = { "smoke-profile": "cli_stale_tab" };
+    const r3 = await connectPutRaw(id, S6.body, stale);
+    record("connect_refused", { what: "stale tab identity", status: r3.status, code: r3.body?.error ?? null });
+    assert.equal(r3.status, 409, `stale identity: 409, got ${r3.status} ${JSON.stringify(r3.body).slice(0, 200)}`);
+    assert.equal(r3.body?.error, "feishu_profile_mismatch", `stale identity code: ${JSON.stringify(r3.body)}`);
+    // More than four start targets: five VALID local bots in one PUT (the fake
+    // CLI lists them, so name resolution cannot be what refuses). The count
+    // check runs BEFORE the persist: nothing saved, nothing started.
+    const fiveNames = Object.keys(EXTRA);
+    const S6five = await settings(id);
+    assert.deepEqual(S6five.body.profiles?.filter((p) => fiveNames.includes(p.name)).map((p) => p.app_id), fiveNames.map((n) => EXTRA[n]), "S6: GET lists the five extra bots with their App IDs (resolvable names)");
+    const fiveBody = connectPutBody(S6five.body, ["smoke-profile", SECOND, ...fiveNames]);
+    assert.equal(connectTargets(S6five.body, ["smoke-profile", SECOND, ...fiveNames]).length, MAX_CONNECT_TARGETS + 1, "five new names are five start targets (one over the bound)");
+    assert.deepEqual(fiveBody.expected_app_ids, EXTRA, "S6: the client echoes all five displayed App IDs (nothing else is missing)");
+    const r4 = await connectPutRaw(id, S6five.body, fiveBody);
+    record("connect_refused", { what: "five start targets", status: r4.status, code: r4.body?.error ?? null });
+    assert.equal(r4.status, 422, `five targets: 422, got ${r4.status} ${JSON.stringify(r4.body).slice(0, 200)}`);
+    assert.equal(r4.body?.error, "feishu_connect_limit", `five targets: feishu_connect_limit, got ${JSON.stringify(r4.body)}`);
+    // Every refusal: nothing persisted, nothing started, listeners untouched.
+    const S6after = await settings(id);
+    assert.deepEqual(S6after.body.feishu_bindings.map((b) => [b.profile, b.app_id, b.running, b.error]), S6.body.feishu_bindings.map((b) => [b.profile, b.app_id, b.running, b.error]), "S6: refusals changed no binding (saved list, App IDs, running, error)");
+    assert.deepEqual(await consumers(), ledgerBeforeS6, "S6: refusals started no consumer");
+    assert.equal(host.pid, pid0, "same Host PID");
+    summary.saveAndConnectRefusals = `flag without bindings → 422 save_and_connect_without_bindings; missing echo → 422 feishu_app_id_expected; stale identity → 409 feishu_profile_mismatch; five VALID start targets → 422 feishu_connect_limit; nothing persisted or started`;
+
+    // ---------------------------------------------------------------- S7. dropped client: accepted work still finishes
+    // Hold the new consumer's readiness (per-target gate) so the activation is
+    // provably in flight; abort the HTTP request; the transport must report the
+    // cancel (the promise rejects) while the gate is still held; release the
+    // gate and watch the OWNED task finish: GET shows running with exactly one
+    // consumer, and the runtime log gains a fresh `ok_detached` PUT line after
+    // a checkpoint taken before the abort (an older line can never satisfy it).
+    phase = "S7 dropped client";
+    const S7 = await settings(id);
+    const s7rm = await connectPut(id, S7.body, ["smoke-profile"]);
+    assert.equal(bindingOf(s7rm.body, SECOND), null, "S7: second bot removed for a fresh add");
+    await readyGate(SECOND);
+    const ledgerBeforeS7 = (await consumers()).length;
+    const putLinesBefore = (await runtimeLogLines("external_access_put")).length;
+    const controller = new AbortController();
+    const body7 = connectPutBody(s7rm.body, ["smoke-profile", SECOND]);
+    assert.deepEqual(body7.expected_app_ids, { [SECOND]: SECOND_APP }, "S7: echo for the one start target");
+    record("connect_put_command", { body: body7, drop: true });
+    let put7settled = false;
+    const put7 = fetch(`${base}${settingsPath(id)}`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body7), signal: controller.signal })
+      .then((r) => r.status, (e) => `rejected:${e.name}`).finally(() => { put7settled = true; });
+    // Activation in flight = the consumer child exists (the Host spawned it
+    // under the gate); the request is still open.
+    await waitFor(async () => (await consumers()).length > ledgerBeforeS7, "S7: activation started (consumer child exists) while the client is attached");
+    const started7 = (await consumers()).slice(ledgerBeforeS7);
+    assert.deepEqual(started7.map((c) => [c.profile, c.fail]), [[SECOND, false]], `S7: the held start is the new bot's consumer: ${JSON.stringify(started7)}`);
+    assert.equal(put7settled, false, "S7: the PUT is still pending while the gate holds the start");
+    controller.abort();
+    const put7result = await put7;
+    record("dropped_put", { result: put7result });
+    assert.equal(put7result, "rejected:AbortError", `S7: the transport reported the cancelled request: ${put7result}`);
+    // Checkpoint AFTER the cancel: any ok_detached line must be newer than this.
+    const putLinesAtAbort = (await runtimeLogLines("external_access_put"));
+    await readyGate(null);
+    const s7 = await waitFor(async () => { const g = await settings(id); return bindingOf(g.body, SECOND)?.running === true ? g : null; }, "S7: GET shows the second bot running after the client dropped and the gate released", 30000);
+    assert.equal(bindingOf(s7.body, SECOND)?.error, null, "S7: no error on the detached activation");
+    assert.equal(bindingOf(s7.body, "smoke-profile")?.running, true, "S7: sibling untouched");
+    assert.equal(host.pid, pid0, "same Host PID");
+    assert.equal((await consumers()).length, ledgerBeforeS7 + 1, `S7: exactly one consumer for the detached add: ${JSON.stringify((await consumers()).slice(ledgerBeforeS7))}`);
+    // The owned task's own record, and the Host-side proof that the HTTP
+    // future was gone while the task finished: a FRESH `external_access_put`
+    // line with outcome `ok_detached`, newer than the checkpoint taken after
+    // the transport reported the cancel (an older line can never satisfy it).
+    const fresh = await waitFor(async () => { const now = await runtimeLogLines("external_access_put"); return now.length > putLinesAtAbort.length ? now.slice(putLinesAtAbort.length) : null; }, "S7: the owned task wrote its external_access_put line after the abort", 15000);
+    record("s7_put_log", { fresh });
+    const detached = fresh.find((l) => l.includes('"ok_detached"'));
+    // `ok` here would mean the Host's HTTP stack completed the handler before
+    // the cancel reached it: the accepted work still finished (GET + one
+    // consumer above), but the detached path itself was not exercised — a
+    // harness limitation to consult QA about, never silently passed.
+    assert(detached, `S7: the PUT line after the cancel must be ok_detached (got ${JSON.stringify(fresh)}); if the transport does not cancel the handler on this stack, consult QA before changing this assertion`);
+    summary.saveAndConnectDroppedClient = "gate-held start, client aborted (transport rejected AbortError while the gate still held), released: owned task finished (GET running, exactly one consumer, a fresh external_access_put ok_detached after the checkpoint), DM answered";
+    // The detached binding really works: its owner's DM is answered.
+    const sinceS7 = mark();
+    await event({ message_id: "om_s7_second", sender_id: "ou_owner2", chat_type: "p2p", chat_id: "oc_second", content: "w3-s7-second please" });
+    await admitted("w3-s7-second");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_s7_second" && r.text === "REPLY[w3-s7-second]"), "S7: DM answered through the detached binding");
+    await settled(sinceS7);
+    record("phase_done", { ...summary });
+  }
   console.log(`PASS feishu group scope smoke ${JSON.stringify(summary)}`);
 } catch (error) {
   record("failure", { message: String(error?.message ?? error).slice(0, 3000) });

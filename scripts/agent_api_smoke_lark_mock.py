@@ -28,6 +28,13 @@ PROFILES = {"smoke-profile": ("cli_smoke", "ou_bot", "Mock Bot", "ou_owner", "Mo
 second = os.environ.get("LARK_MOCK_SECOND_PROFILE")
 if second:
     PROFILES[second] = ("cli_second", "ou_bot2", "Second Bot", "ou_owner2", "Second Owner")
+# Opt-in: more local bots from a JSON map {name: app_id} (re-read per call, so
+# a test can add bots while the Host runs). Each gets its own bot/owner ids.
+extra_file = os.environ.get("LARK_MOCK_EXTRA_PROFILES")
+if extra_file and os.path.exists(extra_file):
+    with open(extra_file) as f:
+        for i, (extra_name, extra_app) in enumerate(json.load(f).items()):
+            PROFILES[extra_name] = (extra_app, f"ou_bot_x{i}", f"Bot {extra_name}", f"ou_owner_x{i}", f"Owner {extra_name}")
 if args[:1] == ["--profile"]:
     profile = args[1]
     args = args[2:]
@@ -67,6 +74,34 @@ if profile and args == ["event", "consume", "im.message.receive_v1", "--as", "bo
         "status": "ready", "event_key": "im.message.receive_v1", "identity": "bot"}}})
     sys.exit(0)
 if args[:2] == ["event", "consume"]:
+    # Opt-in consumer ledger for the save-and-connect driver: one line per
+    # consumer start ({profile, pid, fail}), so a test can prove "exactly one
+    # consumer was started for this binding" / "an unchanged binding was not
+    # restarted" from the CLI's own record, never from clocks. Unset = no file,
+    # no behaviour change.
+    consumer_log = os.environ.get("LARK_MOCK_CONSUMER_LOG")
+    # Opt-in failure knob: the profile named in the file LARK_MOCK_CONSUMER_FAIL_FILE
+    # (re-read per consumer start, so a test can flip it while the Host runs)
+    # has its consumer exit BEFORE its ready marker — a CLI that dies at
+    # startup — so the Host's start fails for a binding that stays SAVED.
+    consumer_fail_file = os.environ.get("LARK_MOCK_CONSUMER_FAIL_FILE")
+    fail = False
+    if consumer_fail_file and os.path.exists(consumer_fail_file):
+        with open(consumer_fail_file) as f:
+            fail = f.read().strip() == name
+    if consumer_log:
+        with open(consumer_log, "a") as log:
+            log.write(json.dumps({"profile": name, "pid": os.getpid(), "fail": fail}) + "\n")
+    if fail:
+        sys.exit(0)
+    # Opt-in ready gate: while the gate file names THIS profile, the consumer
+    # stays alive but prints no ready marker yet (bounded wait), so a test can
+    # hold a connection's start in flight. Any other content / no file = no gate.
+    gate_file = os.environ.get("LARK_MOCK_READY_GATE_FILE")
+    if gate_file:
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline and os.path.exists(gate_file) and open(gate_file).read().strip() == name:
+            time.sleep(0.02)
     sys.stderr.write("[event] ready event_key=im.message.receive_v1\n")
     sys.stderr.flush()
     if profile and "LARK_MOCK_EVENTS" not in os.environ:

@@ -43,6 +43,7 @@ export type ExternalAccessProjection = {
   /** The Host accepts Feishu group scopes (scope commands and group listing
    * ship together). Absent on an older Host: the client then shows no scope
    * control and never sends `feishu_scopes`. */
+  feishu_save_and_connect_supported?: boolean;
   feishu_scopes_supported?: boolean;
   feishu_multi_group_supported?: boolean;
   profiles: ExternalAccessProfile[];
@@ -127,11 +128,7 @@ export function runningSplit(projection: ExternalAccessProjection): { saved: num
   return { saved: bindings.length, running, notRunning: bindings.length - running };
 }
 
-// The panel may submit when the draft differs from the Host projection, or when
-// a saved binding is not running and the same settings re-activate it.
-/** Whether the draft differs from the saved settings. Saving never starts a
- * connection (that is the explicit Connect action), so an unchanged draft has
- * nothing to submit. */
+/** Unchanged settings never imply a request to reconnect. */
 export function canSubmit(draft: ExternalAccessSettings, projection: ExternalAccessProjection): { edited: boolean } {
   const saved = draftFrom(projection);
   return { edited: draft.general_enabled !== saved.general_enabled || !sameProfiles(draft.feishu_profiles, saved.feishu_profiles) };
@@ -266,6 +263,8 @@ export function groupListMessageKey(code: FeishuGroupListFailure): StringKey {
 /** The save-time scope errors: the Host refused the group, not the draft. */
 export function groupSaveMessageKey(code: string | undefined): StringKey | null {
   switch (code) {
+    case "feishu_app_id_expected": return "externalAccess.feishuProbeMismatch";
+    case "feishu_connect_limit": return "externalAccess.feishuConnectLimit";
     case "feishu_group_limit": return "externalAccess.feishuGroupLimit";
     case "feishu_bindings_limit": return "externalAccess.feishuGroupSettingsLimit";
     case "external_access_busy": return "externalAccess.feishuGroupBusy";
@@ -320,4 +319,64 @@ export function generalConnection(projection: ExternalAccessProjection, origin: 
     || !agent_id || (auth_mode !== "loopback" && auth_mode !== "webui_token") || typeof scoped !== "boolean") return null;
   const base = new URL(api_path, origin).href;
   return { base, agent_id, auth_mode, scoped, requests: `${base}/sessions/${encodeURIComponent(agent_id)}/requests` };
+}
+
+export type GroupSelection = { profile: string; scope: FeishuScope; confirmed: boolean };
+type SettingsWrite = ExternalAccessSettings & {
+  previous: ExternalAccessSettings & { feishu_scopes?: ReturnType<typeof savedScopes> };
+  feishu_scopes?: FeishuScopeChange[];
+  mem_epoch?: number;
+  save_and_connect?: true;
+  expected_app_ids?: Record<string, string>;
+};
+
+/** PUT replaces settings. Only overlay the fields of the action being taken;
+ * editing groups must never submit a sibling checkbox or a General change. */
+export function planAccessSave(projection: ExternalAccessProjection, draft: ExternalAccessSettings, action: "general" | "feishu" | GroupSelection) {
+  const previous = draftFrom(projection);
+  const payload: SettingsWrite = { ...previous, previous };
+  if (projection.mem_epoch !== undefined) payload.mem_epoch = projection.mem_epoch;
+  if (action === "general") payload.general_enabled = draft.general_enabled;
+  else if (action === "feishu") payload.feishu_profiles = draft.feishu_profiles;
+  else {
+    if (!draft.feishu_profiles.includes(action.profile)) return;
+    if (!previous.feishu_profiles.includes(action.profile)) {
+      if (!projection.feishu_save_and_connect_supported || !projection.profiles.some(p => p.name === action.profile && p.ready)) return;
+      payload.feishu_profiles = [...previous.feishu_profiles, action.profile];
+    }
+    if (!projection.feishu_multi_group_supported && (!projection.feishu_scopes_supported || action.scope.mode === "private_and_groups")) return;
+    const delta = scopeChanges({ [action.profile]: action }, projection, payload.feishu_profiles);
+    if (delta.blocked) return;
+    if (delta.changes.length) {
+      payload.feishu_scopes = delta.changes;
+      payload.previous = { ...previous, feishu_scopes: savedScopes(projection) };
+    }
+  }
+  if (!payload.feishu_scopes && !canSubmit(payload, projection).edited) return;
+  const targets = payload.feishu_profiles.filter(name => !previous.feishu_profiles.includes(name) || payload.feishu_scopes?.some(change => change.profile === name));
+  if (projection.feishu_save_and_connect_supported && targets.length) {
+    const bindings = projectedBindings(projection);
+    const identities: [string, string][] = [];
+    for (const name of targets) {
+      const saved = bindings.find(row => row.profile === name);
+      const discovered = projection.profiles.find(row => row.name === name && row.ready);
+      const id = saved ? saved.app_id : discovered?.app_id;
+      if (!id) return;
+      identities.push([name, id]);
+    }
+    payload.expected_app_ids = Object.fromEntries(identities);
+    payload.save_and_connect = true;
+  }
+  return { payload, targets };
+}
+
+/** Keep unsent edits across a targeted save or a same-MEM refresh. Do not
+ * reapply an old list wholesale over another client's newly saved bindings. */
+export function rebaseAccessDraft(before: ExternalAccessSettings, draft: ExternalAccessSettings, next: ExternalAccessSettings): ExternalAccessSettings {
+  const retained = next.feishu_profiles.filter(name => !before.feishu_profiles.includes(name) || draft.feishu_profiles.includes(name));
+  const additions = draft.feishu_profiles.filter(name => !before.feishu_profiles.includes(name) && !next.feishu_profiles.includes(name));
+  return {
+    general_enabled: before.general_enabled === draft.general_enabled ? next.general_enabled : draft.general_enabled,
+    feishu_profiles: [...retained, ...additions],
+  };
 }

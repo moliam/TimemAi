@@ -73,19 +73,19 @@ function makeSnapshot(supportsExternalAccess) {
 const profiles = [
   { name: "team-a", app_id: "cli_aaaa", user_name: "Alice", ready: true },
   { name: "team-b", app_id: "cli_shared", user_name: "Bob", ready: true },
-  { name: "team-e", app_id: "cli_shared", user_name: "Eve", ready: true },
+  { name: "team-e", app_id: "cli_eeee", user_name: "Eve", ready: true },
   { name: "team-c", app_id: "cli_cccc", ready: false },
 ];
 // The mock Host keeps the complete list, like the real one.
 function projectionFor(settings, state, extra = {}) {
-  // team-a always listens once selected; team-b only after the Host managed to start it.
+
   const binding = (profile) => ({ profile, app_id: profiles.find((p) => p.name === profile)?.app_id ?? null,
-    running: (profile === "team-a" && !state.teamARevoked) || (profile === "team-b" && state.teamBStarts === true), error: null,
+    running: state.running.has(profile), error: state.failed.has(profile) ? "feishu_gateway_exited" : null,
     ...(state.scopesSupported ? { scope: settings.scopes?.[profile] ?? { mode: "private_only" } } : {}) });
   const list = settings.feishu_profiles.map(binding);
   return { api_available: false, general_enabled: settings.general_enabled, feishu_profile: list[0]?.profile ?? null,
     feishu_running: list.some((b) => b.running), feishu_error: null, feishu_bindings: list, profiles, mem_epoch: 7,
-    ...(state.scopesSupported ? { feishu_scopes_supported: true } : {}),
+    ...(state.scopesSupported ? { feishu_scopes_supported: true, feishu_save_and_connect_supported: true } : {}),
     ...(state.multiSupported ? { feishu_multi_group_supported: true } : {}),
     ...(settings.general_enabled === true ? { api_path: "/api/agent/v1", agent_id: SESSION, auth_mode: state.authMode ?? "loopback", scoped: true } : {}), ...extra };
 }
@@ -131,7 +131,7 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
   const commands = [];
   const peers = new Set();
   let eventSeq = 0;
-  const state = { recoveryStarts: [], claims: 0, settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, teamBStarts: false, probes: [], probeOutcomes: [], claimItems: null, connectRunning: true,
+  const state = { recoveryStarts: [], claims: 0, settings, puts: [], gets: 0, nextConflict: false, memEpoch: 7, running: new Set(["team-a"]), failed: new Set(), starts: [], probes: [], probeOutcomes: [], claimItems: null, connectRunning: true,
     scopesSupported, multiSupported, groupWait: {}, groupLists: [], groupCursors: [], groupPages: {}, groupPageFailures: {}, groupListFailure: null, nextSaveError: null };
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -158,9 +158,9 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
         if (body.session_id === "unknown") return json(response, 200, {});
         if (body.session_id === "a") return json(response, 503, { error: "feishu_profile_mismatch" });
         if (body.profile !== undefined && typeof body.profile !== "string") return json(response, 400, { error: "recovery_request_invalid" });
-        // The explicit connect is the only path that starts a listener; the Host reports whether it actually runs.
+
         // The projection follows the connect outcome: a listener that started stays running in later GETs.
-        if (body.profile !== undefined) state.teamBStarts = state.connectRunning;
+        if (body.profile && state.connectRunning) { state.running.add(body.profile); state.failed.delete(body.profile); }
         return json(response, 200, { feishu_running: state.connectRunning });
       }
       const probeMatch = probeRoute.exec(pathname);
@@ -188,11 +188,12 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
       }
       const match = external.exec(pathname);
       if (match && match[1] === SESSION) {
-        if (request.method === "GET") { state.gets += 1; return json(response, 200, projectionFor(state.settings, state)); }
+        if (request.method === "GET") { state.gets += 1; if (state.failRead) return json(response, 503, {}); return json(response, 200, projectionFor(state.settings, state)); }
         if (request.method === "POST" && state.authMode === "webui_token") return json(response, 200, { token: "mock_copy_token", advertised_origin: "advertisedOrigin" in state ? state.advertisedOrigin : "https://agent.example.test" });
         if (request.method === "PUT") {
           const body = JSON.parse(await readBody(request));
           state.puts.push(body);
+          if (state.loseReply === "before") return json(response, 200, {});
           if (state.nextConflict) {
             state.settings = state.nextConflict;
             state.nextConflict = false;
@@ -218,10 +219,21 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
             const name = (id) => rows.find(g => g.chat_id === id)?.name;
             scopes[change.profile] = { ...change.scope, ...(change.scope.mode === "private_and_group" ? { group_name: name(change.scope.chat_id) ?? null }
               : change.scope.mode === "private_and_groups" ? { group_names: Object.fromEntries(selected.filter(name).map(id => [id, name(id)])) } : {}) };
-            // A successful scope change revokes the old listener: the row then shows saved/disconnected until the user reconnects.
-            if (change.profile === "team-a") state.teamARevoked = true;
+            state.running.delete(change.profile);
+          }
+          if (body.save_and_connect) {
+            for (const name of body.feishu_profiles) {
+              if (state.settings.feishu_profiles.includes(name) && !body.feishu_scopes?.some(c => c.profile === name)) continue;
+              state.starts.push(name);
+              if (state.connectRunning) state.running.add(name); else state.failed.add(name);
+            }
+          }
+          for (const profile of state.settings.feishu_profiles) if (!body.feishu_profiles.includes(profile)) {
+            delete scopes[profile]; state.running.delete(profile); state.failed.delete(profile);
           }
           state.settings = { general_enabled: body.general_enabled, feishu_profiles: body.feishu_profiles ?? (body.feishu_profile ? [body.feishu_profile] : []), ...(state.scopesSupported ? { scopes } : {}) };
+          if (state.loseReply === "disconnect") { response.writeHead(200, { "content-type": "application/json", "content-length": 512 }); response.write("{"); setImmediate(() => response.destroy()); return; }
+          if (state.loseReply === "partial") return json(response, 200, { api_available: false });
           return json(response, 200, projectionFor(state.settings, state));
         }
       }
@@ -379,8 +391,9 @@ const GROUPS = `${DIALOG}.external-access-groups`;
 const SCROLL = `${GROUPS} .external-access-groups-scroll`;
 const LIST = `${SCROLL} .external-access-group-items`;
 const ALL = `${GROUPS} [data-testid="feishu-group-all"]`;
-const DONE = `${GROUPS} .external-access-group-actions .primary`;
+const GROUP_SAVE = `${GROUPS} .external-access-group-actions .primary`;
 const RISK = `${GROUPS} [data-testid="feishu-group-risk"] input`;
+const PARENT = `${DIALOG}:not(.external-access-groups) .external-access-tabs`;
 const SAVE = `${DIALOG}:not(.external-access-groups) .external-access-actions .primary`;
 const groupRow = (id) => `${LIST} input[value="${id}"]`;
 const s = JSON.stringify;
@@ -403,9 +416,16 @@ async function main() {
     await e(`${scopeOf(profile)}.querySelector('.external-access-group-entry').click()`);
     await waitFor(() => visible(browser, GROUPS), "group page replaced settings");
   };
-  const done = () => click(browser, DONE);
+  const connectCopy = LANG === "zh" ? "保存并连接" : "Save and connect";
+  const submitGroup = async () => {
+    const target = await e(`(() => { const button=document.querySelector(${s(GROUP_SAVE)}),r=button.getBoundingClientRect();
+      return { x:r.x+r.width/2,y:r.y+r.height/2,copy:button.innerText,inside:r.left>=0&&r.right<=innerWidth&&r.bottom<=innerHeight&&r.top>=0&&r.height>=40&&
+        button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)),only:button.parentElement.querySelectorAll('button').length===1 }; })()`);
+    assert(target.copy===connectCopy && target.only && target.inside, `one reachable group action ${s(target)}`);
+    for(const type of ["mousePressed","mouseReleased"]) await browser.call("Input.dispatchMouseEvent",{type,x:target.x,y:target.y,button:"left",clickCount:1});
+  };
   const save = () => click(browser, SAVE);
-  const waitForSave = () => waitFor(() => e(`(() => { const btn = document.querySelector(${s(SAVE)}); return btn?.disabled && !btn.querySelector('.spin') && !document.querySelector('${DIALOG} .external-access-error'); })()`), "save completed and no pending changes");
+  const waitForSave = () => waitFor(() => e(`(() => { const btn = document.querySelector(${s(SAVE)}); return !btn && !!document.querySelector(${s(PARENT)}) && !document.querySelector('${DIALOG} .external-access-error'); })()`), "save completed and no pending changes");
   const snapshotStyle = `(async () => {
     const d = document.querySelector(${s(GROUPS)}), main = document.querySelector(${s(SCROLL)}), footer = d.querySelector('.external-access-group-actions');
     const before = footer.getBoundingClientRect(); main.scrollTop = main.scrollHeight;
@@ -497,30 +517,41 @@ async function main() {
     for (const type of ["keyDown", "keyUp"]) await browser.call("Input.dispatchKeyEvent", { type, key: " ", code: "Space", windowsVirtualKeyCode: 32 });
     assertEqual(await allState(browser), [true, false, false], "Space selects all including unfiltered pages");
     assert((await e(`document.querySelector('${GROUPS} [data-testid="feishu-group-count"]').textContent`)).includes(String(rows.length)), "selected count includes every page");
-    assert(await e(`document.querySelector(${s(DONE)}).disabled`), "additions need fresh informed confirmation");
+    assert(await e(`document.querySelector(${s(GROUP_SAVE)}).disabled`), "additions need fresh informed confirmation");
     assert(await e(`document.getElementById(document.querySelector(${s(RISK)}).getAttribute('aria-describedby'))?.textContent.includes('Agent')`), "confirmation links to its explanation");
     await click(browser, RISK);
     await click(browser, ALL);
     assertEqual(await allState(browser), [false, false, false], "unchecking All clears the whole cohort");
     await click(browser, ALL);
-    assert(await e(`document.querySelector(${s(DONE)}).disabled`), "changing draft clears consent");
+    assert(await e(`document.querySelector(${s(GROUP_SAVE)}).disabled`), "changing draft clears consent");
     await click(browser, RISK);
-    await done();
-    assert(host.state.puts.length === 0, "Done only updates local settings draft");
-    assert(await e(`${scopeOf("team-a")}.querySelector('.external-access-group-entry') === document.activeElement`), "returns focus to the originating binding");
-    assert(await e(`!!${scopeOf("team-a")}.querySelector('.external-access-dot.listening')`), "unsaved scope leaves listener running");
+    assert(host.state.puts.length === 0, "consent alone never writes");
+    const claims = host.state.claims;
     for (const [http, code, message] of [[503, "feishu_group_list_unavailable", /权限|permission/i], [429, "external_access_busy", /稍后|shortly/i], [413, "feishu_bindings_limit", /大小|large/i], [422, "feishu_group_limit", /200/], [409, "feishu_profile_mismatch", /不一致|does not match/i]]) {
       host.state.nextSaveError = { http, code };
       const reads = host.state.gets;
-      await save();
+      await submitGroup();
       await waitFor(async () => message.test(await e(`document.querySelector('${DIALOG} .external-access-error')?.textContent ?? ''`)), `${code} actionable save error`);
-      assert(host.state.gets === reads && host.state.settings.scopes["team-a"] === undefined && await e(`!document.querySelector(${s(SAVE)}).disabled`), `failed ${code} preserves draft/authority and permits deliberate retry`);
+      assert(host.state.gets === reads && host.state.settings.scopes["team-a"] === undefined && await e(`!document.querySelector(${s(GROUP_SAVE)}).disabled`), `failed ${code} preserves draft/authority and permits deliberate retry`);
     }
-    await save(); await waitForSave();
+    host.state.nextConflict = { ...host.state.settings };
+    await submitGroup();
+    await waitFor(() => e(`document.querySelector(${s(GROUP_SAVE)})?.disabled && !document.querySelector(${s(RISK)})?.checked && !document.querySelector('${GROUPS} [inert].external-access-groups-page')`), "stale reload requires fresh consent");
+    assertEqual(await allState(browser),[true,false,false],"selection preserved on stale baseline");
+    await click(browser,RISK);
+    host.state.connectRunning = false;
+    await submitGroup(); await waitForSave();
+    assert(await e(`${scopeOf("team-a")}.querySelector('.external-access-group-entry') === document.activeElement`), "focus returns to the originating row");
+    assert(host.state.puts.at(-1).save_and_connect === true && host.state.claims === claims, "explicit single PUT, no recovery claim");
+    assertEqual(host.state.puts.at(-1).expected_app_ids, {"team-a":"cli_aaaa"}, "only current saved bot is authorized");
     assertEqual(host.state.puts.at(-1).feishu_scopes, [{ profile: "team-a", scope: { mode: "private_and_groups", chat_ids: ids }, confirm_group: true }], "one canonical explicit multi-group PUT, no wildcard or names");
     assertEqual(host.state.puts.at(-1).previous.feishu_scopes, [{ profile: "team-a", scope: { mode: "private_only" } }, { profile: "team-b", scope: { mode: "private_and_group", chat_id: "oc_saved" } }], "complete authoritative previous scope strip names");
-    assert(await e(`!!${scopeOf("team-a")}.querySelector('.external-access-dot.saved') && !!${scopeOf("team-a")}.querySelector('.external-access-connect')`), "saved scope requires explicit reconnect");
-    assertEqual(host.state.recoveryStarts, [], "saving did not auto-connect");
+    assert(await e(`!!${scopeOf("team-a")}.querySelector('.external-access-warning') && !!${scopeOf("team-a")}.querySelector('.external-access-connect') && document.querySelectorAll('dialog[open]').length===1`), "saved but failed has targeted retry, no recovery modal");
+    assert(/连接失败|failed to connect/.test(await e(`document.querySelector('.external-access-notice.connection-failed').innerText`)), "failed activation distinct from rejected save");
+    assertEqual(host.state.recoveryStarts, [], "no automatic recovery Start");
+    assertEqual(host.state.starts, ["team-a"], "offline unchanged sibling not started");
+    host.state.connectRunning = true;
+    const putsBeforeRetry = host.state.puts.length;
     const offeredScope = { ...host.state.settings.scopes["team-a"], group_names: { ...host.state.settings.scopes["team-a"].group_names, oc_Alpha: "Same name", oc_Beta: "Same name" } };
     delete offeredScope.group_names.oc_zeta;
     host.state.claimItems = [{ session_id: SESSION, display_name: "External access", profile: "team-a", app_id: "cli_aaaa", general: false, feishu: true, owner: "Alice", scope: offeredScope }];
@@ -537,6 +568,7 @@ async function main() {
     await click(browser, ".external-access-recovery-dialog .decision-actions .primary");
     await waitFor(() => host.state.recoveryStarts.length === 1, "explicit Connect issued one Start");
     assertEqual(host.state.recoveryStarts[0].feishu_scope, { mode: "private_and_groups", chat_ids: ids }, "Start echoes same explicit IDs, no names");
+    assert(host.state.puts.length === putsBeforeRetry, "retry does not repeat PUT");
     await esc(browser);
     await waitFor(async () => !(await visible(browser, '.external-access-recovery-dialog[open]')), "recovery closed");
 
@@ -551,13 +583,18 @@ async function main() {
     await waitFor(() => visible(browser, `${GROUPS} .external-access-groups-discard`), "Escape prompts before throwing away changed selection");
     assert(await e(`document.activeElement.matches('${GROUPS} .external-access-groups-layout > footer button.primary')`), "discard initially focuses Keep editing");
     await click(browser, `${GROUPS} .external-access-groups-layout > footer button.secondary`);
-    assert(await e(`document.querySelector(${s(SAVE)}).disabled`), "discard did not write a parent draft");
+    assert(await e(`!document.querySelector(${s(SAVE)})`), "discard did not write a parent draft");
     await open("team-b");
     assert(await checked(browser, groupRow("oc_saved")), "discard preserves the old selection on reopen");
     await click(browser, groupRow("oc_saved"));
     assert(!(await visible(browser, RISK)), "narrowing doesn't ask for expansion consent");
-    await done(); await save(); await waitForSave();
+    await submitGroup(); await waitForSave();
     assertEqual(host.state.puts.at(-1).feishu_scopes, [{ profile: "team-b", scope: { mode: "private_only" } }], "clear means private-only and no consent required");
+
+    assert(/已保存并连接|Saved and connected/.test(await e(`document.querySelector('.external-access-notice[role=status]').innerText`)),"explicit connected outcome");
+    assertEqual(host.state.puts.at(-1).expected_app_ids, {"team-b":"cli_shared"}, "offline binding starts with exact displayed ID");
+    assertEqual(host.state.starts,["team-a","team-b"],"only offline scope change starts");
+    assert(await e(`!!${scopeOf("team-b")}.querySelector('.external-access-dot.listening') && !document.querySelector('.external-access-recovery-dialog[open]')`), "successful offline change connects directly");
 
     // An older scalar round-trip still uses private_and_group; a loop can't become complete.
     host.state.groupListFailure = null;
@@ -566,7 +603,7 @@ async function main() {
     await waitFor(() => visible(browser, `${SCROLL} [role="alert"]`), "loop is identified as incomplete");
     assertEqual(await allState(browser), [false, false, true], "loop never allows bulk selection");
     await click(browser, groupRow("oc_Beta"));
-    await click(browser, RISK); await done(); await save(); await waitForSave();
+    await click(browser, RISK); await submitGroup(); await waitForSave();
     assertEqual(host.state.puts.at(-1).feishu_scopes, [{ profile: "team-b", scope: { mode: "private_and_group", chat_id: "oc_Beta" }, confirm_group: true }], "one selected chat uses unchanged scalar wire");
 
     // An aborted pagination and a late response are inert after leaving the view.
@@ -582,8 +619,82 @@ async function main() {
     await esc(browser);
     release();
     delete host.state.groupWait.p2;
-    await waitFor(() => visible(browser, SAVE), "closing clean chooser returns to settings");
+    await waitFor(() => visible(browser, PARENT), "closing clean chooser returns to settings");
     assert(host.state.groupLists.length === before + 2, "cancelled read did not continue to the next page");
+    // The new bot's group action cannot apply unrelated unsaved changes.
+    await click(browser, `${DIALOG} [role=tab]:first-child`);
+    await click(browser, `${DIALOG} input[name=external-access-general][value=on]`);
+    await click(browser, `${DIALOG} [role=tab]:nth-child(2)`);
+    await e(`${scopeOf("team-a")}.querySelector('input').click()`);
+    await click(browser, `${DIALOG} input[value=team-e]`);
+    await click(browser, `${DIALOG} .external-access-local .external-access-group-entry`);
+    await waitFor(()=>visible(browser,groupRow("oc_Alpha")),"new bot group discovery");
+    await click(browser,groupRow("oc_Alpha")); await click(browser,RISK);
+    const beforeNew = host.state.puts.length;
+    await submitGroup();
+    await waitFor(()=>visible(browser,SAVE),"single group save returned to settings");
+    const put=host.state.puts.at(-1);
+    assert(host.state.puts.length===beforeNew+1 && put.save_and_connect && put.general_enabled===null,"new bot and group in exactly one write without General draft");
+    assertEqual(put.expected_app_ids,{"team-e":"cli_eeee"},"new profile pinned");
+    assertEqual(put.feishu_profiles,["team-a","team-b","team-e"],"pending sibling removal not submitted");
+    assertEqual(put.feishu_scopes,[{profile:"team-e",scope:{mode:"private_and_group",chat_id:"oc_Alpha"},confirm_group:true}],"new binding scope only");
+    assert(await e(`!${scopeOf("team-a")}.querySelector('input').checked && !!${scopeOf("team-e")}.querySelector('.external-access-dot.listening')`),"sibling removal draft kept after group save");
+    await click(browser, `${DIALOG} [role=tab]:first-child`);
+    assert(await checked(browser,`${DIALOG} input[name=external-access-general][value=on]`),"General draft retained");
+    await click(browser, `${DIALOG} [role=tab]:nth-child(2)`);
+    await e(`${scopeOf("team-a")}.querySelector('input').click()`);
+    await e(`${scopeOf("team-e")}.querySelector('input').click()`);
+    await save(); await waitForSave();
+    assert(!("save_and_connect" in host.state.puts.at(-1)),"removal only never connects");
+    await click(browser, `${DIALOG} input[value=team-e]`);
+    assert(await e(`document.querySelector(${s(SAVE)}).innerText`)===connectCopy,"parent explicitly activates new bots");
+    host.state.nextSaveError={http:422,code:"feishu_connect_limit"};
+    await save(); await waitFor(()=>visible(browser,`${DIALOG} .external-access-error`),"limit guidance");
+    assert((await e(`document.querySelector('${DIALOG} .external-access-error').innerText`)).includes('4') && await checked(browser,`${DIALOG} input[value=team-e]`),"limit retains selection");
+    await save(); await waitForSave();
+    const added=host.state.puts.at(-1);
+    assert(added.save_and_connect===true && !added.feishu_scopes && added.general_enabled===null,"parent adds private bot in one write");
+    assertEqual(added.expected_app_ids,{"team-e":"cli_eeee"},"parent pins new identity");
+    assertEqual(host.state.starts,["team-a","team-b","team-b","team-e","team-e"],"no sibling starts");
+    assert(await e(`document.querySelector('${DIALOG}').scrollWidth<=document.querySelector('${DIALOG}').clientWidth && document.querySelectorAll('dialog[open]').length===1`),"single settings dialog fits after direct add");
+    assert(host.state.recoveryStarts.length===1 && host.state.claims===claims+1,"only the user-driven retry claimed recovery");
+    console.log('DIRECT',s({put,added,starts:host.state.starts,retry:host.state.recoveryStarts.length}));
+    // The Host committed but the PUT result is unknown. The only in-place
+    // action must fetch the projection, even when the first GET fails.
+    for (const loss of ["disconnect", "partial"]) {
+      const writes = host.state.puts.length, reads = host.state.gets;
+      host.state.loseReply = loss;
+      host.state.connectRunning = loss === "disconnect";
+      await open("team-e");
+      await waitFor(() => visible(browser, groupRow("oc_Alpha")), "lost-result fixture ready");
+      await click(browser, groupRow("oc_Alpha"));
+      if (loss === "disconnect") await click(browser, RISK);
+      await submitGroup();
+      const refresh = `${GROUP_SAVE}[data-refresh]`;
+      await waitFor(() => visible(browser, refresh), "unknown result offers GET only");
+      assert(/刷新状态|Refresh status/.test(await e(`document.querySelector(${s(refresh)}).innerText`)), "refresh in place");
+      assert(host.state.gets === reads && host.state.puts.length === writes+1, `no automatic replay ${host.state.gets-reads} GET ${host.state.puts.length-writes} PUT`);
+      host.state.failRead = true;
+      await click(browser, refresh);
+      await waitFor(() => e(`document.querySelector(${s(refresh)})?.disabled===false && /无法读取|Could not load|Unable to load|Failed to load/i.test(document.querySelector('${GROUPS} .external-access-group-actions [role=alert]').innerText)`), "GET failure keeps refresh action");
+      host.state.failRead = false;
+      await click(browser, refresh);
+      await waitForSave();
+      const row = scopeOf("team-e");
+      assert(await e(`!!${row}.querySelector('${loss === "disconnect" ? ".external-access-dot.listening" : ".external-access-warning"}')`), "fresh row reflects actual connection");
+      assert(host.state.gets===reads+2 && host.state.puts.length===writes+1 && host.state.claims===claims+1, "GET reconciliation never replays PUT or recovery");
+      console.log(`RECONCILED ${loss} 1 PUT, 1 failed GET, 1 successful GET, running=${host.state.connectRunning}`);
+    }
+    const priorWrites = host.state.puts.length;
+    host.state.loseReply = "before";
+    await open("team-e");
+    await waitFor(() => visible(browser, groupRow("oc_Alpha")), "uncommitted edit ready");
+    await click(browser, groupRow("oc_Alpha")); await click(browser,RISK); await submitGroup();
+    await waitFor(() => visible(browser, `${GROUP_SAVE}[data-refresh]`), "missing result offers a read");
+    await click(browser, GROUP_SAVE);
+    await waitFor(() => visible(browser, RISK), "unsaved selection retained for review");
+    assert(!(await checked(browser,RISK)) && await e(`document.querySelector(${s(GROUP_SAVE)}).disabled`) && host.state.puts.length===priorWrites+1, "unknown edit not applied requires new consent, no replay");
+    console.log("RECONCILED before persistence: no repeat PUT, selection retained without consent");
     console.log(`PASS feishu-group-scope acceptance language=${LANG} width=${WIDTH} height=${HEIGHT} theme=${THEME}`);
   } finally { await browser.close(); await host.close(); }
 }
@@ -607,7 +718,7 @@ async function classic() {
     await waitFor(() => host.state.puts.length > before, "PUT on old Host");
     const put = host.state.puts.at(-1);
     assert(!("feishu_scopes" in put) && !("feishu_scopes" in put.previous), `old Host PUT has no scope fields: ${JSON.stringify(put)}`);
-    assert(put.feishu_profiles.includes("team-b"), "ordinary save still works");
+    assert(put.feishu_profiles.includes("team-b") && !("save_and_connect" in put) && !("expected_app_ids" in put), "old host plain save only");
     console.log(`PASS feishu-group-scope classic (old Host) language=${LANG} width=${WIDTH} theme=${THEME}`);
   } finally { await browser.close(); await host.close(); }
 }
