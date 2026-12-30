@@ -14,6 +14,9 @@ It owns process startup, mode selection, dependency construction, browser asset
 embedding, and top-level shutdown. It is not a reusable dependency of lower
 layers and does not own duplicate Agent or Session semantics.
 
+For an isolated first run and repository-wide checks, see
+[Development and validation](../../docs/development.md).
+
 ## Composition
 
 The Application assembles:

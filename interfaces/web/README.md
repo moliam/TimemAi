@@ -119,7 +119,8 @@ and browser-persistent data.
 
 ## Development
 
-Install dependencies:
+See [Development and validation](../../docs/development.md) for toolchain
+requirements and an isolated local Host. Install dependencies:
 
 ```bash
 pnpm --dir interfaces/web install --frozen-lockfile

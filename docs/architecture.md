@@ -68,8 +68,9 @@ presentation.
 ### Host capability profile
 
 Core exposes capabilities according to the active host profile. The `local command execution` capability is enabled only when that profile permits it and is independent of UI type: Web and Shell do not gain or lose `run_bash` merely because of their
-presentation form. The Host supplies approval policy and executable capability;
-the Interface renders structured requests and results.
+presentation form. When available, ordinary Bash calls execute without a per-command
+confirmation; validation, containment, and cancellation still apply. Independent
+confirmations are separate from local command execution.
 
 ### `core/session`
 
@@ -116,6 +117,22 @@ events.
 
 See [Web reliability test matrix](web_reliability_test_matrix.md) and
 [Core/UI topic protocol](core-ui-topic-protocol.md).
+
+### Example: submit a message in Web
+
+1. The [browser view model](../interfaces/web/src/view_model.ts) builds a
+   `turn_submit` command with the selected Agent’s internal `session_id`. The
+   [HTTP/WebSocket bridge](../bridges/http_websocket/src/routes.rs) places the
+   `/ws` route; it does not decide whether a Turn can run.
+2. The [Host handler](../applications/timem/src/server.rs) checks the request
+   against the current configuration and submits accepted work to
+   [Core Session](../core/session/src/lib.rs). Core owns admission, execution,
+   cancellation, and terminal state; [Core Agent](../core/agent/module_boundary.md)
+   handles model calls and tools.
+3. The Host sends authoritative Turn updates back through the bridge. The
+   browser renders those updates, not a Turn inferred from the command ACK. If
+   the browser disconnects, reconnect restores the view without resubmitting
+   the message.
 
 ## 5. Runtime state model
 

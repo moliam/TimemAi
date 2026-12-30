@@ -15,8 +15,10 @@ Bridge is not necessarily a process boundary.
 
 ## Target physical layout
 
-Only implemented directories are present. Commented extension points below are
-names, not placeholders to create.
+Only implemented directories are present; `ipc/` is a future extension point,
+not a current directory. Read the owning directory’s `module_boundary.md`
+before editing. For a request traced through the layers, see the
+[Web submit example](architecture.md#example-submit-a-message-in-web).
 
 ```text
 core/
@@ -27,7 +29,7 @@ core/
 bridges/
   in_process/               # typed calls, callbacks, and channels
   http_websocket/           # HTTP/WebSocket routing and reconnect delivery
-  ipc/                      # future: only with a real separate-process consumer
+  ipc/                      # future only; do not create a placeholder
 interfaces/
   shell/                    # terminal interaction and rendering
   web/                      # browser interaction and rendering
@@ -99,7 +101,7 @@ its tracked `dist` bundle.
 
 ## Current architecture contract
 
-The normative 2.0 state is:
+The current contract is:
 
 - `applications/timem` owns the executable and Cargo package named `timem`;
   `timem-web` is installer command compatibility only.

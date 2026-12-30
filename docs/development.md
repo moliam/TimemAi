@@ -1,5 +1,9 @@
 # Development and Validation
 
+Coming from outside the repository? Start with the
+[Contributor Agent guide](contributor-agent-guide.md). To install and use the
+product rather than build it, see [Install and configuration](install-and-configuration.md).
+
 ## Before editing
 
 1. Read [`AGENTS.md`](../AGENTS.md).
@@ -9,12 +13,29 @@
    dependencies may change.
 4. Identify compatibility requirements for CLI, persisted data, and wire contracts.
 
-Use stable Rust, pnpm, and a supported Node.js release. Install frontend
-dependencies with:
+Use stable Rust at or above the minimum declared in [`applications/timem/Cargo.toml`](../applications/timem/Cargo.toml).
+For Web changes use the Node.js version from [CI](../.github/workflows/ci.yml)
+and the pnpm version pinned in [`interfaces/web/package.json`](../interfaces/web/package.json).
+Install frontend dependencies with:
 
 ```bash
 pnpm --dir interfaces/web install --frozen-lockfile
 ```
+
+## Run an isolated local Host
+
+From the repository root, on macOS or Linux:
+
+```bash
+mem=$(mktemp -d)
+cargo run --locked -p timem -- --no-open --space "$mem"
+```
+
+Open the loopback URL printed by the Host. The tracked Web bundle is embedded,
+so no Node.js install or model credentials are needed just to open the local UI.
+Stop the Host with `Ctrl+C` and remove the temporary directory if you no longer
+need its data. For frontend source changes, rebuild the bundle before rerunning
+the Host. Use [focused validation](#focused-validation) for the owning layer.
 
 ## Focused validation
 

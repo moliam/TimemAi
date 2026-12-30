@@ -330,10 +330,11 @@ The loopback-only local UI opens without an access token or model credentials at
 process startup. `--public` binds on all interfaces and requires the token printed
 in its URL for every remote client; requests from the same machine over loopback
 (`127.0.0.1` / `::1`) stay tokenless, exactly like the default local mode.
-Click the current model name in the upper-left header and configure
-the API key, model, API protocol, Base URL, and token limits for the selected
-Session. Configuration is Session-owned: changing one Session does not change
-another Session's endpoint or model.
+Create or edit an endpoint in **Settings → Model Endpoints**, then use the
+model picker in the header to select it for the current Agent. Endpoint
+definitions are shared within the MEM; each Agent has its own selection.
+Editing a shared endpoint can affect Agents that use it; selecting one for
+the current Agent does not change other Agents' selections.
 
 Use environment variables below when supplying defaults for new Sessions,
 running the terminal UI, or automating startup. They are optional for opening

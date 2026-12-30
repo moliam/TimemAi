@@ -17,6 +17,11 @@ Both interfaces use the same Core runtime and persisted data. Installer-created
 
 ![Timem Web UI](docs/assets/timem-web.png)
 
+**Using Timem?** Start with [installation](#install-or-update) and [Quick start](#quick-start).
+**Contributing code or sending a coding Agent?** Start with the
+[contributor Agent guide](docs/contributor-agent-guide.md), then follow
+[Development and validation](docs/development.md).
+
 ## 3.1 highlights
 
 - Favorites library: the chat library opens favorites as a two-level view — click a favorite to read its Markdown snapshot, then return or jump straight back to the owning chat context, including turns outside the restore window.
@@ -107,9 +112,10 @@ timem
 ```
 
 It binds to `127.0.0.1`, opens the browser when possible, and does not require a
-model credential merely to open the UI. Select the model name in the header to
-configure the current Session's API key, protocol, endpoint, model, and token
-limits.
+model credential merely to open the UI. Add or edit a shared endpoint in
+**Settings → Model Endpoints**, then select it for the current Agent from the
+model picker in the header. For local Codex setup, see the
+[Codex proxy handoff](docs/install-and-configuration.md#codex-proxy-handoff).
 
 Start the terminal interface:
 
@@ -129,7 +135,9 @@ machine over loopback (`127.0.0.1` / `::1`) need no token, exactly like local
 mode. Put Timem behind HTTPS and suitable network access controls when it is
 reachable outside a trusted network.
 
-## Local data and Sessions
+<a id="local-data-and-sessions"></a>
+
+## Local data and Agents
 
 The default MEM workspace is `~/.timem/mem`. Select another workspace with an
 absolute path:
@@ -138,10 +146,10 @@ absolute path:
 timem --space /absolute/path/to/mem
 ```
 
-The selected directory itself is the MEM root. It contains Sessions, memory,
+The selected directory itself is the MEM root. It contains Agent data, memory,
 audit data, configuration, capability overlays, and diagnostics. One running
 Timem host owns a MEM at a time; separate MEM directories can run concurrently.
-Different Sessions may use different model endpoints and working directories.
+Different Agents may use different model endpoints and working directories.
 
 Environment variables remain available for automation and Shell-first setup:
 
@@ -158,12 +166,12 @@ Configuration precedence and provider examples are documented in
 
 ## What Timem provides
 
-- Local Session history, memory, favorites, Roles, and workspace configuration.
-- Session-specific model endpoints using OpenAI-compatible, OpenAI Responses, or
+- Local chat history, memory, favorites, Roles, and workspace configuration.
+- Per-Agent endpoint selection using OpenAI-compatible, OpenAI Responses, or
   Anthropic protocols.
-- Built-in capabilities and optional per-Session MCP servers.
-- Queued next turns, active-turn supplements, cancellation, approvals, and live
-  structured work updates.
+- Built-in capabilities and optional per-Agent MCP servers.
+- Queued next turns, active-turn supplements, cancellation, and live structured
+  work updates. Independent confirmations still apply when required.
 - Reconnectable browser delivery with authoritative Host snapshots and events.
 - Bounded retention, audit storage, diagnostics, and command/event queues.
 - A terminal interface for keyboard-oriented workflows and automation.
@@ -213,7 +221,8 @@ Start at the [documentation index](docs/README.md).
 ## Development
 
 Read [`AGENTS.md`](AGENTS.md) and the affected module's `module_boundary.md`
-before changing behavior. The authoritative full gate is:
+before changing behavior. For a runnable fresh-checkout walkthrough, see
+[Run an isolated local Host](docs/development.md#run-an-isolated-local-host). The authoritative full gate is:
 
 ```bash
 scripts/ci.sh

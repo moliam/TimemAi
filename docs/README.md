@@ -11,8 +11,13 @@ validation, protocols, and historical release material. The top-level
 | Install, configure, update, or uninstall | [Install and configuration](install-and-configuration.md) |
 | Understand the current system | [Architecture](architecture.md) |
 | Understand directory and dependency ownership | [Semantic project layout](semantic-project-layout.md) |
+| Orient an outside contributor or coding Agent | [Contributor Agent guide](contributor-agent-guide.md) |
 | Build, test, and submit changes | [Development and validation](development.md) |
 | Test the product manually | [测试人员手册（中文）](tester-handbook.zh-CN.md) |
+
+The repository contract is [`AGENTS.md`](../AGENTS.md); each module’s
+`module_boundary.md` specifies its ownership. The architecture overview explains
+how they fit together; focused documents below own their particular contracts.
 
 ## Architecture and protocols
 
@@ -25,6 +30,9 @@ validation, protocols, and historical release material. The top-level
 - [Capability system](capability-system.md) — capability manifests, tools, and execution.
 - [Run-bash job supervision](run-bash-job-supervision.md) — process and job lifecycle.
 - [Chat search and favorites design](chat-search-favorites-design.md) — storage and UI design.
+- [Model endpoint architecture](model-endpoint-architecture.md) — shared endpoint
+  definitions, per-Agent routing, and provider capabilities.
+- [Agent Skills and MCP](session-skills.md) — configuration and built-in guides.
 
 ## Web contracts and diagnostics
 
