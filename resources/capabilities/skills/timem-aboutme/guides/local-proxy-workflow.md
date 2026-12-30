@@ -23,25 +23,11 @@ For compatible models prefer OpenAI Responses, streaming and native tools. The b
 
 ### Tune only for a diagnosed failure
 
-Check the installed version's sample before merging settings. CLIProxyAPI v7.2.109 examples (not a full config or universal defaults):
+For CLIProxyAPI v7.2.109, test a 15 s downstream heartbeat if idle disconnects warrant it. In the loopback control, it let a 135 s quiet stream finish with one Timem request and one upstream POST; with heartbeat off Timem reissued the request. A heartbeat is not model progress. Check buffering, idle/total deadlines and upstream errors per hop.
 
-```yaml
-request-retry: 3
-max-retry-interval: 30
-transient-error-cooldown-seconds: 30
-```
+Tune retry and cooldown separately. With the tested 30 s transient cooldown and `max-retry-interval: 30` (wait at least as long as cooldown), one pre-output 503 recovered in about 30 s (1 Timem request, 2 upstream POSTs). A lean `request-retry: 1` / `streaming.bootstrap-retries: 0` trial with version-default cooldown took about 60 s (7 Timem requests, 2 upstream POSTs). During 155 s of persistent 503s it made fewer upstream POSTs (3 vs 6) but more Timem requests (16 vs 2); neither run measured retry exhaustion. Do not adopt the lean profile with unaligned defaults or treat the older retry count as a recommendation. Start from an aligned 30 s cooldown/wait on this version; test a small retry budget against both recovery latency and request counts before adopting it. Check installed-version settings; these are loopback results, not provider guarantees.
 
-Budget retries across Timem and proxy. `max-retry-interval` bounds credential cooldown waiting, not stream lifetime. `max-retry-credentials` caps distinct credentials tried after failure (zero = all in this version), not concurrency. For saturation, separate local queue delay from upstream latency/throttling; reduce load, do not raise retries.
-
-For idle disconnects, measure first-event latency, longest quiet gap and total duration. Check idle and total deadlines, buffering and upstream errors per hop. If the downstream closes during silence, test:
-
-```yaml
-streaming:
-  keepalive-seconds: 15
-  bootstrap-retries: 1
-```
-
-Heartbeats are not progress and do not fix the upstream. Bootstrap retries apply before the first byte; do not blindly replay partial responses or side-effecting tools.
+Budget Timem and proxy retries together: retry loops can multiply attempts. `max-retry-interval` bounds credential cooldown waiting, not stream duration; `max-retry-credentials` caps distinct credentials tried, not concurrency. Do not blindly replay partial streams or side-effecting tools. Reduce load under saturation before adding retries.
 
 ## 3. Save, test and deliver all three outputs
 
@@ -57,11 +43,18 @@ Reuse a matching entry in the target MEM; do not overwrite another endpoint or s
 
 **Private key rule for every route, including share recipients:** A Web save with a key for Responses may trigger an automatic upstream probe even with `native_compaction: false`. Obtain upstream consent **before** the user enters the token privately and saves. Without consent, save keyless and mark the credential and live verification pending. Do not read or transfer the token yourself.
 
+### Preserve native-tool negotiation
+
+Forward native `tools`, `tool_choice` and `parallel_tool_calls` unchanged, and relay structured calls, arguments, IDs, results and errors. When Timem negotiates an unknown Auto endpoint, it can send the harmless `timem_capability_probe` function with `tool_choice: required` (or `auto` where the catalog requires it), first with `parallel_tool_calls: false`, then `true` if parallel negotiation is not disabled and the first probe succeeds. Anthropic uses `tool_choice.type: any` (required) and inverted `disable_parallel_tool_use`. Do not special-case the probe or fabricate its replies.
+
+Timem normally skips this tool probe for known-native paths, including Responses: skipped is not failed or verified. A timeout, auth/server error or text-only response is inconclusive, not proof of unsupported tools. An explicit field rejection can affect Auto negotiation; a rejection of parallel control does not by itself rule out native tools. Check the resolved mode and the actual wire; unexpected Inline fails native acceptance. The separate native-compaction probe on keyed Responses saves is not a tool-negotiation result.
+
 ### Verify from Timem
 
 1. **Long stream:** observe incremental events, a quiet gap and total duration beyond the normal idle window. Record first event, largest gap and finish reason; require `response.completed` for Responses, not just HTTP 200. Distinguish dropped connection from output truncation.
-2. **Native tools:** try one harmless read-only call, then two independent calls in one response. Require structured `function_call` events, complete arguments and unique `call_id`s. Return matching `function_call_output`s; confirm the next response uses both results. Incomplete calls must not execute.
-3. **Concurrent Agents:** run one, two, then the agreed target within budget, with distinct markers. Keep a long stream open while short requests and tool follow-ups finish. Check overlap, isolation, cancellation without collateral impact, and capacity recovery. Record peak active streams, queue delay, completions and errors. If serialized, check single-worker wrappers, stream-held locks, client pools and buffering. Bound queues and report overload/backoff. Parallel tools or open sockets alone do not prove concurrent Agents.
+2. **Native tools (required):** through the same proxy, try one harmless read-only call, then two independent read-only calls in one Responses turn. Require structured `function_call` events, complete arguments and unique `call_id`s. Return both matching `function_call_output`s on the next request and require a completed answer using both results. Plain JSON in text is not a substitute; incomplete calls must not execute.
+3. **Concurrent Agents (required before claiming production readiness):** use distinct Timem Agents through the same proxy, with distinct markers. Ramp from one to two to the agreed target within budget. Prove requests overlap at the proxy: keep a long stream open while short requests and tool follow-ups finish. Cancel one active request; verify it releases capacity, the other Agents still finish, and a new request can start. Record the target, peak active streams, queue delay, completions, cancellations, errors and extra upstream attempts. If traffic serializes, check single-worker wrappers, stream-held locks, client pools and buffering. Bound queues and report overload/backoff. Parallel tools and open sockets alone do not prove concurrent Agents. Report only observed capacity; a local fixture does not establish live production readiness.
+4. **Usage and cache:** compare sanitized upstream and downstream events. For Responses, preserve final `response.usage.input_tokens` and `response.usage.input_tokens_details.cached_tokens`. For Chat streaming, forward `stream_options.include_usage` where supported and preserve final `usage.prompt_tokens` and `usage.prompt_tokens_details.cached_tokens`. Check a nonzero fixture value; pass through real counts, including zero, and leave missing usage unknown. Never invent cache hits or infer them from latency.
 
 Separate simulated results from live results; name failures and unverified cases.
 
