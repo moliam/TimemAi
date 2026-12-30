@@ -39606,90 +39606,99 @@ fn restore_period_refuses_binding_and_endpoint_writes_on_every_path() {
     .unwrap();
 }
 
-/// A slow startup probe never delays readiness, and the background threads
-/// do start once the restore is over. The endpoint's probe is parked on a
-/// local listener that accepts and never answers, so the probe is genuinely
-/// slow (it ends at the template's request timeout, 1 s). The restore pass
-/// itself has nothing to wait for and returns at once; the restoring period
-/// ends and the restored Hello is broadcast before the probe has answered.
-/// Releasing the listener lets the probe finish, which proves the probe
-/// thread was started after the restore and ran to completion.
+/// Restore returns and publishes its non-restoring Hello while a real startup
+/// probe is still waiting for its reply; the released reply is then persisted.
 #[test]
 fn a_slow_startup_probe_does_not_delay_readiness_and_still_runs() {
-    let (_guard, mut state, session_id) = unbound_agent_for_migration("slow_probe_readiness");
-    let mut slow = legacy_matching_endpoint(&state, &session_id, "slow-probe");
+    let (_guard, state, session_id) = unbound_agent_for_migration("slow_probe_readiness");
+    // Keep the process-wide HOME sandbox guard in this synchronous scope.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(assert_restore_ready_with_a_blocked_probe(state, session_id));
+}
+
+async fn assert_restore_ready_with_a_blocked_probe(state: AppState, session_id: String) {
+    let endpoint_id = unique_web_id("slow-probe");
+    let mut slow = legacy_matching_endpoint(&state, &session_id, &endpoint_id);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     slow.api_protocol = "openai-responses".to_string();
-    // A listener that accepts and stays silent: the probe waits for its
-    // timeout instead of being refused at once.
-    let stall = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    slow.base_url = format!("http://{}/v1", stall.local_addr().unwrap());
+    slow.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     slow.api_key = "probe-secret".to_string();
-    assert!(
-        native_compaction_probe_due_at_startup(&slow),
-        "the fixture must be due for a startup probe"
-    );
+    assert!(native_compaction_probe_due_at_startup(&slow));
     store_as_legacy_and_restart(&state, &session_id);
-    state.mem.lock().unwrap().model_endpoints = vec![slow.clone()];
-    let log_path = std::env::temp_dir().join(unique_web_id("slow_probe_runtime_log"));
-    state.runtime_log = RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
-    let parked = std::thread::spawn(move || {
-        let (_conn, _) = stall.accept().unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
-    });
+    // Keep the model client's own timeout outside the watchdog window, so a
+    // synchronous probe cannot unblock restore by timing out first.
+    state.template.settings.lock().unwrap().config.timeout_secs = 30;
+    state.mem.lock().unwrap().model_endpoints = vec![slow];
+    state
+        .session_restore_in_progress
+        .store(true, Ordering::SeqCst);
     let mut receiver = state.events.subscribe();
 
-    let started = Instant::now();
-    finish_session_restore(&state);
-    let restore_took = started.elapsed();
-
-    assert!(
-        restore_took < Duration::from_millis(1000),
-        "readiness waited for the probe: {restore_took:?}"
-    );
-    assert!(
-        !state.session_restore_in_progress.load(Ordering::SeqCst),
-        "the restoring period ended without the probe"
-    );
-    let mut saw_restored_hello = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let event = match receiver.try_recv() {
-            Ok(event) => event,
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                thread::sleep(Duration::from_millis(5));
-                continue;
+    let probe_entered = Arc::new(Notify::new());
+    let release_probe = Arc::new(Notify::new());
+    let router = Router::new().route(
+        "/v1/responses",
+        post({
+            let probe_entered = probe_entered.clone();
+            let release_probe = release_probe.clone();
+            move |Json(request): Json<Value>| {
+                let probe_entered = probe_entered.clone();
+                let release_probe = release_probe.clone();
+                async move {
+                    assert_eq!(request["input"][2]["type"], "compaction_trigger");
+                    probe_entered.notify_one();
+                    release_probe.notified().await;
+                    Json(json!({"output": [{
+                        "type": "compaction", "encrypted_content": "opaque-fixture"
+                    }]}))
+                }
             }
-            Err(_) => break,
-        };
-        if let WireEvent::Hello { snapshot, .. } = event {
-            if !snapshot.server.restoring {
-                saw_restored_hello = true;
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut restore = tokio::task::spawn_blocking({
+        let state = state.clone();
+        move || finish_session_restore(&state)
+    });
+    let readiness = timeout(Duration::from_secs(5), async {
+        probe_entered.notified().await;
+        (&mut restore).await.unwrap();
+        loop {
+            if let WireEvent::Hello { snapshot, .. } = receiver.recv().await.unwrap() {
+                if !snapshot.server.restoring {
+                    break;
+                }
+            }
+        }
+        assert!(!state.session_restore_in_progress.load(Ordering::SeqCst));
+    })
+    .await;
+    release_probe.notify_one();
+    readiness.expect("restore and its non-restoring Hello must precede the blocked probe reply");
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let endpoint = model_endpoint_config_if_exists(&state, &endpoint_id)
+                .unwrap()
+                .unwrap();
+            if let Some(observation) = endpoint.native_compaction_observation {
+                assert!(observation.supported);
+                assert_eq!(observation.reason, "compaction_item_observed");
                 break;
             }
+            sleep(Duration::from_millis(10)).await;
         }
-    }
-    assert!(
-        saw_restored_hello,
-        "the restored Hello is broadcast without the probe"
-    );
-
-    // Release the probe and let it time out; its failure is recorded, which
-    // is only possible if the probe thread was started after the restore.
-    parked.join().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let recorded = std::fs::read_to_string(&log_path)
-            .map(|text| text.contains("native_compaction_probe_failed"))
-            .unwrap_or(false);
-        if recorded {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the startup probe did not run after the restore"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    })
+    .await
+    .expect("the startup probe result must be recorded after the reply is released");
+    server.abort();
+    let _ = server.await;
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!(
+        "timem_model_endpoint_compaction_probe_{endpoint_id}.jsonl"
+    )));
 }
 
 /// A real endpoint edit (the upsert command, display name only) through the
