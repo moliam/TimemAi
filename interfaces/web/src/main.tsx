@@ -5352,7 +5352,7 @@ function TimemApp() {
                                                   // Standalone Agents share the team row's robot mark so every
                                                   // Agent in the list carries the same identity icon.
                                                   <span className="session-member-icon">
-                                                    {statusIcon ?? <Bot size={14} aria-hidden="true" />}
+                                                    {statusIcon ?? <Bot size={session.group_id ? 14 : 17.5} aria-hidden="true" />}
                                                   </span>
                                                 )}
                                                 {/* External access outranks every other row mark. */}
@@ -7387,6 +7387,7 @@ function TimemApp() {
 
         {runtimeReady && server?.supports_external_access && !server.restoring && (
           <ExternalAccessRecoveryDialog key={server.mem.space_dir}
+            sessions={sessions} sessionGroupNames={sessionGroupNames}
             request={recoveryRequest} onClose={() => setRecoveryRequest(null)} />
         )}
         {runtimeReady && !server?.restoring && (() => {

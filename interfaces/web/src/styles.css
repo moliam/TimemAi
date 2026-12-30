@@ -4915,6 +4915,8 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
   background: color-mix(in srgb, var(--management-accent) 22%, var(--management-card));
   box-shadow: none;
 }
+/* Center a larger standalone Bot over the same 16px track without moving the label. */
+.session-member-icon:has(> .lucide-bot) { place-content: center; }
 .session-member-icon .session-interrupted-icon,
 .session-member-icon .session-interrupted-icon svg { display: block; width: 14px; height: 14px; }
 .session-row.active .session-member-icon { color: var(--management-accent-hover); }

@@ -258,6 +258,32 @@ async function main() {
     // The older Host's bit is no proof of a listener: its row keeps the robot.
     assert(state.legacy.marks === 1 && state.legacy.svg[0] === "lucide lucide-bot", `older Host bit keeps the robot ${JSON.stringify(state.legacy)}`);
     assert(await browser.evaluate(`document.querySelectorAll('.session-row .session .session-member-icon svg.lucide-bot').length === 3`), "exactly the three ordinary rows show a robot");
+    const checkBots = async active => {
+      const metrics = await browser.evaluate(`(() => {
+        const data = name => {
+          const b = [...document.querySelectorAll('.session-row .session')].find(el => el.querySelector('.session-name')?.textContent.trim() === name);
+          const bot = b.querySelector('.lucide-bot');
+          const r = bot.getBoundingClientRect(), slot = bot.parentElement.getBoundingClientRect(), row = b.getBoundingClientRect();
+          return { width:r.width, height:r.height, active:b.closest('.session-row').classList.contains('active'),
+            centered: Math.abs(r.left+r.right-slot.left-slot.right)<0.1 && Math.abs(r.top+r.bottom-slot.top-slot.bottom)<0.1 && Math.abs(r.top+r.bottom-row.top-row.bottom)<0.1,
+            fits: r.left >= row.left && r.right <= b.querySelector('.session-name').getBoundingClientRect().left && r.top >= row.top && r.bottom <= row.bottom && getComputedStyle(bot.parentElement).overflow === 'visible' };
+        };
+        return [data('Standalone idle'), data('Team member')];
+      })()`);
+      const [solo, member] = metrics;
+      assert(member.width === 14 && member.height === 14 && solo.width === member.width * 1.25 && solo.height === member.height * 1.25 &&
+        metrics.every(m => m.centered && m.fits) && metrics[active].active, `centered Bot geometry ${JSON.stringify(metrics)}`);
+      console.log('Bot geometry', JSON.stringify(metrics));
+    };
+    const selectRow = async name => {
+      const row = `[...document.querySelectorAll('.session-row .session')].find(el => el.querySelector('.session-name')?.textContent.trim() === '${name}')`;
+      await browser.evaluate(`${row}.click()`);
+      await waitFor(() => browser.evaluate(`${row}.closest('.session-row').classList.contains('active')`), `select ${name}`);
+    };
+    await selectRow('Team member');
+    await checkBots(1);
+    await selectRow('Standalone idle');
+    await checkBots(0);
     const team = `document.querySelector('.session-team-block[data-team-id="team-1"]')`;
     await browser.evaluate(`${team}.querySelector('.session-group-toggle').click()`);
     await waitFor(() => browser.evaluate(`${team}.querySelector('.session-group-toggle').getAttribute('aria-expanded') === 'false'`), "team collapses");
@@ -298,10 +324,13 @@ async function main() {
     await waitFor(async () => (await browser.evaluate(background)) !== workingTint, "last teammate finishing restores the idle tint");
     await browser.call("Emulation.setEmulatedMedia", { features: [] });
     assert(await browser.evaluate(`${icon}.getAnimations().length === 0`), "busy standalone Agent does not animate idle team");
+    await browser.evaluate(`${team}.querySelector('.session-group-toggle').click()`);
+    await waitFor(() => browser.evaluate(`!!(${rowState}).member`), "team expands");
     for (const width of [1280, 390]) {
       await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       for (const theme of ["dark", "light"]) {
         await browser.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
+        await checkBots(0);
         const s = await browser.evaluate(rowState);
         assert(s.idle?.marks === 1 && s.external?.marks === 1 && s.idle.box[0][0] === 16, `geometry ${width} ${theme} ${JSON.stringify(s)}`);
       }

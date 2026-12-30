@@ -121,7 +121,7 @@ async function readBody(request) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function startHost({ recovery = [], supportsExternalAccess = true, settings = { general_enabled: null, feishu_profiles: [] } } = {}) {
+async function startHost({ extraSessions = [], groups = [], recovery = [], supportsExternalAccess = true, settings = { general_enabled: null, feishu_profiles: [] } } = {}) {
   const commands = [];
   const peers = new Set();
   let eventSeq = 0;
@@ -208,11 +208,18 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
     state.disconnect = () => socket.destroy();
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
-    peer.send({ type: "hello", snapshot: makeSnapshot(supportsExternalAccess), event_cursor: 0, event_replay_floor: 0 });
+    const snapshot = makeSnapshot(supportsExternalAccess);
+    snapshot.sessions.push(...extraSessions);
+    snapshot.session_groups = groups;
+    peer.send({ type: "hello", snapshot, event_cursor: 0, event_replay_floor: 0 });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`, commands, state,
+    update(event) {
+      const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
+      for (const peer of peers) peer.send(frame);
+    },
     externalInput(id, enabled, feishu = { listening: 0, total: 0 }) {
       const event = { type: "session_external_input_changed", session_id: id, accepts_external_input: enabled || feishu.listening > 0, external_input: { general_api: enabled, feishu } };
       const frame = { type: "semantic_event", event_seq: ++eventSeq, event };
@@ -336,7 +343,68 @@ async function openPanel(browser, host) {
 }
 const promptCommands = (host, from) => host.commands.slice(from).filter((command) => ["turn", "prompt", "submit", "send_text", "user_input"].includes(command.type) || (typeof command.text === "string" && command.text));
 
+async function checkRecoveryNames() {
+  const member = (id, group_id, name = "同名") => ({ ...session(id, name, { ...worker, worker_id: `worker-${id}`, context_id: `ctx-${id}` }), group_id });
+  const groups = [{ id: "east", name: "东组" }, { id: "west", name: "西组" }];
+  const extraSessions = [member("a1", "east"), member("a2", "west"), member("solo", null)];
+  const recovery = [...extraSessions, { session_id: SESSION }].map(({ session_id }) => ({
+    session_id, display_name: "Old claim", profile: "team-b", general: false, feishu: true,
+  }));
+  const host = await startHost({ groups, extraSessions, recovery, settings: { general_enabled: false, feishu_profiles: ["team-b"] } });
+  const browser = await startBrowser(host.url);
+  const dialog = ".external-access-recovery-dialog[open]";
+  const row = id => `${dialog} [data-session-id="${id}"]`;
+  const click = selector => browser.evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const check = async (id, expected, selected) => {
+    await waitFor(() => browser.evaluate(`(() => {
+      const row = document.querySelector('${row(id)}'), label = row?.querySelector('.external-access-recovery-name');
+      return label?.firstChild?.textContent === ${JSON.stringify(expected)} && label.title === ${JSON.stringify(expected + " · team-b")}
+        && row.querySelector('input').checked === ${selected} && row.dataset.profile === 'team-b';
+    })()`), `${id} live identity and selection: ${expected}`);
+    const { result } = await browser.call("Runtime.evaluate", { expression: `document.querySelector('${row(id)} input')` });
+    const { nodes } = await browser.call("Accessibility.getPartialAXTree", { objectId: result.objectId, fetchRelatives: false });
+    const name = nodes[0]?.name?.value;
+    assert(name?.startsWith(expected) && name.includes("team-b") && !name.includes("Old claim"), `checkbox accessible name: ${name}`);
+  };
+  try {
+    await check("a1", "东组 · 同名", false);
+    await check("a2", "西组 · 同名", false);
+    await check("solo", "同名", false);
+    await click(`${row("a1")} input`);
+    const long = "North".repeat(12);
+    host.update({ type: "session_groups_updated", groups: [{ ...groups[0], name: long }, groups[1]] });
+    await check("a1", `${long} · 同名`, true);
+    await browser.call("Emulation.setDeviceMetricsOverride", { width: 320, height: 560, deviceScaleFactor: 1, mobile: false });
+    assert(await browser.evaluate(`['${dialog}', '${row("a1")}', '${row("a1")} .external-access-recovery-name'].every(s => { const el=document.querySelector(s); return el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1; })`), "long team wraps at 320px");
+    await browser.call("Emulation.clearDeviceMetricsOverride");
+    host.update({ type: "session_updated", session: member("a1", "west", "改名") });
+    await check("a1", "西组 · 改名", true);
+    assert(host.state.claims === 1 && !host.state.recoveryStarts.length, "automatic label changes do not claim or start");
+    await click(`${dialog} .icon-button`);
+    await openPanel(browser, host);
+    await click('dialog.external-access [role="tab"]:nth-child(2)');
+    const connect = 'dialog.external-access button.external-access-connect[aria-label$=" team-b"]';
+    await waitFor(() => browser.evaluate(`!!document.querySelector('${connect}')`), "saved profile");
+    await click(connect);
+    await check(SESSION, "External access", true);
+    await check("a1", "西组 · 改名", false);
+    await click(`${row("a1")} input`);
+    host.update({ type: "session_updated", session: member("a1", null, "独立") });
+    await check("a1", "独立", true);
+    host.update({ type: "session_groups_updated", groups: [groups[0], { ...groups[1], name: "新西组" }] });
+    await check("a2", "新西组 · 同名", false);
+    assert(host.state.claims === 2 && !host.state.recoveryStarts.length, "manual label changes do not claim or start");
+    await click(`${dialog} .icon-button`);
+    await click(connect);
+    await check("a1", "独立", false);
+    await check("a2", "新西组 · 同名", false);
+    assert(host.state.claims === 3 && !host.state.recoveryStarts.length, "only explicit reopen claims again");
+    console.log("PASS live recovery identities: auto/manual, same names, rename, move, independent, reopen, AX, 320px; 3 claims, 0 starts");
+  } finally { await browser.close(); await host.close(); }
+}
+
 async function main() {
+  await checkRecoveryNames();
   // Script the Host's two projections. Rust tests exercise how these are derived.
   const silent = [
     { session_id: "api", display_name: "API only", general: true, feishu: false },

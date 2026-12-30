@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { CheckCircle2, LoaderCircle, X, XCircle } from "lucide-react";
+import type { Session } from "./protocol";
 import { useT } from "./i18n";
 import { externalAccessWrite, bindingScope, scopeIds, scopeGroupName, wireScope, type ExternalAccessBinding, type FeishuScope } from "./external_access";
 import "./external_access_panel.css";
@@ -54,9 +55,11 @@ async function post(body: object) {
  * "Connect" button) it opens on demand, claims a fresh list and preselects
  * that row; closing it without confirming starts nothing.
  */
-export default function ExternalAccessRecoveryDialog({ request, onClose }: {
+export default function ExternalAccessRecoveryDialog({ request, onClose, sessions, sessionGroupNames }: {
+  sessions: readonly Pick<Session, "session_id" | "display_name" | "group_id">[];
+  sessionGroupNames: ReadonlyMap<string, string>;
   request?: { sessionId: string; profile: string } | null; onClose?: () => void;
-} = {}) {
+}) {
   const t = useT();
   const headingId = useId();
   const descriptionId = useId();
@@ -108,6 +111,8 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
     }, 0);
     return () => { cancelled = true; live.current = false; window.clearTimeout(timer); };
   }, [requestKey, retry]);
+  // Names are live presentation only. Never change the claimed binding, selection or ticket.
+  const bySession = useMemo(() => offer && new Map(sessions.map(row => [row.session_id, row])), [offer, sessions]);
   const visible = !!offer || !!manualState;
   useEffect(() => {
     if (visible && !modal.current?.open) modal.current?.showModal();
@@ -197,6 +202,10 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
         {!offer.overflow && <ul className="external-access-recovery-list">
           {items.map((item) => {
             const key = rowKey(item);
+            const session = bySession?.get(item.session_id);
+            const team = session?.group_id && sessionGroupNames.get(session.group_id);
+            const agent = session?.display_name ?? item.display_name;
+            const name = team ? `${team} · ${agent}` : agent;
             const result = results[key];
             const locked = !!result || pending;
             const groupIds = scopeIds(item.scope);
@@ -216,8 +225,8 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
                     disabled={locked || !!item.unavailable}
                     onChange={(event) => toggle(key, event.target.checked)}
                   />}
-                  <span className="external-access-recovery-name" title={item.profile ? `${item.display_name} · ${item.profile}` : item.display_name}>
-                    {item.display_name}
+                  <span className="external-access-recovery-name" title={item.profile ? `${name} · ${item.profile}` : name}>
+                    {name}
                     {/* Each identity value names its field. The profile and the App
                         ID are one fact when they are the same non-empty text: one
                         labelled line, never two. An empty value renders nothing. */}

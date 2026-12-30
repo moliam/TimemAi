@@ -173,7 +173,7 @@
 .external-access-recovery-agent { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
 .external-access-recovery-agent input { flex: none; margin: 0; accent-color: var(--management-accent); }
 .external-access-recovery-agent input:disabled { cursor: default; }
-.external-access-recovery-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.external-access-recovery-name { min-width: 0; overflow-wrap: anywhere; }
 .external-access-recovery-flags { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
 .external-access-recovery-flag { font-family: var(--insights-title-font); font-size: 11px; font-weight: 600; letter-spacing: .01em; line-height: 16px; padding: 0 7px; border-radius: 4px; border: 1px solid var(--management-border); color: var(--management-muted); white-space: nowrap; }
 .external-access-recovery-flag.general { color: var(--management-accent); border-color: var(--management-accent); }
