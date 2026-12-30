@@ -547,25 +547,30 @@ export function memoPresentation(action: string, input: unknown): MemoPresentati
   return { kind: op, text: input.text };
 }
 
-// `wait_event` has no parameters of its own except the timeout; the header
-// names the action in the user's language and states the actual timeout.
-// The raw tool name and `timeout_secs=…` stay in the diagnostic drill-down.
-// The action alone already identifies the operation, so every wait_event row
-// gets the human label whatever its input looks like (missing, primitive or
-// malformed); only a whole number inside the tool's supported 1..1800 range
-// is stated as the timeout, and anything else shows no duration at all
-// rather than a made-up, out-of-range or raw one.
-export type WaitEventPresentation = { kind: "wait_event"; timeout_secs?: number };
+// Decode each field independently from redacted Host input. Missing reasons
+// in persisted records retain the localized label, never a guessed reason.
+export type WaitEventPresentation = { kind: "wait_event"; expect_event?: string; timeout_secs?: number };
 
 export const WAIT_EVENT_MAX_TIMEOUT_SECS = 1800;
 
 export function waitEventPresentation(action: string, input: unknown): WaitEventPresentation | undefined {
   if (action !== "wait_event") return;
-  const raw = record(input) ? input.timeout_secs : undefined;
-  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > WAIT_EVENT_MAX_TIMEOUT_SECS) {
-    return { kind: "wait_event" };
+  const wait: WaitEventPresentation = { kind: "wait_event" };
+  if (!record(input)) return wait;
+  const { expect_event, timeout_secs } = input;
+  if (typeof expect_event === "string") {
+    // Rust trim uses Unicode White_Space (not JS trim's BOM set). Scan
+    // from the edges only, even for a malformed overlong history value.
+    let start = 0, end = expect_event.length;
+    while (start < end && /\p{White_Space}/u.test(expect_event[start])) start++;
+    while (end > start && /\p{White_Space}/u.test(expect_event[end - 1])) end--;
+    const reason = expect_event.slice(start, end);
+    if (/^[^\p{Cc}\p{Cs}\p{Zl}\p{Zp}]{1,120}$/u.test(reason)) wait.expect_event = reason;
   }
-  return { kind: "wait_event", timeout_secs: raw };
+  if (typeof timeout_secs === "number" && Number.isInteger(timeout_secs) && timeout_secs >= 1 && timeout_secs <= WAIT_EVENT_MAX_TIMEOUT_SECS) {
+    wait.timeout_secs = timeout_secs;
+  }
+  return wait;
 }
 
 /** Exact whole-second durations: `Nmin` for whole minutes, `Ns` under a

@@ -868,6 +868,7 @@ export const en: Strings = {
     inspectRuntimeSettings: "Inspect runtime settings",
     inspectCurrentDirectory: "Inspect current directory",
     changeDirectoryTo: "Change directory to",
+    waitEventLimit: "Timeout: {timeout}",
     waitEventAction: "Waiting for work updates",
     waitEventTimeout: "Waiting for work updates (timeout: {timeout})",
     readLines: "lines {start}–{end}",

@@ -2154,6 +2154,40 @@ pub enum WaitEventContext<'a> {
 #[derive(Debug, Clone)]
 pub struct WaitEventRequest {
     pub timeout: Duration,
+    /// What the model said it is waiting for, in the user's words: one
+    /// plain-language line the interface shows while the turn waits. It
+    /// never selects or filters events — a wake is whatever wakes the turn.
+    pub expect_event: String,
+}
+
+/// The longest `expect_event` line a wait may carry; the tool documents the
+/// same bound. Counted in Unicode characters after trimming.
+pub const WAIT_EVENT_EXPECT_MAX_CHARS: usize = 120;
+
+/// Validate the awaited-event sentence: a single line, 1..=120 Unicode
+/// characters once trimmed, without control characters. Returns the trimmed
+/// line, or the reason it is refused.
+pub fn validated_expect_event(raw: Option<&str>) -> Result<String, &'static str> {
+    let Some(raw) = raw else {
+        return Err("expect_event is required: one short sentence saying what is being waited for");
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("expect_event must not be blank");
+    }
+    let chars = trimmed.chars().count();
+    if chars > WAIT_EVENT_EXPECT_MAX_CHARS {
+        return Err("expect_event must be at most 120 characters");
+    }
+    // A line break inside the sentence makes it two lines; every other
+    // control character has no place in text meant for people to read.
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+    {
+        return Err("expect_event must be a single line without control characters");
+    }
+    Ok(trimmed.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

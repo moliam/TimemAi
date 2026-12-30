@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { builtInToolBanner, formatWaitTimeout, isMemorySearch, mailboxPresentation, memoPresentation, memorySearchPresentation, readFilePresentation, runBashEditPresentation, selfToolPresentation, timerPresentation, timerDelayParts, formatTimerAt, waitEventPresentation,  } from "../src/tool_presentation";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, readFileRangeLabel, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerToolIcon, TimerInvocation, WaitEventIcon, WaitEventInvocation } from "../src/tool_invocation";
-import { activityFromTopic, toolActivityDisplayName } from "../src/view_model";
+import { computeStreamRetention } from "../src/activity_groups";
+import { activityFromTopic, coalesceActionLifecycle, turnsFromHistoryRecords, toolActivityDisplayName } from "../src/view_model";
 import type { CoreTopicEvent } from "../src/protocol";
 import { getLocale, setLocale, t } from "../src/i18n";
 import { ToolBanner, ToolBannerDetails } from "../src/tool_banner";
@@ -482,6 +483,37 @@ describe("readable timer lifecycle presentation", () => {
 });
 
 describe("readable wait_event presentation", () => {
+  it("validates Unicode scalars after trimming, independently of the timeout", () => {
+    const parse = (expect_event: unknown) => waitEventPresentation("wait_event", { expect_event, timeout_secs: 65 });
+    for (const value of [false, 5, {}, [], null, "", " \u3000", "a\nb", "a\rb", "a\tb", "a\0b", "a\u0085b", "a\u2028b", "a\u2029b", "\ud800", "🌱".repeat(121)]) {
+      expect(parse(value)).toEqual({ kind: "wait_event", timeout_secs: 65 });
+    }
+    for (const reason of ["等", "🌱".repeat(120), "正在等图片上传完成"]) {
+      expect(parse(`\t${reason}\u3000\n`)).toEqual({ kind: "wait_event", expect_event: reason, timeout_secs: 65 });
+    }
+    expect(waitEventPresentation("wait_event", { expect_event: "等回信", timeout_secs: 1801 })).toEqual({ kind: "wait_event", expect_event: "等回信" });
+  });
+
+  it("preserves one plain sentence through history, lifecycle and stream retention", () => {
+    const reason = "等 <img src=x> & **回信**";
+    const [turn] = turnsFromHistoryRecords(["start", "finish"].map((event, i) => ({
+      type: "event" as const, role: "system", source: "core_topic", turn_id: "t", kind: "action", content: "unused", created_at_ms: i + 1,
+      payload: { session_id: "s", topic: { name: "core.action" }, payload: {
+        event, action_id: "a", action: "wait_event", status: i ? "completed" : "running", input: { expect_event: reason, timeout_secs: 65 },
+      } },
+    })));
+    const events = coalesceActionLifecycle(turn.events);
+    expect(events).toHaveLength(1);
+    const activity = activityFromTopic(events[0].payload as unknown as CoreTopicEvent)!;
+    expect(activity.tool_status).toBe("completed");
+    expect(activity.detail).toContain("expect_event=");
+    const [retained] = computeStreamRetention([activity]).retained;
+    const html = renderToStaticMarkup(<WaitEventInvocation wait={retained.wait_event!} />);
+    expect(html).toContain("等 &lt;img src=x&gt; &amp; **回信**");
+    expect(html).toContain("1min 5s");
+    expect(html).not.toContain(t("tools.waitEventAction"));
+  });
+
   it("states the action and the exact timeout from the typed input", () => {
     const previous = getLocale();
     const wait = waitEventPresentation("wait_event", { timeout_secs: 600 })!;

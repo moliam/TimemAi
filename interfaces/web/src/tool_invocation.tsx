@@ -1,3 +1,4 @@
+import { isToolActivityFailed, isToolActivityRunning } from "./tool_status";
 import { DatabaseSearch } from "./database_search_icon";
 import { CalendarClock, createLucideIcon, Database, Eye, Hourglass, Mail, PenLine } from "lucide-react";
 import { t } from "./i18n";
@@ -96,15 +97,32 @@ export function TimerToolIcon() {
   return <span className="timer-tool-icon" title="timer"><CalendarClock size={14} aria-hidden="true" /><span className="sr-only">timer</span></span>;
 }
 
-export function WaitEventIcon() {
-  const label = t("tools.waitEventAction");
-  return <span className="wait-event-tool-icon" title={label}><Hourglass size={14} aria-hidden="true" /><span className="sr-only">{label}</span></span>;
+export function WaitEventIcon({ decorative = false }: { decorative?: boolean }) {
+  const label = decorative ? undefined : t("tools.waitEventAction");
+  return <span className="wait-event-tool-icon" title={label} aria-hidden={decorative || undefined}>
+    <Hourglass size={14} aria-hidden="true" />{label && <span className="sr-only">{label}</span>}
+  </span>;
 }
 
-// The header names the action and states the actual timeout from the typed
-// input; a missing or malformed timeout shows the action without a duration.
-// The raw `wait_event` / `timeout_secs=…` text stays in the diagnostic details.
+function waitLimit(wait: WaitEventPresentation) {
+  return wait.timeout_secs === undefined ? undefined : t("tools.waitEventLimit", { timeout: formatWaitTimeout(wait.timeout_secs) });
+}
+
+// The disclosure's aria-label replaces the visible children in the accessible name.
+export function waitDisclosureLabel(wait: WaitEventPresentation | undefined, status: string, action: string) {
+  if (!wait?.expect_event) return action;
+  const state = status === "completed" ? t("tools.done") : status === "timeout" ? t("tools.statusTimeout")
+    : isToolActivityRunning(status) ? t("tools.running") : isToolActivityFailed(status) ? t("tools.failed") : undefined;
+  return [wait.expect_event, state, waitLimit(wait), action].filter(Boolean).join(" · ");
+}
+
 export function WaitEventInvocation({ wait }: { wait: WaitEventPresentation }) {
+  if (wait.expect_event) {
+    const limit = waitLimit(wait);
+    return <span className="wait-event-tool-preview wait-event-reason">
+      <bdi>{wait.expect_event}</bdi>{limit && <> <span className="wait-event-limit">{limit}</span></>}
+    </span>;
+  }
   const text = wait.timeout_secs === undefined
     ? t("tools.waitEventAction")
     : t("tools.waitEventTimeout", { timeout: formatWaitTimeout(wait.timeout_secs) });

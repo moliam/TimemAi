@@ -146,7 +146,7 @@ function makePeer(socket, onJson) {
       if (opcode === 0x1) onJson(JSON.parse(payload.toString("utf8")));
     }
   });
-  return { send: (event) => socket.write(encodeFrame(event)) };
+  return { send: (event) => socket.write(encodeFrame(event)), disconnect: () => socket.destroy() };
 }
 
 async function startHost() {
@@ -258,6 +258,7 @@ async function startHost() {
       for (const peer of peers) peer.send(envelope);
     },
     getSession() { return authoritativeSession; },
+    disconnect() { for (const peer of peers) peer.disconnect(); },
     getConnectionCount() { return connectionCount; },
     setSession(session) { authoritativeSession = session; },
     close() { return new Promise((resolve) => server.close(resolve)); },
@@ -607,6 +608,60 @@ async function main() {
    assert(await browser.evaluate(`/${'timeout_secs=600'}/.test(${waitDetail})`),'expanded details keep timeout_secs=600 '+locale);
    assert(await browser.evaluate(`!/${'timeout_secs'}/.test((${firstWait}).innerText)`),'collapsed header never shows timeout_secs '+locale);
   }
+  // Both the expanded work frame and retained stream use StreamToolRow.
+  const longReason='正在等'+ '图'.repeat(113) + '上传完成';
+  const reasons=['正在等图片上传完成','Waiting for <img> & details',longReason];
+  const states=['completed','failed','running'];
+  host.setSession(makeSession({turns:[{...turn('turn-1'),events:reasons.map((reason,i)=>
+   waitTool('reason-'+i,{expect_event:' '+reason+' ',timeout_secs:65},{status:states[i],event:i===2?'start':'finish',...(i===2?{}:{elapsed_ms:1234})}))}]}));
+  for(const stream of [false,true]) {
+   const locale=stream?'en':'zh';
+   await browser.evaluate(`localStorage.setItem('timem-web-locale-v1','${locale}'); localStorage.setItem('timem-web-stream-ui-mode-v1','${stream}')`);
+   await browser.call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:stream?'reduce':'no-preference'}]});
+   await browser.call('Page.reload');
+   await waitFor(()=>browser.evaluate(`document.querySelectorAll('.wait-event-reason').length===3`),'wait reasons restored '+locale);
+   await browser.evaluate(`document.querySelector('.stream-tool-run-toggle[aria-expanded=false]')?.click()`);
+   await waitFor(()=>browser.evaluate(`[...document.querySelectorAll('.wait-event-reason')].every(p=>p.getBoundingClientRect().height>0)`),'reasons visible');
+   for(const width of [1280,320]) {
+    await browser.call('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:width===320});
+    for(const theme of ['dark','light']) {
+     await browser.evaluate(`document.documentElement.dataset.theme='${theme}'`);
+     const info=await browser.evaluate(`Array.from(document.querySelectorAll('.wait-event-reason'),p=>{
+       const row=p.closest('.stream-tool-head'), r=row.getBoundingClientRect(), box=p.getBoundingClientRect();
+       const limit=p.querySelector('.wait-event-limit'), reason=p.querySelector('bdi');
+       const rects=Array.from(reason.getClientRects()).concat(limit.getBoundingClientRect());
+       return {reason:reason.textContent,text:row.textContent,label:row.getAttribute('aria-label'),limit:limit.textContent,
+        state:row.querySelector('.stream-tool-dot')?'running':row.querySelector('.tool-failure-icon')?'failed':'completed',
+        icon:!!row.querySelector('.wait-event-tool-icon svg'),plain:!p.querySelector('img'),framed:!!row.closest('.turn-work-panel'),
+        primary:parseFloat(getComputedStyle(p).fontSize)>parseFloat(getComputedStyle(limit).fontSize),
+        inside:box.width>0&&r.left>=-1&&r.right<=innerWidth+1&&row.scrollWidth<=row.clientWidth+1&&rects.every(t=>t.left>=box.left-1&&t.right<=box.right+1&&t.top>=r.top-1&&t.bottom<=r.bottom+1),
+        lines:reason.getClientRects().length,w:box.width,h:box.height};
+     })`);
+     console.log('WAIT',locale,width,theme,JSON.stringify(info));
+     for(const [i,reason] of reasons.entries()) {
+      const item=info.find(r=>r.reason===reason);
+      assert(item?.inside&&item.primary&&item.plain&&item.framed===!stream,'unclipped primary reason in correct layout');
+      assert(item.state===states[i]&&item.icon===(i!==1),'wait state matches Host');
+      assert(item.limit===(stream?'Timeout: 1min 5s':'超时: 1min 5s')&&item.label.includes(reason)&&item.label.includes(item.limit),'localized accessible wait');
+      assert(item.text.split(reason).length===2&&!/等待工作更新|Waiting for work updates|expect_event|timeout_secs/.test(item.text+item.label),'one reason without generic or raw duplication');
+      if(width===320&&i===2) assert(item.lines>1,'120 characters wrap');
+     }
+    }
+   }
+   const header=`document.querySelector('.wait-event-reason').closest('.stream-tool-head')`;
+   await browser.evaluate(`(${header}).focus()`);
+   for(const type of ['keyDown','keyUp']) await browser.call('Input.dispatchKeyEvent',{type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+   await waitFor(()=>browser.evaluate(`(${header}).getAttribute('aria-expanded')==='true'&&(${header}).parentElement.innerText.includes('expect_event=')&&(${header}).parentElement.innerText.includes('timeout_secs=65')`),'wait diagnostics by keyboard');
+  }
+  // A fresh hello must replace the running wait, not duplicate the old row.
+  const count=host.getConnectionCount();
+  host.setSession(makeSession({turns:[{...turn('turn-1'),events:[
+   waitTool('reason-2',{expect_event:longReason,timeout_secs:65},{status:'completed',event:'finish',elapsed_ms:1750}),
+  ]}]}));
+  host.disconnect();
+  await waitFor(()=>host.getConnectionCount()>count,'socket reconnect');
+  await waitFor(()=>browser.evaluate(`document.querySelectorAll('.wait-event-reason').length===1 && document.querySelector('.wait-event-reason bdi')?.textContent===${JSON.stringify(longReason)} && !document.querySelector('.stream-tool-dot')`),'restored settled reason');
+  console.log('PASS wait reasons: frame + retained, 120 scalars, keyboard diagnostics, reduced motion, socket reconnect');
   console.log('PASS tool presentation: ordinary/stream elapsed alignment, no trailing eyes, copy/reopen results, Eye self_tool, single CircleX failure icon, inline memo/search, single palette, size on disclosure, semantic summaries, standalone user-readable timer lifecycle rows, pointer/keyboard, light/dark, 390px, wait_event human header with exact timeout (zh/en, 1280/320, light/dark, raw args only in details)');
  } finally {await browser.close();await host.close();}
 }

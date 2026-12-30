@@ -641,7 +641,13 @@ than exposing internal codes or paths.
 Built-in tool activity rows may derive visual summaries only from structured
 Host `core.action.input`: `src/tool_presentation.ts` validates known shapes and
 falls back to the generic redacted argument string for malformed, unknown or
-third-party inputs. `readfile` uses `SquareText` with path and selector-aware
+third-party inputs. For `wait_event` only, the structured redacted `expect_event`
+sentence (trimmed, 1–120 Unicode scalars, single line without controls) takes
+priority over the generic action. Ordinary, retained and restored rows share
+that plain-text summary and an independently checked 1–1800s timeout. Invalid
+or missing reasons use the localized action, never inferred from output or
+history text. The existing status, timing and diagnostic disclosure remain.
+`readfile` uses `SquareText` with path and selector-aware
 line/byte/match summaries; historical `max_bytes` is validated only as a legacy
 input field and omitted from the primary summary while remaining in expanded
 redacted details. `memmgr` search/SQL uses `DatabaseSearch`, while its

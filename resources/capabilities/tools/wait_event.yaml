@@ -7,14 +7,20 @@ description: |
   Wait inside the current turn for the next event instead of ending the turn.
   Events include mail, user/external text input , managed background job upate.
   !! Use only when you can identify the event you expect.
+  expect_event: one short sentence in plain, nontechnical wording (no tool
+  names, IDs, codes or other technical terms), written in the user's language,
+  saying what is being waited for (for example "Waiting for the reviewer's
+  reply by mail"). It is shown to the user while the turn waits, in every
+  interface including native tool calls. Name the event, not the tool.
 input_schema: |
   {
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "timeout_secs": {"type":"integer","minimum":1,"maximum":1800,"description":"How long to wait, in seconds."}
+      "timeout_secs": {"type":"integer","minimum":1,"maximum":1800,"description":"How long to wait, in seconds."},
+      "expect_event": {"type":"string","minLength":1,"maxLength":120,"description":"One short sentence in plain, nontechnical wording, in the user's language, saying what event is being waited for. Shown to the user while waiting (native calls included). Single line, 1-120 characters."}
     },
-    "required": ["timeout_secs"]
+    "required": ["timeout_secs", "expect_event"]
   }
 example_json: |
-  {"wait_event":{"timeout_secs":600}}
+  {"wait_event":{"timeout_secs":600,"expect_event":"Waiting for the reviewer's reply by mail"}}

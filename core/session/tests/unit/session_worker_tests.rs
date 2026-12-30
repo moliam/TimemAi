@@ -797,7 +797,7 @@ impl ModelClient for BackgroundWaitThenCaptureModel {
             .to_string(),
             2 => serde_json::json!({
                 "status": "working",
-                "working_still_action": [{"wait_event": {"timeout_secs": 5}}]
+                "working_still_action": [{"wait_event": {"timeout_secs": 5, "expect_event": "Waiting for the test's wake"}}]
             })
             .to_string(),
             _ => {
@@ -1137,7 +1137,7 @@ impl ModelClient for WaitThenCaptureModel {
         let content = match self.calls {
             1 => serde_json::json!({
                 "status": "working",
-                "working_still_action": [{"wait_event": {"timeout_secs": 2}}]
+                "working_still_action": [{"wait_event": {"timeout_secs": 2, "expect_event": "Waiting for the test's wake"}}]
             })
             .to_string(),
             _ => {
@@ -1278,7 +1278,7 @@ impl ModelClient for QueueDuringGenerationModel {
                 }
                 serde_json::json!({
                     "status": "working",
-                    "working_still_action": [{"wait_event": {"timeout_secs": 3}}]
+                    "working_still_action": [{"wait_event": {"timeout_secs": 3, "expect_event": "Waiting for the test's wake"}}]
                 })
                 .to_string()
             }
@@ -1435,7 +1435,7 @@ impl ModelClient for EntryContextWaitModel {
             });
         }
         let content = if self.call <= 2 {
-            r#"{"status":"working","working_still_action":[{"wait_event":{"timeout_secs":1}}]}"#
+            r#"{"status":"working","working_still_action":[{"wait_event":{"timeout_secs":1,"expect_event":"Waiting for the scripted wake"}}]}"#
         } else {
             r#"{"status":"ALL_FINISHED","final_answer":"ENTRY_CONTEXT_DONE"}"#
         };
@@ -2789,6 +2789,7 @@ fn wait_event_ui_fixture_with_events() -> (
 fn wait_request(secs: u64) -> agent_core::WaitEventRequest {
     agent_core::WaitEventRequest {
         timeout: Duration::from_secs(secs),
+        expect_event: "Waiting for the test's wake".into(),
     }
 }
 
@@ -3372,7 +3373,7 @@ impl ModelClient for ContextWaitCaptureModel {
         let content = match self.calls {
             1 => serde_json::json!({
                 "status": "working",
-                "working_still_action": [{"wait_event": {"timeout_secs": self.wait_secs}}]
+                "working_still_action": [{"wait_event": {"timeout_secs": self.wait_secs, "expect_event": "Waiting for the test's wake"}}]
             })
             .to_string(),
             _ => {
@@ -8730,7 +8731,7 @@ impl ModelClient for ExternalAttachmentCaptureModel {
         Ok(LlmResponse {
             tool_calls: Vec::new(),
             content: if self.wait_on_first_call && call_no == 1 {
-                r#"{"status":"working","working_still_action":[{"wait_event":{"timeout_secs":5}}]}"#
+                r#"{"status":"working","working_still_action":[{"wait_event":{"timeout_secs":5,"expect_event":"Waiting for the scripted wake"}}]}"#
                     .into()
             } else {
                 r#"{"status":"ALL_FINISHED","final_answer":"EXTERNAL_IMAGES_OK"}"#.into()

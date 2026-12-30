@@ -7070,6 +7070,13 @@ body.workspace-modal-open .app-shell { user-select: none; }
 /* Structured readfile previews share one compact presentation in both modes. */
 .file-tool-icon, .bash-edit-icon, .memory-search-icon, .memory-tool-icon, .self-tool-icon, .tool-failure-icon, .timer-tool-icon, .wait-event-tool-icon { display: inline-flex; align-items: center; vertical-align: middle; }
 .timer-tool-icon { color: #8bc8ba; }
+/* A waiting reason is a sentence, not a truncated command. Let the compact
+   limit travel as a unit to the next line, outside the elapsed-time slot. */
+.wait-event-reason { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; font: 500 13px/19px system-ui, sans-serif; color: #e1ebf0; }
+.wait-event-limit { display: inline-block; max-width: 100%; margin-inline-start: 3px; font-size: 11.5px; font-weight: 400; font-variant-numeric: tabular-nums; color: #a5b7c2; }
+:root[data-theme="light"] .wait-event-reason { color: #24333a; }
+:root[data-theme="light"] .wait-event-limit { color: #536570; }
+.stream-tool-head:has(> .wait-event-reason) > b { flex: none; }
 .wait-event-tool-icon { color: #9aa7b8; }
 /* Mailbox tool invocations keep the human-readable action on the head line
    and the mail body on its own lighter line, mirroring system bubbles. */

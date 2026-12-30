@@ -1,3 +1,4 @@
+use crate::host::validated_expect_event;
 use crate::response_protocol::ParsedAction;
 use crate::timer_shared::failed;
 use crate::{
@@ -27,13 +28,27 @@ pub(crate) fn execute_action(
             )
         }
     };
+    // What is awaited, validated by the runtime before any wait: the model
+    // states it in the user's language and the interface shows it as is.
+    let expect_event = match validated_expect_event(
+        action
+            .raw_input
+            .get("expect_event")
+            .and_then(serde_json::Value::as_str),
+    ) {
+        Ok(expect_event) => expect_event,
+        Err(reason) => return failed("wait_event", reason),
+    };
     let session_id = core.current_session_id();
     let pending_job = || {
         core.shell_jobs
             .has_pending_completion_for_session(&session_id)
     };
     match runtime.wait_for_wake(
-        WaitEventRequest { timeout: Duration::from_secs(timeout_secs) },
+        WaitEventRequest {
+            timeout: Duration::from_secs(timeout_secs),
+            expect_event,
+        },
         &pending_job,
         &|pending| core.wait_context_changes_prompt(pending),
     ) {

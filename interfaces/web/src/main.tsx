@@ -11,7 +11,7 @@ import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
 import { ChoiceCard, ChoiceReceiptContext, ChoiceReplyReceipt, choiceCommandRef, choiceSettledForEntry, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
-import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon, WaitEventIcon, WaitEventInvocation } from "./tool_invocation";
+import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon, WaitEventIcon, WaitEventInvocation, waitDisclosureLabel } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
@@ -16701,7 +16701,7 @@ function ToolActivityIcon({
     );
   if (activity.run_bash_edit) return <RunBashEditIcon />;
   if (activity.timer) return <TimerToolIcon />;
-  if (activity.wait_event) return <WaitEventIcon />;
+  if (activity.wait_event) return <WaitEventIcon decorative={!!activity.wait_event.expect_event} />;
   if (activity.mailbox) return <MailboxIcon />;
   if (activity.readfile) return <ReadFileIcon />;
   if (activity.memory_search) return <MemorySearchIcon />;
@@ -16818,7 +16818,7 @@ const StreamToolRow = memo(function StreamToolRow({ activity, absorbed, previewL
       <div className={`stream-tool-head${hasExpandableDetail ? " stream-tool-toggle" : ""}`}
         role={hasExpandableDetail ? "button" : undefined} tabIndex={hasExpandableDetail ? 0 : undefined}
         aria-expanded={hasExpandableDetail ? outputOpen : undefined}
-        aria-label={hasExpandableDetail ? (outputOpen && !editsAutoOpen ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
+        aria-label={hasExpandableDetail ? waitDisclosureLabel(activity.wait_event, status, outputOpen && !editsAutoOpen ? t("tools.collapseOutput") : t("tools.expandOutput")) : undefined}
         onPointerDown={hasExpandableDetail ? trackSelectionGesture : undefined}
         onClick={hasExpandableDetail ? event => toggle(event) : undefined}
         onKeyDown={hasExpandableDetail ? event => {
@@ -18818,10 +18818,10 @@ function ToolActivity({ activity }: { activity: Activity }) {
     running && activity.execution_started && waitBudgetMs !== undefined
       ? Math.max(0, waitBudgetMs - liveElapsedMs)
       : undefined;
-  const summaryLabel = t("tools.detailSummary", {
-    action: open && !editsAutoOpen ? t("tools.detailCollapse") : t("tools.detailExpand"),
-    name: toolName,
-  });
+  const disclosure = open && !editsAutoOpen ? t("tools.detailCollapse") : t("tools.detailExpand");
+  const summaryLabel = activity.wait_event?.expect_event
+    ? waitDisclosureLabel(activity.wait_event, status, disclosure)
+    : t("tools.detailSummary", { action: disclosure, name: toolName });
   const summaryContent = (
     <>
       {running && (
