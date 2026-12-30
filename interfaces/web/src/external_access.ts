@@ -2,14 +2,22 @@
 // resolution and probe-result rules are unit-tested without a DOM.
 import type { StringKey } from "./i18n";
 export type ExternalAccessProfile = { name: string; app_id: string; user_name?: string; ready: boolean; token_status?: string | null };
-/** Who a Feishu binding accepts requests from. `private_only` is the existing
- * behaviour and the default; `private_and_group` adds exactly one group the
- * user confirmed, by the Host-verified stable chat ID. The group name is
- * display metadata the Host resolved for that ID; the browser never supplies
- * it and never uses it as identity. */
+/** The Host projects display names separately from the approved ID set. */
+export type FeishuScopeWire =
+  | { mode: "private_only" }
+  | { mode: "private_and_group"; chat_id: string }
+  | { mode: "private_and_groups"; chat_ids: string[] };
 export type FeishuScope =
   | { mode: "private_only" }
-  | { mode: "private_and_group"; chat_id: string; group_name?: string | null };
+  | { mode: "private_and_group"; chat_id: string; group_name?: string | null }
+  | { mode: "private_and_groups"; chat_ids: string[]; group_names?: Record<string, string> | null };
+export const FEISHU_GROUP_LIMIT = 200;
+export const FEISHU_GROUP_PAGE_LIMIT = 20;
+export const FEISHU_GROUP_SCAN_PAGE_LIMIT = 20;
+export const FEISHU_GROUP_SCAN_MS = 45_000;
+export function validFeishuGroupId(id: unknown): id is string {
+  return typeof id === "string" && /^oc_[A-Za-z0-9_-]{1,128}$/.test(id) && id.trim() === id;
+}
 /** One saved binding as the Host projects it: `running` is the gateway child, `error` a machine code. */
 export type ExternalAccessBinding = { profile: string; app_id?: string | null; running: boolean; error?: string | null; scope?: FeishuScope | null };
 /** The draft: the complete ordered list of profile names to save (empty = none). */
@@ -18,7 +26,7 @@ export type ExternalAccessSettings = { general_enabled: boolean | null; feishu_p
  * `confirm_group` is the user's explicit in-panel confirmation of the group
  * audience; the Host refuses a broadening without it (422). The wire shape
  * carries only mode/chat_id, never the display name. */
-export type FeishuScopeChange = { profile: string; scope: FeishuScope; confirm_group?: true };
+export type FeishuScopeChange = { profile: string; scope: FeishuScopeWire; confirm_group?: true };
 export type ExternalAccessProjection = {
   api_available: boolean;
   api_path?: string | null;
@@ -36,21 +44,44 @@ export type ExternalAccessProjection = {
    * ship together). Absent on an older Host: the client then shows no scope
    * control and never sends `feishu_scopes`. */
   feishu_scopes_supported?: boolean;
+  feishu_multi_group_supported?: boolean;
   profiles: ExternalAccessProfile[];
   mem_epoch?: number;
 };
 /** The complete saved scope list for `previous.feishu_scopes` on an explicit
  * scope edit: every saved binding, private rows included, wire shape only. */
-export function savedScopes(projection: ExternalAccessProjection): Array<{ profile: string; scope: FeishuScope }> {
+export function savedScopes(projection: ExternalAccessProjection): Array<{ profile: string; scope: FeishuScopeWire }> {
   return projectedBindings(projection).map(binding => ({ profile: binding.profile, scope: wireScope(bindingScope(binding)) }));
 }
-/** The scope as the wire compares it: mode and chat ID only, never the name. */
-export function wireScope(scope: FeishuScope): FeishuScope {
-  return scope.mode === "private_and_group" ? { mode: scope.mode, chat_id: scope.chat_id } : { mode: "private_only" };
+export function scopeIds(scope?: FeishuScope | null): string[] {
+  if (scope?.mode === "private_and_group") return [scope.chat_id];
+  if (scope?.mode === "private_and_groups") return [...scope.chat_ids].sort();
+  return [];
+}
+export function scopeGroupName(scope: FeishuScope, id: string): string | undefined {
+  if (scope.mode === "private_and_group" && id === scope.chat_id) return scope.group_name || undefined;
+  if (scope.mode === "private_and_groups" && Object.hasOwn(scope.group_names ?? {}, id)) return scope.group_names?.[id] || undefined;
+  return undefined;
+}
+/** The ID-set encoding is canonical (ASCII sort), and never carries names. */
+export function wireScope(scope: FeishuScope): FeishuScopeWire {
+  if (scope.mode === "private_and_group") return { mode: scope.mode, chat_id: scope.chat_id };
+  if (scope.mode === "private_and_groups") return { mode: scope.mode, chat_ids: scopeIds(scope) };
+  return { mode: "private_only" };
+}
+export function scopeFromSelection(groups: ReadonlyMap<string, string>): FeishuScope {
+  const ids = [...groups.keys()].sort();
+  if (ids.length === 0) return { mode: "private_only" };
+  if (ids.length === 1) return { mode: "private_and_group", chat_id: ids[0], group_name: groups.get(ids[0]) };
+  return { mode: "private_and_groups", chat_ids: ids, group_names: Object.fromEntries(groups) };
 }
 export function sameScope(a: FeishuScope | null | undefined, b: FeishuScope | null | undefined): boolean {
-  const x = a ? wireScope(a) : { mode: "private_only" as const }, y = b ? wireScope(b) : { mode: "private_only" as const };
-  return x.mode === "private_only" && y.mode === "private_only" || (x.mode === "private_and_group" && y.mode === "private_and_group" && x.chat_id === y.chat_id);
+  const x = scopeIds(a), y = scopeIds(b);
+  return x.length === y.length && x.every((id, index) => id === y[index]);
+}
+export function addsScopeIds(next: FeishuScope, saved?: FeishuScope): boolean {
+  const old = new Set(scopeIds(saved));
+  return scopeIds(next).some(id => !old.has(id));
 }
 /** The binding's scope; a binding without one (older Host) is private only. */
 export function bindingScope(binding: ExternalAccessBinding): FeishuScope {
@@ -60,7 +91,7 @@ export function bindingScope(binding: ExternalAccessBinding): FeishuScope {
 export type FeishuGroup = { chat_id: string; name: string };
 export type FeishuGroupPage = { groups: FeishuGroup[]; next_page_token?: string | null };
 /** A group listing failure as a machine code; the message key is chosen here. */
-export type FeishuGroupListFailure = "feishu_profile_not_authenticated" | "feishu_bot_not_in_group" | "feishu_group_list_unavailable" | "feishu_cli_unavailable" | "feishu_profile_mismatch" | "feishu_group_invalid" | "network" | "http";
+export type FeishuGroupListFailure = "feishu_profile_not_authenticated" | "feishu_bot_not_in_group" | "feishu_group_list_unavailable" | "feishu_cli_unavailable" | "feishu_profile_mismatch" | "feishu_group_invalid" | "external_access_busy" | "network" | "http" | "malformed";
 export type ExternalAccessError = { error: string };
 
 /** The binding list of a projection, also on an older Host that only sends the single fields. */
@@ -184,11 +215,11 @@ export function notReadyMessageKey(profile: ExternalAccessProfile): StringKey {
  * when nothing came back. The message key carries the recovery step. */
 export type FeishuGroupListResult = { status: "ok"; page: FeishuGroupPage } | { status: "failed"; code: FeishuGroupListFailure };
 
-export async function listFeishuGroups(sessionId: string, profile: string, pageToken?: string | null): Promise<FeishuGroupListResult> {
+export async function listFeishuGroups(sessionId: string, profile: string, pageToken: string | null, signal: AbortSignal): Promise<FeishuGroupListResult> {
   let response: Response;
   try {
     response = await fetch(`/api/external-access/${encodeURIComponent(sessionId)}/feishu/groups`, {
-      method: "POST", cache: "no-store", mode: "same-origin", redirect: "error", signal: AbortSignal.timeout(20000),
+      method: "POST", cache: "no-store", mode: "same-origin", redirect: "error", signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(pageToken ? { profile, page_token: pageToken } : { profile }),
     });
@@ -199,12 +230,22 @@ export async function listFeishuGroups(sessionId: string, profile: string, pageT
     const code = body.error;
     return { status: "failed", code: isGroupListFailure(code) ? code : "http" };
   }
-  // Only well-formed entries with a stable ID are shown; the UI never
-  // reconstructs a group from a name.
-  const groups = (Array.isArray(body.groups) ? body.groups : []).filter((g): g is FeishuGroup => !!g && typeof g.chat_id === "string" && g.chat_id.length > 0 && typeof g.name === "string");
-  return { status: "ok", page: { groups, next_page_token: typeof body.next_page_token === "string" && body.next_page_token ? body.next_page_token : null } };
+  const page = readFeishuGroupPage(body);
+  return page ? { status: "ok", page } : { status: "failed", code: "malformed" };
 }
-const GROUP_LIST_FAILURES: readonly FeishuGroupListFailure[] = ["feishu_profile_not_authenticated", "feishu_profile_mismatch", "feishu_cli_unavailable", "feishu_group_list_unavailable", "feishu_bot_not_in_group", "feishu_group_invalid"];
+/** Never treat syntax errors or discarded rows as the end of a complete list. */
+export function readFeishuGroupPage(body: unknown): FeishuGroupPage | null {
+  if (!body || typeof body !== "object" || !("groups" in body) || !Array.isArray(body.groups) || body.groups.length > FEISHU_GROUP_PAGE_LIMIT) return null;
+  const ids = new Set<string>();
+  for (const group of body.groups) {
+    if (!group || !validFeishuGroupId(group.chat_id) || typeof group.name !== "string" || ids.has(group.chat_id)) return null;
+    ids.add(group.chat_id);
+  }
+  const next = "next_page_token" in body ? body.next_page_token : null;
+  if (next != null && (typeof next !== "string" || next.length > 1024 || !/^[!-~]+$/.test(next) || next.trim() !== next)) return null;
+  return { groups: body.groups, next_page_token: next ?? null };
+}
+const GROUP_LIST_FAILURES: readonly FeishuGroupListFailure[] = ["feishu_profile_not_authenticated", "feishu_profile_mismatch", "feishu_cli_unavailable", "feishu_group_list_unavailable", "feishu_bot_not_in_group", "feishu_group_invalid", "external_access_busy"];
 export function isGroupListFailure(code: unknown): code is FeishuGroupListFailure {
   return typeof code === "string" && (GROUP_LIST_FAILURES as readonly string[]).includes(code);
 }
@@ -217,12 +258,18 @@ export function groupListMessageKey(code: FeishuGroupListFailure): StringKey {
     case "feishu_group_list_unavailable": return "externalAccess.feishuGroupListUnavailable";
     case "feishu_bot_not_in_group": return "externalAccess.feishuGroupBotNotInGroup";
     case "feishu_group_invalid": return "externalAccess.feishuGroupInvalid";
+    case "external_access_busy": return "externalAccess.feishuGroupBusy";
+    case "malformed": return "externalAccess.feishuGroupScanIncomplete";
     default: return "externalAccess.feishuGroupListFailed";
   }
 }
 /** The save-time scope errors: the Host refused the group, not the draft. */
 export function groupSaveMessageKey(code: string | undefined): StringKey | null {
   switch (code) {
+    case "feishu_group_limit": return "externalAccess.feishuGroupLimit";
+    case "feishu_bindings_limit": return "externalAccess.feishuGroupSettingsLimit";
+    case "external_access_busy": return "externalAccess.feishuGroupBusy";
+    case "feishu_cli_unavailable": return "externalAccess.feishuProbeCliUnavailable";
     case "feishu_group_confirm_required": return "externalAccess.feishuGroupConfirmRequired";
     case "feishu_bot_not_in_group": return "externalAccess.feishuGroupBotNotInGroup";
     case "feishu_group_invalid": return "externalAccess.feishuGroupInvalid";
@@ -237,35 +284,34 @@ export function groupSaveMessageKey(code: string | undefined): StringKey | null 
  * for. Kept separate from the profile list so an unchanged scope is simply
  * absent and the Host preserves the saved authority. */
 export type ScopeDrafts = Record<string, { scope: FeishuScope; confirmed: boolean }>;
-/** Scope changes to send: only profiles whose requested scope differs from
- * the saved one AND that the draft still retains (`retained` = the profile
- * list of the current settings draft; a binding the user unticked cannot
- * carry a scope edit). A group broadening or change needs a real selected
- * chat and the user's confirmation; narrowing to private only never needs
- * one. Returns `blocked` when a retained change lacks either, so the UI
- * keeps Save disabled; nothing invalid is ever emitted. */
+/** Only retained, changed bindings take part. A narrowing never needs discovery
+ * or consent; only the addition of at least one ID needs confirmation. */
 export function scopeChanges(drafts: ScopeDrafts, projection: ExternalAccessProjection, retained?: readonly string[]): { changes: FeishuScopeChange[]; blocked: boolean } {
   const saved = new Map(projectedBindings(projection).map(binding => [binding.profile, bindingScope(binding)]));
   const changes: FeishuScopeChange[] = [];
   let blocked = false;
   for (const [profile, { scope, confirmed }] of Object.entries(drafts)) {
     if (retained && !retained.includes(profile)) continue;
-    if (sameScope(scope, saved.get(profile))) continue;
-    if (scope.mode === "private_only") { changes.push({ profile, scope: wireScope(scope) }); continue; }
-    if (!groupSelected(scope) || !confirmed) { blocked = true; continue; }
-    changes.push({ profile, scope: wireScope(scope), confirm_group: true });
+    const old = saved.get(profile);
+    const ids = scopeIds(scope);
+    const valid = scope.mode === "private_only" || (ids.length >= (scope.mode === "private_and_groups" ? 2 : 1) && ids.length <= FEISHU_GROUP_LIMIT && ids.every(validFeishuGroupId) && new Set(ids).size === ids.length);
+    if (!valid) { blocked = true; continue; }
+    if (sameScope(scope, old)) continue;
+    const adding = addsScopeIds(scope, old);
+    if (adding && !confirmed) { blocked = true; continue; }
+    changes.push({ profile, scope: wireScope(scope), ...(adding ? { confirm_group: true as const } : {}) });
   }
   return { changes, blocked };
 }
-/** A group scope names a real chat: a non-empty chat_id made of visible
- * characters. The name is display metadata and never makes a scope valid. */
-export function groupSelected(scope: FeishuScope): boolean {
-  return scope.mode === "private_and_group" && typeof scope.chat_id === "string" && scope.chat_id.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(scope.chat_id);
-}
 
-/** Whether the draft asks for any group scope at all (to show the risk block). */
-export function draftHasGroup(drafts: ScopeDrafts): boolean {
-  return Object.values(drafts).some(({ scope }) => scope.mode === "private_and_group");
+/** All is evaluated against the complete discovered cohort, not query results.
+ * Adding that cohort keeps selected IDs the list did not return. Clearing from
+ * checked is an explicit request to clear the entire draft. */
+export function groupSelectionState(selected: ReadonlyMap<string, string>, discovered: ReadonlyMap<string, string>, complete: boolean) {
+  const matched = [...discovered.keys()].filter(id => selected.has(id)).length;
+  const all = complete && discovered.size !== 0 && matched === discovered.size;
+  const wouldSelect = selected.size + discovered.size - matched;
+  return { all, mixed: !all && selected.size > 0, canToggle: complete && discovered.size !== 0 && (all || wouldSelect <= FEISHU_GROUP_LIMIT), wouldSelect };
 }
 
 export function generalConnection(projection: ExternalAccessProjection, origin: string) {

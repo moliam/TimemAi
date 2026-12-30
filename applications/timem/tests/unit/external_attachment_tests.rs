@@ -217,6 +217,7 @@ fn files_follow_the_authority_that_admits_the_text() {
         app_id: Some("cli_a".into()),
         scope: Default::default(),
         group_name: None,
+        group_names: std::collections::BTreeMap::new(),
     };
     session.external_access =
         ExternalAccessSettings::from_feishu_bindings([saved.clone()]).unwrap();
@@ -248,6 +249,7 @@ fn files_follow_the_authority_that_admits_the_text() {
         app_id: Some("cli_other".into()),
         scope: Default::default(),
         group_name: None,
+        group_names: std::collections::BTreeMap::new(),
     }])
     .unwrap();
     assert!(

@@ -51,6 +51,8 @@ pub struct BrowserRouteHandlers<S> {
 ///
 /// `max_request_bytes` is the global hard bound. A smaller bound remains on the
 /// performance endpoint because it accepts telemetry rather than file bytes.
+/// `max_external_access_bytes` bounds the settings PUT and the recovery Start
+/// alike; group discovery and the app probe keep 4 KiB.
 pub fn build_browser_router<S>(
     state: S,
     handlers: BrowserRouteHandlers<S>,
@@ -83,11 +85,14 @@ where
                 .performance_trace
                 .layer(DefaultBodyLimit::max(max_performance_trace_bytes)),
         )
+        // A recovery Start echoes the approved scope of one binding, which
+        // may name up to 200 groups, under the same byte budget as the
+        // settings PUT; discovery and the probe stay small.
         .route(
             "/api/external-access-recovery",
             handlers
                 .external_access_recovery
-                .layer(DefaultBodyLimit::max(4096)),
+                .layer(DefaultBodyLimit::max(max_external_access_bytes)),
         )
         .route(
             "/api/external-access/:session_id",
@@ -143,7 +148,7 @@ mod tests {
     use super::*;
     use axum::{
         body::{to_bytes, Body, Bytes},
-        http::{header, Request, StatusCode},
+        http::{header, Method, Request, StatusCode},
         response::IntoResponse,
         routing::{get, post},
     };
@@ -292,61 +297,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_access_put_uses_its_own_binding_budget_bound() {
-        // The settings PUT carries `previous` and the new list, each up to the
-        // binding byte budget, so its bound is derived from that budget rather
-        // than the small fixed limit of the probe and recovery routes.
-        // The global request bound is the ceiling every route lives under;
-        // the settings route's own bound may be at most that.
-        let router = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024);
-        let ok = router
-            .clone()
-            .oneshot(
-                Request::put("/api/external-access/s1")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("x".repeat(4097)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_ne!(
-            ok.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "a multi-binding settings body above 4096 bytes is accepted"
-        );
-        let oversized = router
-            .oneshot(
-                Request::put("/api/external-access/s1")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("x".repeat(64 * 1024 + 1)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        // The route's own limit replaces the router-wide default for this
-        // route (axum keeps the innermost DefaultBodyLimit), so the value
-        // the Host passes must be bounded by itself: the caller derives it
-        // from the binding byte budget, never from an unbounded request cap.
-        let exact = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024)
-            .oneshot(
-                Request::put("/api/external-access/s1")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("x".repeat(64 * 1024)))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_ne!(
-            exact.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "a body exactly at the bound is accepted"
-        );
+    async fn external_access_settings_and_recovery_use_the_binding_budget_bound() {
+        // Both routes carry a scope that may name up to 200 groups, bounded by
+        // the Host's binding byte budget; the bridge only proves bytes: above
+        // the old 4 KiB a body reaches the handler, exactly at the budget it
+        // still does, one byte over it is refused before the handler.
+        const BUDGET: usize = 64 * 1024;
+        let router = build_browser_router((), handlers(), 2 * BUDGET, 4, 8, BUDGET);
+        for (method, path) in [
+            (Method::PUT, "/api/external-access/s1"),
+            (Method::POST, "/api/external-access-recovery"),
+        ] {
+            for (len, expected, what) in [
+                (4097, StatusCode::OK, "above the old 4 KiB limit"),
+                (BUDGET, StatusCode::OK, "exactly at the budget"),
+                (
+                    BUDGET + 1,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "one byte over the budget",
+                ),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from("x".repeat(len)))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{method} {path} with a body {what} ({len} bytes)"
+                );
+            }
+        }
+        // The small external-access routes keep their 4 KiB bound.
         for path in [
             "/api/external-access/s1/feishu/probe",
             "/api/external-access/s1/feishu/groups",
         ] {
-            let oversized = build_browser_router((), handlers(), 64 * 1024, 4, 8, 64 * 1024)
+            let oversized = router
+                .clone()
                 .oneshot(
                     Request::post(path)
                         .header(header::CONTENT_TYPE, "application/json")

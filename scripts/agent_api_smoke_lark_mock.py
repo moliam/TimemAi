@@ -158,14 +158,33 @@ if args[:2] == ["event", "consume"]:
                     sys.exit(0)
     sys.exit(0)
 groups_file = os.environ.get("LARK_MOCK_GROUP_LIST")
+# The joined-group listing of the selected bot. The driver may flip the
+# listing unavailable at any time by creating `<groups_file>.down` (read per
+# call): `im +chat-list` then fails like the real CLI (non-zero, error body),
+# while `chats get` / `is_in_chat` keep answering, so a Host that narrows
+# without the listing can, and one that adds IDs cannot.
+# Every group-related call is appended to `<replies>.groups-argv` as one JSON
+# line `{args, down}` so the driver can prove the membership proof used the
+# joined list with bounded pagination and never one probe per selected ID.
+def _group_call(kind, extra=None):
+    with open(os.environ["LARK_MOCK_REPLIES"] + ".groups-argv", "a") as log:
+        print(json.dumps({"kind": kind, "args": args, **(extra or {})}), file=log)
+def _groups_rows():
+    return json.load(open(groups_file))
 if groups_file and args[:2] == ["im", "+chat-list"]:
     # lark-cli v1.0.101: `im +chat-list --as bot --types group --page-size 20
     # --format json [--page-token=<t>]` -> data.chats[] + has_more/page_token.
-    with open(os.environ["LARK_MOCK_REPLIES"] + ".groups-argv", "a") as log:
-        print(json.dumps(args), file=log)
+    # Realistic joined pages: the list file is re-read on every call (the
+    # bot's membership is live), tokens are offsets, 20 rows per page by
+    # default, and only a `group` chat_mode is listed for `--types group`.
+    down = os.path.exists(groups_file + ".down")
+    _group_call("chat-list", {"down": down, "profile": name})
+    if down:
+        print(json.dumps({"ok": False, "error": {"code": 99991400, "msg": "list unavailable"}}))
+        sys.exit(1)
     page_size = int(args[args.index("--page-size") + 1]) if "--page-size" in args else 20
     token = next((a.split("=", 1)[1] for a in args if a.startswith("--page-token=")), None)
-    rows = json.load(open(groups_file))
+    rows = [r for r in _groups_rows() if r.get("chat_mode", "group") in ("group", "topic")]
     start = int(token) if token and token.isdigit() else 0
     page = rows[start:start + page_size]
     nxt = start + page_size
@@ -173,13 +192,15 @@ if groups_file and args[:2] == ["im", "+chat-list"]:
                                                    "has_more": nxt < len(rows), "page_token": str(nxt) if nxt < len(rows) else ""}})
     sys.exit(0)
 if groups_file and len(args) >= 3 and args[0] == "api" and args[1] == "GET" and args[2].endswith("/members/is_in_chat"):
+    _group_call("is_in_chat", {"profile": name})
     chat = args[2].split("/")[-3]
-    known = {r["chat_id"] for r in json.load(open(groups_file))}
+    known = {r["chat_id"] for r in _groups_rows()}
     emit({"ok": True, "identity": "bot", "data": {"is_in_chat": chat in known}})
     sys.exit(0)
 if groups_file and args[:3] == ["im", "chats", "get"] and "--chat-id" in args:
+    _group_call("chats-get", {"profile": name})
     chat = args[args.index("--chat-id") + 1]
-    row = next((r for r in json.load(open(groups_file)) if r["chat_id"] == chat), None)
+    row = next((r for r in _groups_rows() if r["chat_id"] == chat), None)
     if row is None:
         print(json.dumps({"ok": False, "error": {"code": 230001, "msg": "chat not found"}})); sys.exit(1)
     emit({"ok": True, "identity": "bot", "data": {"name": row["name"], "chat_mode": row.get("chat_mode", "group")}})

@@ -689,22 +689,50 @@ fn valid_profile_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// The wire shape of a saved audience: `private_only`, one group as
+/// `private_and_group{chat_id,group_name?}`, two or more as
+/// `private_and_groups{chat_ids,group_names?}`. IDs are authority and come
+/// from the saved scope; names are presentation, one per saved ID the Host
+/// verified a name for.
 fn scope_projection(binding: &FeishuBinding) -> Value {
     let mut scope = json!(binding.scope);
-    if binding.scope.group_id().is_some() {
-        if let Some(name) = &binding.group_name {
-            scope["group_name"] = json!(name);
+    match &binding.scope {
+        FeishuScope::PrivateOnly => {}
+        FeishuScope::PrivateAndGroup { chat_id } => {
+            if let Some(name) = binding.name_of(chat_id) {
+                scope["group_name"] = json!(name);
+            }
+        }
+        FeishuScope::PrivateAndGroups { chat_ids } => {
+            let names: serde_json::Map<String, Value> = chat_ids
+                .iter()
+                .filter_map(|id| binding.name_of(id).map(|name| (id.clone(), json!(name))))
+                .collect();
+            if !names.is_empty() {
+                scope["group_names"] = Value::Object(names);
+            }
         }
     }
     scope
 }
 
+/// Parse a wire scope (a client's draft, a `previous` entry, a recovery
+/// echo). Names are never read: the shape carries IDs only, and an unknown
+/// field, a duplicate or a malformed ID is refused by the type itself.
 fn projected_scope(scope: &Value) -> Option<FeishuScope> {
     match scope["mode"].as_str()? {
         "private_only" => Some(FeishuScope::PrivateOnly),
         "private_and_group" => Some(FeishuScope::PrivateAndGroup {
             chat_id: scope["chat_id"].as_str()?.to_owned(),
         }),
+        "private_and_groups" => {
+            let ids = scope["chat_ids"].as_array()?;
+            FeishuScope::from_groups(
+                ids.iter()
+                    .map(|id| id.as_str())
+                    .collect::<Option<Vec<_>>>()?,
+            )
+        }
         _ => None,
     }
 }
@@ -785,8 +813,8 @@ const UNAVAILABLE: Failure = (
 );
 const CONFLICT: Failure = (StatusCode::CONFLICT, "external_access_conflict");
 const STALE: Failure = (StatusCode::CONFLICT, "external_access_stale");
-const MAX_GROUP_VERIFICATIONS_PER_SAVE: usize = 4;
 const GROUP_INVALID: Failure = (StatusCode::UNPROCESSABLE_ENTITY, "feishu_group_invalid");
+const GROUP_LIMIT: Failure = (StatusCode::UNPROCESSABLE_ENTITY, "feishu_group_limit");
 const NOT_FOUND: Failure = (StatusCode::NOT_FOUND, "session_not_found");
 /// A frozen member (a team awaiting its mapping, an unsupported team, an
 /// archived member) keeps its saved bindings but may neither change them
@@ -930,6 +958,7 @@ fn projection(
         "feishu_running": primary.as_ref().is_some_and(|b| b["running"] == Value::Bool(true)),
         "feishu_bindings": bindings,
         "feishu_scopes_supported": true,
+        "feishu_multi_group_supported": true,
         "profiles": profiles,
         "feishu_error": primary.as_ref().and_then(|b| b["error"].as_str()),
     }))
@@ -1379,7 +1408,24 @@ fn scoped_settings(
     }
 }
 
+/// The edits of one save that add group IDs to a binding: at most this many
+/// bindings per PUT read the CLI's joined list, so one save's verification
+/// time stays bounded whatever the number of groups.
+const MAX_GROUP_VERIFICATIONS_PER_SAVE: usize = 4;
+
+/// Whether `edit` asks for the same audience as `saved`: the canonical
+/// scope sets are equal, whatever order the IDs arrived in.
+fn same_audience(saved: &FeishuScope, edit: &FeishuScope) -> bool {
+    saved == edit
+}
+
+/// The discovery slot (shared with the group listing) is taken here, after
+/// the edits are validated and only when at least one of them adds IDs and
+/// will read the CLI, and is held for the whole proof — a narrowing, a
+/// clear or a reorder takes it never, and a listing can never run beside
+/// an addition proof.
 async fn apply_scope_edits(
+    state: &AppState,
     saved: &ExternalAccessSettings,
     next: ExternalAccessSettings,
     edits: &[ScopeEdit],
@@ -1389,51 +1435,96 @@ async fn apply_scope_edits(
     let mut edited = HashSet::new();
     let mut verifications = 0;
     for edit in edits {
+        // Over the per-binding bound is its own answer, checked before the
+        // malformed-scope verdict so the client can tell them apart.
+        if edit.scope.over_group_limit() {
+            return Err(GROUP_LIMIT);
+        }
         if !edit.scope.valid()
             || !edited.insert(&edit.profile)
             || !bindings.iter().any(|b| b.profile == edit.profile)
         {
             return Err(GROUP_INVALID);
         }
-        if edit.scope.group_id().is_some()
-            && bindings
-                .iter()
-                .any(|b| b.profile == edit.profile && b.scope != edit.scope)
-        {
-            if !edit.confirm_group {
-                return Err((
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "feishu_group_confirm_required",
-                ));
-            }
+        let current = bindings
+            .iter()
+            .find(|b| b.profile == edit.profile)
+            .map(|b| &b.scope)
+            .ok_or(GROUP_INVALID)?;
+        // Adding any ID is a broadening the user must confirm per binding;
+        // narrowing, reordering and clearing need no confirmation, and
+        // remain possible even when the CLI cannot be reached.
+        let adds = edit
+            .scope
+            .groups()
+            .iter()
+            .any(|id| !current.contains_group(id));
+        if adds && !edit.confirm_group {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "feishu_group_confirm_required",
+            ));
+        }
+        if adds {
             verifications += 1;
         }
     }
     if verifications > MAX_GROUP_VERIFICATIONS_PER_SAVE {
         return Err(GROUP_INVALID);
     }
+    let _discovery = if verifications > 0 {
+        Some(
+            state
+                .external_access
+                .discovery
+                .try_lock()
+                .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "external_access_busy"))?,
+        )
+    } else {
+        None
+    };
     for edit in edits {
         let binding = bindings
             .iter_mut()
             .find(|b| b.profile == edit.profile)
             .ok_or(GROUP_INVALID)?;
-        if binding.scope == edit.scope {
+        if same_audience(&binding.scope, &edit.scope) {
             continue;
         }
-        binding.group_name = if let Some(chat_id) = edit.scope.group_id() {
-            let identity = feishu_process::resolve_group_profile(&binding.profile)
-                .await
-                .map_err(group_failure)?;
-            if binding.app_id.as_deref() != Some(&identity.app_id) {
-                return Err(group_failure("feishu_profile_mismatch"));
+        // Only a broadening is proven against the CLI: IDs the user merely
+        // keeps were proven when they were saved, and every saved ID is
+        // proven again at each (re)start. A narrowing or clear needs no CLI.
+        let current = binding.scope.clone();
+        let keeps_every_group = edit
+            .scope
+            .groups()
+            .iter()
+            .all(|id| current.contains_group(id));
+        if keeps_every_group {
+            binding.set_scope(edit.scope.clone());
+            continue;
+        }
+        let identity = feishu_process::resolve_group_profile(&binding.profile)
+            .await
+            .map_err(group_failure)?;
+        if binding.app_id.as_deref() != Some(&identity.app_id) {
+            return Err(group_failure("feishu_profile_mismatch"));
+        }
+        let proof = match feishu_process::verify_groups(&identity, edit.scope.groups()).await {
+            Ok(proof) => proof,
+            Err(failure) => {
+                return match failure {
+                    feishu_process::GroupProofFailure::NotIn(_) => {
+                        Err(group_failure("feishu_bot_not_in_group"))
+                    }
+                    feishu_process::GroupProofFailure::Unavailable => {
+                        Err(group_failure("feishu_group_list_unavailable"))
+                    }
+                }
             }
-            feishu_process::verified_group_name(&identity, chat_id)
-                .await
-                .map_err(group_failure)?
-        } else {
-            None
         };
-        binding.scope = edit.scope.clone();
+        binding.set_scope(edit.scope.clone());
+        binding.set_group_names(proof.names);
     }
     scoped_settings(bindings, saved, general_enabled)
 }
@@ -2114,6 +2205,9 @@ async fn resolve_requested(
     Ok(resolved)
 }
 
+/// The settings PUT. Every refusal is one diagnostic line in the bounded
+/// runtime log with its exact outcome code — never the body, a profile, an
+/// App ID or a chat ID — because the user has only that log to hand over.
 pub(super) async fn put(
     State((state, _)): State<(AppState, u16)>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -2122,8 +2216,34 @@ pub(super) async fn put(
     headers: HeaderMap,
     request: Result<Json<Update>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let started = Instant::now();
+    let outcome = match put_inner(state.clone(), peer, id.clone(), auth, headers, request).await {
+        Ok(response) => response,
+        Err((status, code)) => {
+            note(
+                &state,
+                "external_access_put",
+                known_session(&state, &id),
+                Outcome::Code(code),
+                started,
+                None,
+            );
+            return error((status, code));
+        }
+    };
+    outcome
+}
+
+async fn put_inner(
+    state: AppState,
+    peer: SocketAddr,
+    id: String,
+    auth: AuthQuery,
+    headers: HeaderMap,
+    request: Result<Json<Update>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Failure> {
     if !authorized(&state, &auth, &headers, peer) {
-        return error((StatusCode::UNAUTHORIZED, "unauthorized"));
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized"));
     }
     let Json(update) = match request {
         Ok(update) => update,
@@ -2134,19 +2254,21 @@ pub(super) async fn put(
                 .is_some_and(|(_, path)| path.starts_with(['[', '.', ':']))
                 || data.body_text().contains(": previous.feishu_scopes") =>
         {
-            return error(GROUP_INVALID);
+            return Err(GROUP_INVALID);
         }
-        Err(rejection) => return rejection.into_response(),
+        // The framework's own rejection (malformed JSON, a wrong type
+        // outside the scope fields) keeps its response as before.
+        Err(rejection) => return Ok(rejection.into_response()),
     };
     if update.feishu_scopes.is_some() && update.previous.feishu_scopes.is_none() {
-        return error(STALE);
+        return Err(STALE);
     }
     let requested = match update.requested() {
         Ok(requested) => requested,
-        Err(failure) => return error(failure),
+        Err(failure) => return Err(failure),
     };
     let Ok(_update) = state.external_access.update.try_lock() else {
-        return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
+        return Err((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
     };
     let epoch = update.mem_epoch;
     // Refuse a stale/frozen group change before consulting the external CLI.
@@ -2157,8 +2279,8 @@ pub(super) async fn put(
                     && !state
                         .session_restore_in_progress
                         .load(std::sync::atomic::Ordering::SeqCst) => {}
-            Ok(_) => return error(STALE),
-            Err(_) => return error(UNAVAILABLE),
+            Ok(_) => return Err(STALE),
+            Err(_) => return Err(UNAVAILABLE),
         }
     }
     let saved = match state.sessions.lock() {
@@ -2166,17 +2288,17 @@ pub(super) async fn put(
             Some(session) => {
                 if update.feishu_scopes.is_some() {
                     if let Some(failure) = frozen_failure(session) {
-                        return error(failure);
+                        return Err(failure);
                     }
                     if let Err(failure) = saved_matches(session, &update.previous) {
-                        return error(if failure == CONFLICT { STALE } else { failure });
+                        return Err(if failure == CONFLICT { STALE } else { failure });
                     }
                 }
                 session.external_access.clone()
             }
-            None => return error(NOT_FOUND),
+            None => return Err(NOT_FOUND),
         },
-        Err(_) => return error(UNAVAILABLE),
+        Err(_) => return Err(UNAVAILABLE),
     };
     let saved_app_ids: HashMap<String, String> = saved
         .feishu_bindings()
@@ -2190,28 +2312,23 @@ pub(super) async fn put(
         Requested::List(list) => {
             let resolved = match resolve_requested(&list, &update.previous, &saved_app_ids).await {
                 Ok(resolved) => resolved,
-                Err(failure) => return error(failure),
+                Err(failure) => return Err(failure),
             };
             match list_settings(resolved, &saved, update.general_enabled) {
                 Ok(next) => next,
-                Err(failure) => return error(failure),
+                Err(failure) => return Err(failure),
             }
         }
     };
     if let Some(edits) = &update.feishu_scopes {
-        let Ok(_discovery) = state.external_access.discovery.try_lock() else {
-            return error((StatusCode::TOO_MANY_REQUESTS, "external_access_busy"));
-        };
-        next = match apply_scope_edits(&saved, next, edits, update.general_enabled).await {
+        next = match apply_scope_edits(&state, &saved, next, edits, update.general_enabled).await {
             Ok(next) => next,
-            Err(failure) => return error(failure),
+            Err(failure) => return Err(failure),
         };
     }
     let worker = state.clone();
     let key = id.clone();
-    if let Err(failure) = apply_general_files(&update, &saved, &mut next) {
-        return error(failure);
-    }
+    apply_general_files(&update, &saved, &mut next)?;
     let candidate = next.clone();
     let previous = update.previous;
     let revoked = match tokio::task::spawn_blocking(move || {
@@ -2220,8 +2337,8 @@ pub(super) async fn put(
     .await
     {
         Ok(Ok(result)) => result,
-        Ok(Err(failure)) => return error(failure),
-        Err(_) => return error(UNAVAILABLE),
+        Ok(Err(failure)) => return Err(failure),
+        Err(_) => return Err(UNAVAILABLE),
     };
     // Dropping a revoked binding aborts its task and kills its process group.
     drop(revoked);
@@ -2234,7 +2351,7 @@ pub(super) async fn put(
         Ok(profiles) => (profiles, None),
         Err(failure) => (Vec::new(), Some(failure)),
     };
-    projection(&state, &id, epoch, profiles.0, profiles.1)
+    Ok(projection(&state, &id, epoch, profiles.0, profiles.1))
 }
 
 /// Keep the reason a binding did not start so the projection can show it per

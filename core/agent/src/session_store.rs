@@ -101,6 +101,16 @@ pub struct StoredSession {
 }
 
 /// Saved Feishu audience. Absence in pre-scope records means private only.
+///
+/// `PrivateAndGroup` is the one-group shape every Host understands and the
+/// shape a one-group audience is still written in; `PrivateAndGroups` lists
+/// two or more groups. Both name exact chat IDs — there is no wildcard, so a
+/// group created later is admitted only once the user selects and saves it.
+/// The list is canonical: sorted by ASCII ID and free of duplicates, so an
+/// audience compares equal to itself whatever order the IDs were chosen in,
+/// and an order-only change is no change of authority. Deserialization
+/// canonicalizes what it reads (a list in any order) and rejects a duplicate
+/// or an invalid ID, so a corrupt record never loads as a broader audience.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeishuScope {
@@ -109,22 +119,155 @@ pub enum FeishuScope {
     PrivateAndGroup {
         chat_id: String,
     },
+    PrivateAndGroups {
+        chat_ids: GroupIds,
+    },
 }
+
+/// The chat IDs of a multi-group audience, serialized as the bare list and
+/// canonicalized when read: sorted, without duplicates, every ID
+/// well-formed, and at least two (one group is the `PrivateAndGroup`
+/// shape). Unsorted input is canonicalized; a duplicate or an invalid ID is
+/// refused rather than silently narrowed. A list past the per-binding bound
+/// is read (and reported by the Host as `feishu_group_limit`, which the
+/// wire can tell apart from a malformed scope) but is never valid, so it is
+/// neither saved nor admitted. A newtype with its own `Deserialize`,
+/// because `deserialize_with` on a field of an internally tagged variant
+/// does not receive the field's value.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(transparent)]
+pub struct GroupIds(Vec<String>);
+
+impl<'de> Deserialize<'de> for GroupIds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let ids = Vec::<String>::deserialize(deserializer)?;
+        if ids.len() > MAX_FEISHU_GROUPS_PER_BINDING {
+            // Over the bound: read as sent, normalized in no way (a
+            // duplicate stays a duplicate, so nothing narrows into a valid
+            // smaller scope), never valid (see `FeishuScope::valid`), never
+            // saved; the Host answers `feishu_group_limit`.
+            return Ok(Self(ids));
+        }
+        let canonical = FeishuScope::canonicalize(&ids).ok_or_else(|| {
+            serde::de::Error::custom("private_and_groups needs distinct valid oc_ chat IDs")
+        })?;
+        if canonical.len() < 2 {
+            return Err(serde::de::Error::custom(
+                "private_and_groups needs two or more chat IDs; one group is private_and_group",
+            ));
+        }
+        Ok(Self(canonical))
+    }
+}
+
+impl std::ops::Deref for GroupIds {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl GroupIds {
+    pub fn into_vec(self) -> Vec<String> {
+        self.0
+    }
+}
+
+/// The most groups one binding may select. A bound by structure: the Host
+/// answers `feishu_group_limit` beyond it, and a saved list never grows past
+/// it, so the verification of one save stays within its time budget.
+pub const MAX_FEISHU_GROUPS_PER_BINDING: usize = 200;
 
 impl FeishuScope {
     fn is_private(&self) -> bool {
         *self == Self::PrivateOnly
     }
 
+    /// The single group of a one-group audience. `None` for a private
+    /// audience and for a multi-group one: a caller that needs every group
+    /// uses `groups()`, and a caller that must answer for exactly one group
+    /// must not treat the first of several as "the" group.
     pub fn group_id(&self) -> Option<&str> {
         match self {
             Self::PrivateOnly => None,
             Self::PrivateAndGroup { chat_id } => Some(chat_id),
+            Self::PrivateAndGroups { .. } => None,
         }
     }
 
+    /// Every group this audience admits, in canonical order.
+    pub fn groups(&self) -> &[String] {
+        match self {
+            Self::PrivateOnly => &[],
+            Self::PrivateAndGroup { chat_id } => std::slice::from_ref(chat_id),
+            Self::PrivateAndGroups { chat_ids } => chat_ids,
+        }
+    }
+
+    /// Whether `chat_id` is one of this audience's exact groups.
+    pub fn contains_group(&self, chat_id: &str) -> bool {
+        self.groups().iter().any(|saved| saved == chat_id)
+    }
+
+    /// The canonical audience over exactly these groups: `None` for an
+    /// empty list, a duplicate or an invalid ID, or more groups than one
+    /// binding may hold; one group is the one-group shape, more the list.
+    pub fn from_groups<I, S>(groups: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let ids: Vec<String> = groups
+            .into_iter()
+            .map(|id| id.as_ref().to_owned())
+            .collect();
+        let count = ids.len();
+        let mut canonical = Self::canonicalize(&ids)?;
+        if count == 1 {
+            return Some(Self::PrivateAndGroup {
+                chat_id: canonical.pop()?,
+            });
+        }
+        Some(Self::PrivateAndGroups {
+            chat_ids: GroupIds(canonical),
+        })
+    }
+
+    /// `groups` in canonical order, or `None` when it is not a valid
+    /// selection at all (empty, duplicate, malformed, over the bound).
+    fn canonicalize(groups: &[String]) -> Option<Vec<String>> {
+        if groups.is_empty() || groups.len() > MAX_FEISHU_GROUPS_PER_BINDING {
+            return None;
+        }
+        let mut sorted = groups.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        if sorted.len() != groups.len() || !sorted.iter().all(|id| Self::valid_group_id(id)) {
+            return None;
+        }
+        Some(sorted)
+    }
+
+    /// Whether this scope is over the per-binding group bound: read from the
+    /// wire or disk, but never valid, and reported by the Host as
+    /// `feishu_group_limit` rather than as a malformed scope.
+    pub fn over_group_limit(&self) -> bool {
+        matches!(self, Self::PrivateAndGroups { chat_ids } if chat_ids.len() > MAX_FEISHU_GROUPS_PER_BINDING)
+    }
+
     pub fn valid(&self) -> bool {
-        self.group_id().is_none_or(Self::valid_group_id)
+        match self {
+            Self::PrivateOnly => true,
+            Self::PrivateAndGroup { chat_id } => Self::valid_group_id(chat_id),
+            Self::PrivateAndGroups { chat_ids } => {
+                chat_ids.len() >= 2
+                    && chat_ids.len() <= MAX_FEISHU_GROUPS_PER_BINDING
+                    && Self::canonicalize(chat_ids) == Some(chat_ids.to_vec())
+            }
+        }
     }
 
     pub fn valid_group_id(id: &str) -> bool {
@@ -151,6 +294,13 @@ pub struct FeishuBinding {
     /// Host-verified presentation metadata, never used to grant access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_name: Option<String>,
+    /// Display names of a multi-group audience's groups, by chat ID. Like
+    /// `group_name`, presentation only and never authority: a name is
+    /// dropped when its ID is not in the audience, and the projection shows
+    /// the ID where no name is known. Kept out of `same_authority`, so a
+    /// renamed group does not revoke a connection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_names: BTreeMap<String, String>,
 }
 
 impl FeishuBinding {
@@ -160,11 +310,67 @@ impl FeishuBinding {
             app_id,
             scope: FeishuScope::PrivateOnly,
             group_name: None,
+            group_names: BTreeMap::new(),
         }
     }
 
     pub fn same_authority(&self, other: &Self) -> bool {
         self.profile == other.profile && self.app_id == other.app_id && self.scope == other.scope
+    }
+
+    /// Replace the audience and keep only the presentation that still
+    /// describes it: a single name only for the single shape, list names
+    /// only for IDs the new audience names. Authority never depends on
+    /// these; this only keeps the record internally consistent.
+    pub fn set_scope(&mut self, scope: FeishuScope) {
+        // Every name the old audience verified, by ID, whichever shape held it.
+        let mut names = std::mem::take(&mut self.group_names);
+        let single = self.scope.group_id().map(str::to_owned);
+        if let (Some(old), Some(name)) = (single, self.group_name.take()) {
+            names.entry(old).or_insert(name);
+        }
+        match &scope {
+            FeishuScope::PrivateOnly => {}
+            FeishuScope::PrivateAndGroup { chat_id } => {
+                self.group_name = names.remove(chat_id.as_str());
+            }
+            FeishuScope::PrivateAndGroups { chat_ids } => {
+                names.retain(|id, _| chat_ids.contains(id));
+                self.group_names = names;
+            }
+        }
+        self.scope = scope;
+    }
+
+    /// Record the names the Host verified for exactly the current audience
+    /// (keys outside it are ignored), in the shape the audience uses.
+    pub fn set_group_names(&mut self, names: BTreeMap<String, String>) {
+        match &self.scope {
+            FeishuScope::PrivateOnly => {}
+            FeishuScope::PrivateAndGroup { chat_id } => {
+                self.group_name = names.get(chat_id).cloned();
+            }
+            FeishuScope::PrivateAndGroups { chat_ids } => {
+                self.group_names = names
+                    .into_iter()
+                    .filter(|(id, _)| chat_ids.contains(id))
+                    .collect();
+            }
+        }
+    }
+
+    /// The display name of `chat_id` if the Host verified one.
+    pub fn name_of(&self, chat_id: &str) -> Option<&str> {
+        self.group_names
+            .get(chat_id)
+            .map(String::as_str)
+            .or_else(|| {
+                if self.scope.group_id() == Some(chat_id) {
+                    self.group_name.as_deref()
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn profile_valid(&self) -> bool {
@@ -173,12 +379,61 @@ impl FeishuBinding {
             && self.profile.trim() == self.profile
             && !self.profile.chars().any(char::is_control)
     }
+
+    /// Whether the presentation fields agree with the audience: names only
+    /// where there is a group, a single name only for the single shape, and
+    /// list names only for IDs the audience actually names.
+    fn names_valid(&self) -> bool {
+        let valid_name = |name: &String| {
+            !name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control)
+        };
+        match &self.scope {
+            FeishuScope::PrivateOnly => self.group_name.is_none() && self.group_names.is_empty(),
+            FeishuScope::PrivateAndGroup { .. } => {
+                self.group_names.is_empty() && self.group_name.as_ref().is_none_or(valid_name)
+            }
+            FeishuScope::PrivateAndGroups { chat_ids } => {
+                self.group_name.is_none()
+                    && self
+                        .group_names
+                        .iter()
+                        .all(|(id, name)| chat_ids.contains(id) && valid_name(name))
+            }
+        }
+    }
 }
 
 /// Byte budget of the whole binding list of one Agent. Saved settings are
 /// bounded by structure, not by a business count: the Host caps running
 /// gateways separately and reports every binding that does not run.
 pub const MAX_FEISHU_BINDINGS_BYTES: usize = 16 * 1024;
+/// Byte budget of every display name in one Agent's binding list.
+pub const MAX_FEISHU_GROUP_NAMES_BYTES: usize = 16 * 1024;
+
+impl FeishuBinding {
+    /// Serialized size of this binding's authority: what grants access, and
+    /// the only part counted against `MAX_FEISHU_BINDINGS_BYTES`.
+    fn authority_bytes(&self) -> Option<usize> {
+        serde_json::to_vec(&serde_json::json!({
+            "profile": self.profile,
+            "app_id": self.app_id,
+            "scope": self.scope,
+        }))
+        .ok()
+        .map(|v| v.len())
+    }
+
+    /// Serialized size of this binding's display names (`group_name` and
+    /// `group_names`), the only part counted against the names budget.
+    fn names_bytes(&self) -> Option<usize> {
+        serde_json::to_vec(&serde_json::json!({
+            "group_name": self.group_name,
+            "group_names": self.group_names,
+        }))
+        .ok()
+        .map(|v| v.len())
+    }
+}
 
 /// External request access of one Agent. `feishu_profile`/`feishu_app_id` are
 /// the single-binding fields every Host understands; `feishu_bindings` lists
@@ -194,6 +449,10 @@ pub struct ExternalAccessSettings {
     pub feishu_scope: FeishuScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feishu_group_name: Option<String>,
+    /// Multi-group display names of the first binding (see
+    /// `FeishuBinding::group_names`); presentation only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub feishu_group_names: BTreeMap<String, String>,
     /// Additional bindings; empty or absent means single-binding data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feishu_bindings: Vec<FeishuBinding>,
@@ -252,6 +511,7 @@ impl ExternalAccessSettings {
                 app_id: self.feishu_app_id.clone(),
                 scope: self.feishu_scope.clone(),
                 group_name: self.feishu_group_name.clone(),
+                group_names: self.feishu_group_names.clone(),
             });
         }
         for binding in &self.feishu_bindings {
@@ -277,16 +537,13 @@ impl ExternalAccessSettings {
             if !binding.profile_valid() {
                 return Err("feishu_profile_invalid");
             }
-            if !binding.scope.valid()
-                || (binding.scope.is_private() && binding.group_name.is_some())
-            {
+            if !binding.scope.valid() || !binding.names_valid() {
                 return Err("feishu_group_invalid");
             }
             if settings.feishu_binding(&binding.profile).is_some() {
                 return Err("feishu_duplicate_binding");
             }
-            bytes =
-                bytes.saturating_add(serde_json::to_vec(&binding).map_or(usize::MAX, |v| v.len()));
+            bytes = bytes.saturating_add(binding.authority_bytes().unwrap_or(usize::MAX));
             if bytes > MAX_FEISHU_BINDINGS_BYTES {
                 return Err("feishu_bindings_limit");
             }
@@ -295,24 +552,70 @@ impl ExternalAccessSettings {
                 settings.feishu_app_id = binding.app_id;
                 settings.feishu_scope = binding.scope;
                 settings.feishu_group_name = binding.group_name;
+                settings.feishu_group_names = binding.group_names;
             } else {
                 settings.feishu_bindings.push(binding);
             }
         }
         settings.feishu_bindings.shrink_to_fit();
+        settings.trim_group_names();
         Ok(settings)
     }
 
-    /// Serialized size of every binding, `None` when it exceeds the budget.
-    /// Pure Core bound: a corrupt or hostile record never grows the Session
-    /// index record without limit. Reads use this; writers accumulate.
+    /// Presentation never refuses a save: when the display names exceed
+    /// their budget, the names are dropped (the projection shows the ID)
+    /// while every binding and every chat ID stays exactly as requested.
+    /// Deterministic: later bindings lose their names first.
+    fn trim_group_names(&mut self) {
+        while self.feishu_group_names_bytes().is_none() {
+            // Later bindings lose their names first; within a binding the
+            // single name goes before the list, the list from its end.
+            let mut dropped = false;
+            for binding in self.feishu_bindings.iter_mut().rev() {
+                if binding.group_name.take().is_some() {
+                    dropped = true;
+                    break;
+                }
+                if binding.group_names.pop_last().is_some() {
+                    dropped = true;
+                    break;
+                }
+            }
+            if !dropped {
+                // The legacy first binding holds what is left.
+                dropped = self.feishu_group_names.pop_last().is_some();
+                if !dropped {
+                    dropped = self.feishu_group_name.take().is_some();
+                }
+            }
+            // Nothing left to drop yet still over budget cannot happen
+            // (the authority budget would have refused first); never spin.
+            if !dropped {
+                break;
+            }
+        }
+    }
+
+    /// Serialized size of every binding's authority, `None` when it exceeds
+    /// the budget. Pure Core bound: a corrupt or hostile record never grows
+    /// the Session index record without limit. Reads use this; writers
+    /// accumulate. Display names are bounded separately by
+    /// `feishu_group_names_bytes`.
     pub fn feishu_bindings_bytes(&self) -> Option<usize> {
         let mut bytes = 0usize;
         for binding in self.feishu_bindings() {
-            bytes =
-                bytes.saturating_add(serde_json::to_vec(&binding).map_or(usize::MAX, |v| v.len()));
+            bytes = bytes.saturating_add(binding.authority_bytes().unwrap_or(usize::MAX));
         }
         (bytes <= MAX_FEISHU_BINDINGS_BYTES).then_some(bytes)
+    }
+
+    /// Serialized size of every display name, `None` over the names budget.
+    pub fn feishu_group_names_bytes(&self) -> Option<usize> {
+        let mut bytes = 0usize;
+        for binding in self.feishu_bindings() {
+            bytes = bytes.saturating_add(binding.names_bytes().unwrap_or(usize::MAX));
+        }
+        (bytes <= MAX_FEISHU_GROUP_NAMES_BYTES).then_some(bytes)
     }
 
     /// The number of saved bindings, legacy pair included.
@@ -328,6 +631,7 @@ impl ExternalAccessSettings {
                 app_id: self.feishu_app_id.clone(),
                 scope: self.feishu_scope.clone(),
                 group_name: self.feishu_group_name.clone(),
+                group_names: self.feishu_group_names.clone(),
             });
         }
         self.feishu_bindings

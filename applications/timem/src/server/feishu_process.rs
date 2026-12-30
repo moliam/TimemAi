@@ -3,7 +3,12 @@
 //! managed connection itself is `feishu_link.rs`.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{io, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
@@ -361,48 +366,123 @@ pub(super) async fn group_page(
     parse_group_page(&response, cursor)
 }
 
-/// A positive membership result is required; generic CLI/API errors do not
-/// prove that the bot isn't in the selected group. No roster is read.
-pub(super) async fn group_membership(
-    identity: &Identity,
-    chat_id: &str,
-) -> Result<(), &'static str> {
-    if !agent_core::session_store::FeishuScope::valid_group_id(chat_id) {
-        return Err("feishu_group_invalid");
-    }
-    let endpoint = format!("/open-apis/im/v1/chats/{chat_id}/members/is_in_chat");
-    let response = probe(
-        Some(&identity.profile),
-        &["api", "GET", &endpoint, "--as", "bot", "--json"],
-    )
-    .await
-    .map_err(group_read_error)?;
-    match bot_data(&response)?["is_in_chat"].as_bool() {
-        Some(true) => Ok(()),
-        Some(false) => Err("feishu_bot_not_in_group"),
-        None => Err("feishu_group_list_unavailable"),
+/// The proof that a saved audience is still exactly what the bot has
+/// joined: every required chat ID found in a fresh, Host-read group list of
+/// the selected bot, and the display name the list carries for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct GroupProof {
+    pub names: BTreeMap<String, String>,
+}
+
+/// Why a group audience could not be proven. `NotIn` names the first
+/// required ID the complete list does not contain; it is reported only when
+/// the whole list was traversed, so a list that was cut short never reads
+/// as nonmembership.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GroupProofFailure {
+    /// The complete joined list does not contain this required group.
+    NotIn(String),
+    /// The list could not be read to the end (CLI, page or time bound).
+    Unavailable,
+}
+
+impl From<GroupProofFailure> for &'static str {
+    fn from(failure: GroupProofFailure) -> Self {
+        match failure {
+            GroupProofFailure::NotIn(_) => "feishu_bot_not_in_group",
+            GroupProofFailure::Unavailable => "feishu_group_list_unavailable",
+        }
     }
 }
 
-pub(super) async fn verified_group_name(
+/// Pages of the joined-group list one proof may read: every page the panel
+/// lets the user scan (20 × 20 groups), so a group selectable in the panel
+/// is provable here, whatever its page. A list that continues past it is
+/// not proven either way and the proof refuses rather than guess.
+const VERIFY_PAGES: usize = 20;
+/// Wall-clock bound of one proof, whatever the CLI answers.
+const VERIFY_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Prove that `required` (non-empty, valid IDs) is within the groups the
+/// bot of `identity` has joined, by reading the joined list fresh from the
+/// CLI from its first page: never a list or a name the client sent. The
+/// walk stops as soon as every required ID has been seen (that is a
+/// complete proof of exactly those IDs), otherwise at the end of the list,
+/// which proves nonmembership of what is missing. A walk cut short by the
+/// page bound, a repeated cursor, a malformed page or the deadline is
+/// `Unavailable`, never `NotIn`: a truncated list cannot prove that the bot
+/// is not in a group.
+pub(super) async fn verify_groups(
     identity: &Identity,
-    chat_id: &str,
-) -> Result<Option<String>, &'static str> {
-    group_membership(identity, chat_id).await?;
-    let response = probe(
-        Some(&identity.profile),
-        &["im", "chats", "get", "--as", "bot", "--chat-id", chat_id],
-    )
-    .await
-    .map_err(group_read_error)?;
-    let data = bot_data(&response)?;
-    if !matches!(data["chat_mode"].as_str(), Some("group" | "topic")) {
-        return Err("feishu_group_invalid");
+    required: &[String],
+) -> Result<GroupProof, GroupProofFailure> {
+    // Every required ID must be well-formed: a malformed one is never
+    // filtered out and forgotten, it refuses the whole proof.
+    if required.is_empty()
+        || required
+            .iter()
+            .any(|id| !agent_core::session_store::FeishuScope::valid_group_id(id))
+    {
+        return Err(GroupProofFailure::Unavailable);
     }
-    Ok(data["name"]
-        .as_str()
-        .and_then(display_name)
-        .map(str::to_owned))
+    let required: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    let started = std::time::Instant::now();
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    let mut listed: Vec<String> = Vec::new();
+    let mut seen_cursors: Vec<String> = Vec::with_capacity(VERIFY_PAGES);
+    let mut cursor: Option<String> = None;
+    for _ in 0..VERIFY_PAGES {
+        let remaining = VERIFY_DEADLINE.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(GroupProofFailure::Unavailable);
+        }
+        let page =
+            match tokio::time::timeout(remaining, group_page(identity, cursor.as_deref())).await {
+                Ok(Ok(page)) => page,
+                _ => return Err(GroupProofFailure::Unavailable),
+            };
+        for group in &page.groups {
+            // The same group on two pages is a listing that cannot be
+            // trusted to be complete or correct, never a nonmembership.
+            if listed.contains(&group.chat_id) {
+                return Err(GroupProofFailure::Unavailable);
+            }
+            listed.push(group.chat_id.clone());
+            if required.contains(group.chat_id.as_str()) {
+                names.insert(group.chat_id.clone(), group.name.clone());
+            }
+        }
+        // A cursor handed back twice is a loop, not a list: a listing that
+        // loops cannot be trusted even on the page that completed the set.
+        if page
+            .next_page_token
+            .as_ref()
+            .is_some_and(|next| seen_cursors.contains(next))
+        {
+            return Err(GroupProofFailure::Unavailable);
+        }
+        if names.len() == required.len() {
+            return Ok(GroupProof { names });
+        }
+        match page.next_page_token {
+            // The end of the joined list: whatever is missing is not joined.
+            None => {
+                return Err(required
+                    .iter()
+                    .find(|id| !names.contains_key(**id))
+                    .map_or(GroupProofFailure::Unavailable, |missing| {
+                        GroupProofFailure::NotIn((*missing).to_owned())
+                    }));
+            }
+            Some(next) => {
+                seen_cursors.push(next.clone());
+                cursor = Some(next);
+            }
+        }
+    }
+    // The page bound was reached while the list still continues: the
+    // remaining pages were not read, so nothing is proven about them.
+    Err(GroupProofFailure::Unavailable)
 }
 
 pub(super) async fn require_no_consumer(identity: &Identity) -> Result<(), &'static str> {

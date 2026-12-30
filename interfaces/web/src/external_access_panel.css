@@ -68,34 +68,69 @@
 .external-access-binding.removed > .external-access-option { opacity: .6; }
 .external-access-binding-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--management-muted); text-align: right; min-width: 0; overflow-wrap: anywhere; }
 .external-access-binding-state .external-access-warning { font-size: 12px; max-width: 220px; }
-/* Binding scope (who may trigger this binding): a quiet label on the name
-   block, the control under the row across both columns, and the on-demand
-   group picker + audience confirmation that belong to the same binding. */
-.external-access-scope-label { display: block; font-size: 11.5px; color: var(--management-muted); }
-.external-access-scope { grid-column: 1 / -1; display: grid; gap: 6px; margin: 0 0 4px 25px; padding: 8px 10px; border-left: 2px solid var(--management-accent-border); border-radius: 0 8px 8px 0; background: var(--management-panel-soft); min-width: 0; }
-.external-access-scope > .external-access-scope-label { font-size: 12px; font-weight: 650; color: var(--management-text); }
-.external-access-scope-radios { display: flex; flex-wrap: wrap; gap: 6px; }
-.external-access-scope-radios .external-access-option { flex: 1 1 160px; padding: 6px 9px; }
-.external-access-group-picker { display: grid; gap: 6px; min-width: 0; }
-.external-access-group-picker-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-.external-access-group-picker-row > button { min-height: 28px; padding: 3px 10px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-accent); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
-.external-access-group-picker-row > button:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-card-hover); }
-.external-access-group-picker-row > button:disabled { opacity: .55; cursor: default; }
-.external-access-group-selected { display: inline-grid; gap: 1px; min-width: 0; padding: 4px 10px; border-radius: 999px; background: var(--management-accent-surface); color: var(--management-text); font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
-.external-access-group-selected small { color: var(--management-muted); font-size: 11px; font-weight: 400; }
-.external-access-group-list { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--management-border); border-radius: 8px; background: var(--management-card); }
-.external-access-group-items { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 240px; overflow: auto; }
-.external-access-group-items .external-access-option { padding: 6px 9px; }
-.external-access-group-list > button { justify-self: start; min-height: 28px; padding: 3px 10px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card); color: var(--management-text); font: inherit; font-size: 12px; cursor: pointer; }
-.external-access-group-list > button:hover:not(:disabled) { border-color: var(--management-accent); background: var(--management-card-hover); }
-.external-access-group-risk { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--management-accent-border); border-radius: 8px; background: var(--management-card); font-size: 12px; color: var(--management-text); }
-.external-access-group-risk-title { margin: 0; font-size: 12px; font-weight: 650; }
-.external-access-group-risk p { margin: 0; }
-.external-access-group-risk .external-access-option { background: transparent; border-color: transparent; padding: 4px 0; }
+/* Binding summaries stay short. The group editor is a second view of the
+   same native dialog; only its body scrolls, no modal inside a modal. */
+.external-access-scope-label { display: block; color: var(--management-muted); }
+.external-access-scope-draft { display: block; font-weight: 600; }
+.external-access-binding-state { flex-wrap: wrap; justify-content: end; }
+.external-access-group-entry, .external-access-connect, .external-access-group-progress button {
+  display: inline-flex; align-items: center; gap: 3px; min-height: 32px; padding: 4px 8px;
+  border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-card);
+  color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer;
+}
+.external-access-group-entry:hover:not(:disabled), .external-access-connect:hover:not(:disabled), .external-access-group-progress button:hover { border-color: var(--management-accent); background: var(--management-card-hover); }
+.external-access-group-entry:disabled, .external-access-connect:disabled { opacity: .55; cursor: default; }
+.external-access-groups { overflow: hidden; height: min(560px, calc(100dvh - 28px)); --ea-group-inset: 14px; }
+.external-access-groups-layout, .external-access-groups-page { min-height: 0; display: flex; flex-direction: column; }
+.external-access-groups-layout { height: 100%; }
+.external-access-groups-page { flex: 1; }
+.external-access-groups-page[hidden] { display: none; }
+.external-access-groups-heading {
+  display: flex; align-items: center; gap: 8px; padding: 8px var(--ea-group-inset);
+  border-bottom: 1px solid var(--management-border); overflow-wrap: anywhere;
+}
+.external-access-groups-heading h2 { margin: 0; font-size: 16px; font-weight: 680; }
+.external-access-groups-heading .icon-button { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--management-border); color: var(--management-text); background: var(--management-card); cursor: pointer; }
+.external-access-groups-heading .icon-button:hover { background: var(--management-card-hover); }
+.external-access-groups-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px var(--ea-group-inset) 8px; display: flex; flex-direction: column; gap: 5px; }
+.external-access-groups-scroll > * { min-width: 0; flex: none; }
+.external-access-group-tools { display: grid; gap: 2px; padding: 7px var(--ea-group-inset) 0; }
+.external-access-group-tools input[type="search"] {
+  min-width: 0; width: 100%; min-height: 34px; padding: 4px 8px; box-sizing: border-box;
+  border: 1px solid var(--management-border); border-radius: 7px; color: var(--management-text); background: var(--management-card); font: inherit;
+}
+.external-access-group-filter, .external-access-group-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
+.external-access-group-filter [role="status"] { margin-inline-start: auto; color: var(--management-muted); font-size: 12px; }
+.external-access-group-ids { min-height: 32px; padding: 2px 6px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--management-text); font: inherit; font-size: 12px; cursor: pointer; }
+.external-access-group-ids[aria-pressed="true"], .external-access-group-ids:hover { border-color: var(--management-border); background: var(--management-card-hover); }
+.external-access-group-progress { justify-content: space-between; }
+.external-access-group-progress:empty { display: none; }
+.external-access-group-progress p { margin: 0; font-size: 12px; flex: 1 1 12em; }
+.external-access-group-progress [role="alert"] { color: var(--danger-text, #d57d76); }
+.external-access-group-risk { font-size: 12px; }
+.external-access-group-risk p { margin: 0; color: var(--management-muted); }
+.external-access-group-check { display: flex; align-items: center; gap: 8px; min-height: 32px; overflow-wrap: anywhere; color: var(--management-text); cursor: pointer; }
+.external-access-group-check input { flex: none; margin: 0; width: 15px; height: 15px; accent-color: var(--management-accent); }
+.external-access-group-check:has(input:disabled) { cursor: default; }
+.external-access-group-check > span { min-width: 0; }
+.external-access-group-check small { display: block; color: var(--management-muted); }
+.external-access-groups h3 { margin: 0 0 3px; font-size: 12px; font-weight: 650; }
+.external-access-group-items { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--management-border); }
+.external-access-group-items li + li { border-top: 1px solid var(--management-border); }
+.external-access-group-items .external-access-group-check { min-height: 32px; padding: 2px 4px; }
+.external-access-group-items .external-access-group-check:hover { background: var(--management-card-hover); }
+.external-access-group-actions { position: static; margin-top: 0; display: grid; gap: 2px; justify-content: stretch; padding: 6px var(--ea-group-inset) 8px; }
+.external-access-group-buttons { display: flex; justify-content: end; gap: 6px; }
+.external-access-groups-discard { margin: 0; padding: 14px 18px; overflow: auto; flex: 1; }
+.external-access-recovery-groups { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.external-access-recovery-groups summary { cursor: pointer; }
+.external-access-recovery-groups ul { max-height: 9em; overflow: auto; margin: 4px 0; }
+.external-access-recovery-groups small { display: block; color: var(--management-muted); }
 @media (max-width: 480px) {
-  .external-access-scope { margin-left: 0; }
-  .external-access-binding { grid-template-columns: minmax(0, 1fr); }
-  .external-access-binding-state { justify-self: start; text-align: left; }
+  .external-access-binding-state { justify-content: start; justify-self: start; }
+  .external-access-groups { --ea-group-inset: 10px; }
+  .external-access-group-filter { gap: 0 7px; }
+  .external-access-group-filter .external-access-group-check { gap: 4px; }
 }
 .external-access-appid-row { display: flex; gap: 8px; align-items: stretch; }
 .external-access-appid-row input { flex: 1; min-width: 0; }
@@ -103,8 +138,8 @@
 .external-access-probe, .external-access-ask-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; min-height: 32px; padding: 5px 12px; border: 1px solid var(--management-accent-border); border-radius: 7px; background: var(--management-accent-surface); color: var(--management-text); font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .external-access-probe:hover:not(:disabled), .external-access-ask-button:hover:not(:disabled) { background: var(--management-accent-surface-hover); border-color: var(--management-accent); }
 .external-access-probe:disabled, .external-access-ask-button:disabled { opacity: .55; cursor: default; }
-.external-access-ask { display: grid; gap: 6px; padding: 10px 11px; border: 1px dashed var(--management-border); border-radius: 9px; justify-items: start; }
-.external-access-ask .external-access-hint { margin: 0; }
+.external-access-ask-button { justify-self: start; background: var(--management-card); border-color: var(--management-border); }
+.external-access-feishu-section { margin: 0; font-size: 12px; font-weight: 650; color: var(--management-muted); }
 .external-access-recovery-profile { display: block; color: var(--management-muted); font-size: 11.5px; white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .external-access-appid-row { flex-direction: column; } .external-access-probe { width: 100%; }

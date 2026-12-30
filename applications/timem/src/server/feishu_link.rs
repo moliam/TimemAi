@@ -360,8 +360,12 @@ async fn spawn_ready(
     {
         return Err("feishu_profile_mismatch");
     }
-    if let Some(chat_id) = audience.group_id() {
-        feishu_process::group_membership(&verified, chat_id).await?;
+    // Every saved group, proven together from one fresh joined list: a
+    // start (first or restore) never admits a group the bot has left.
+    if !audience.groups().is_empty() {
+        feishu_process::verify_groups(&verified, audience.groups())
+            .await
+            .map_err(<&'static str>::from)?;
     }
     feishu_process::require_no_consumer(&verified).await?;
     // The command is built here, after this function's last await, and the
@@ -1318,12 +1322,16 @@ impl Job {
         let group = match event["chat_type"].as_str() {
             Some("p2p") => None,
             Some("group") if message_type == "text" => {
-                let Some(approved) = self.binding.scope.group_id() else {
+                // Exact-ID membership in the saved audience: a group the user
+                // did not select, and a name that merely looks like one, are
+                // not admitted. The chat ID is the event's own and is used
+                // as it stands for the rest of this request.
+                let Some(approved) = event["chat_id"].as_str().filter(|chat_id| {
+                    agent_core::session_store::FeishuScope::valid_group_id(chat_id)
+                        && self.binding.scope.contains_group(chat_id)
+                }) else {
                     return;
                 };
-                if event["chat_id"].as_str() != Some(approved) {
-                    return;
-                }
                 let Some(text) =
                     group_words(&event, self.bot["open_id"].as_str().unwrap_or_default())
                 else {
@@ -1380,7 +1388,7 @@ impl Job {
                 "bot": self.bot,
                 "sender": {"open_id": sender, "name": self.allow_name.as_deref(), "type": "user"},
                 "conversation": {"type": if group.is_some() { "group" } else { "p2p" }, "id": event["chat_id"].as_str().filter(|c| id_ok(c, "oc_")),
-                    "group_id": group.map(|(id, _)| id), "group_name": group.and(self.binding.group_name.as_deref())},
+                    "group_id": group.map(|(id, _)| id), "group_name": group.and_then(|(id, _)| self.binding.name_of(id))},
                 "message": {"id": message_id, "thread_id": thread, "root_id": root, "parent_id": event["reply_to"].as_str().filter(|p| id_ok(p, "om_"))},
             })
         );

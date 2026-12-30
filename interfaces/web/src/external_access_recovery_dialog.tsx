@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { CheckCircle2, LoaderCircle, X, XCircle } from "lucide-react";
 import { useT } from "./i18n";
-import { bindingScope, wireScope, type ExternalAccessBinding, type FeishuScope } from "./external_access";
+import { bindingScope, scopeIds, scopeGroupName, wireScope, type ExternalAccessBinding, type FeishuScope } from "./external_access";
 import "./external_access_panel.css";
 
 type ExternalAccessRecoveryItem = {
@@ -134,7 +134,7 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
         // A combined row is confirmed for the scope the list showed; the Host
         // refuses a stale or omitted scope (409) rather than connecting a
         // group the user never saw. Private rows send exactly what they did.
-        const scope = item.scope && item.scope.mode === "private_and_group" ? { feishu_scope: wireScope(item.scope) } : {};
+        const scope = item.scope && item.scope.mode !== "private_only" ? { feishu_scope: wireScope(item.scope) } : {};
         const { ok, data } = await post({ session_id, profile, ticket, mem_epoch, ...scope });
         if (ok && data?.feishu_running === true) update({ status: "restored" });
         else if (!ok && typeof data?.error === "string" && /^(feishu_|external_access_|session_not_found$|unauthorized$)/.test(data.error)) {
@@ -182,6 +182,7 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
             const key = rowKey(item);
             const result = results[key];
             const locked = !!result || pending;
+            const groupIds = scopeIds(item.scope);
             return (
               <li
                 key={key}
@@ -212,12 +213,21 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
                     {item.app_id && item.app_id !== item.profile && (
                       <small className="external-access-recovery-profile">{t("externalAccess.recoveryAppId", { appId: item.app_id })}</small>
                     )}
-                    {item.feishu && item.scope?.mode === "private_and_group" && (
-                      <small className="external-access-recovery-scope" data-testid="recovery-scope">{t("externalAccess.feishuScopeGroupTag", { name: item.scope.group_name ?? item.scope.chat_id })}</small>
+                    {item.feishu && item.scope && groupIds.length > 0 && (
+                      <small className="external-access-recovery-scope" data-testid="recovery-scope">{groupIds.length === 1
+                        ? t("externalAccess.feishuScopeGroupTag", { name: scopeGroupName(item.scope, groupIds[0]) ?? groupIds[0] })
+                        : t("externalAccess.feishuScopeGroupCount", { count: groupIds.length })}</small>
                     )}
                     {item.feishu && <small className="external-access-recovery-owner">{item.unavailable ? t("externalAccess.recoveryOwnerUnverified") : t("externalAccess.recoveryOwner", { owner: item.owner ?? "" })}</small>}
                   </span>
                 </label>
+                {item.feishu && item.scope && groupIds.length > 1 && <details className="external-access-recovery-groups">
+                  <summary>{t("externalAccess.feishuRecoveryScopeDetails")}</summary>
+                  <ul>{groupIds.map(id => {
+                    const name = scopeGroupName(item.scope!, id);
+                    return <li key={id}><span dir="auto">{name ?? id}</span>{name && name !== id && <small dir="ltr">{id}</small>}</li>;
+                  })}</ul>
+                </details>}
                 <span className="external-access-recovery-flags">
                   {item.general && (
                     <span className="external-access-recovery-flag general">

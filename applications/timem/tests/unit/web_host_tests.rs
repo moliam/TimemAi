@@ -37963,6 +37963,7 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
                 app_id: Some("cli_a".into()),
                 scope: Default::default(),
                 group_name: None,
+                group_names: std::collections::BTreeMap::new(),
             },
         ])
         .unwrap();
@@ -38179,6 +38180,7 @@ async fn archiving_a_member_closes_its_external_input_projection_at_once() {
                     app_id: Some("cli_a".into()),
                     scope: Default::default(),
                     group_name: None,
+                    group_names: std::collections::BTreeMap::new(),
                 },
             ])
             .unwrap();

@@ -164,8 +164,10 @@ Unanswered external requests share one Host-wide bound of 256 with the Core's an
 ### Managed Feishu scope and group metadata
 
 The panel offers **仅私聊** (private only, the default for existing profiles) or
-**接受私聊/群聊** (the same private access plus one selected group or topic). In
-the selected group, only text from the same verified signed-in human with a
+**接受私聊/群聊** (the same private access plus the explicitly selected groups or
+topics — one or several; there is no "all groups" or wildcard, and a group
+created later is admitted only once it is selected and saved). In every
+selected group, only text from the same verified signed-in human with a
 structured @mention of the exact bot is accepted. Other senders, other groups,
 plain-text mentions, files, `/status` and `/outputs` in groups are silently
 ignored. A reply uses the exact request's addressed `external_reply`, routed to
@@ -175,32 +177,57 @@ answer never goes to the group, including when a group message opens the Turn.
 Group members can see the addressed reply. The model can use this Agent's
 context and tools; a single Agent does not isolate private and group history.
 Use a dedicated Agent with appropriate tools for group use. The bot must be in
-the selected group and the Feishu app must have its published group-event and
+every selected group and the Feishu app must have its published group-event and
 reply permissions. A local listener does not verify cloud delivery: send a
 new real @mention from the approved user to verify once configured.
 
 The authenticated, same-origin `POST /api/external-access/{agent_id}/feishu/groups`
 accepts `{profile,page_token?}` (4 KiB body) and returns one page of at most 20
-`{chat_id,name}` pairs with an optional opaque `next_page_token`. It uses the
-selected bot's group list, not message history or a member roster, and changes
-nothing. Scope save re-checks membership and reads the selected group's metadata
-by exact ID. No supplied name or chat-name match can authorize a group.
+`{chat_id,name}` pairs with an optional opaque `next_page_token`; a page without
+`next_page_token` is the end of the list. It uses the selected bot's joined group
+list, not message history or a member roster, and changes nothing. "All" in the
+panel means the complete list read this way — a finite snapshot of exact IDs —
+and is offered only when the whole list was read; a page error never becomes a
+partial selection labelled All. Scope save proves added IDs against a fresh copy of
+the same list (see above). No supplied name or chat-name match can authorize a group.
 
-- GET settings advertises `feishu_scopes_supported:true`. Each binding has
-  `scope:{mode:"private_only"}` or `scope:{mode:"private_and_group",chat_id,group_name?}`.
-  `group_name` is display-only and optional.
+- GET settings advertises `feishu_scopes_supported:true` and
+  `feishu_multi_group_supported:true`. Each binding has one of
+  `scope:{mode:"private_only"}`, `scope:{mode:"private_and_group",chat_id,group_name?}`
+  (exactly one selected group, unchanged from before) or
+  `scope:{mode:"private_and_groups",chat_ids:string[],group_names?:Record<chat_id,name>}`.
+  `chat_ids` is sorted by ASCII ID, without duplicates, 2 to 200 entries; `group_name` /
+  `group_names` are display-only and optional (an ID is shown where no name is known).
+  A multi-group record cannot be read by an older Host (it refuses the unknown
+  mode rather than narrowing to the first group); do not run an older Host against it.
 - PUT scope edits are a delta `feishu_scopes:[{profile,scope,confirm_group?}]`.
   Include the complete saved scope list as `previous.feishu_scopes:[{profile,scope}]`,
-  in saved binding order; neither input accepts `group_name`. Retained bindings
+  in saved binding order; neither input accepts names. Retained bindings
   omitted from the delta keep their scope, including on old-client settings saves.
-  A stale or missing prior scope returns `409 external_access_stale`; choosing or
-  changing a group needs `confirm_group:true` or returns `422 feishu_group_confirm_required`.
-  At most four new or changed groups can be verified per save. `feishu_group_invalid`
-  rejects invalid selections; `feishu_bot_not_in_group` requires an explicit negative
-  membership result. CLI/permissions failures are not treated as nonmembership.
-- The user can change mode or group while the Host, Agent, and Turn are running.
-  A successful scope change revokes that listener, its old request permits and
-  reconnect authorizations. The panel shows saved/disconnected; **Connect** applies
+  A stale or missing prior scope returns `409 external_access_stale`.
+  `confirm_group:true` is required per edited binding whenever the edit adds any
+  chat ID to it (`422 feishu_group_confirm_required` otherwise); narrowing, clearing
+  to private and an order-only difference never need it and never consult the CLI,
+  so a user can always narrow even while the CLI is unavailable.
+- Added IDs are proven against the CLI: the Host reads the selected bot's joined
+  group list fresh (`im +chat-list --as bot --types group`, bounded pages, bounded
+  time) and requires every added ID to be present by exact ID; the names it saw are
+  saved as display metadata. The UI's list or names are never trusted. At most four
+  bindings per save are verified this way. `feishu_bot_not_in_group` is answered only
+  when the complete joined list was read and lacks an added ID; a list that could not
+  be read to the end (CLI unavailable, failing page, repeated cursor, a group listed
+  twice, page or time bound reached) is `503 feishu_group_list_unavailable`, never
+  nonmembership. Every saved ID is proven the same way again at each connect or
+  restore. `feishu_group_invalid` rejects a malformed scope (duplicate or malformed
+  ID, a one-element list — one group is `private_and_group`, names outside the
+  audience); `422 feishu_group_limit` rejects more than 200 IDs; `413 feishu_bindings_limit`
+  applies when the authority list exceeds 16 KiB (names are bounded separately and
+  never crowd IDs out). Every refusal leaves the saved settings and the running
+  listener untouched and is recorded as one code-only line in the bounded runtime log.
+- The user can change mode or groups while the Host, Agent, and Turn are running.
+  A successful change of the selected set revokes that listener, its old request
+  permits and reconnect authorizations; a save that only reorders the same IDs
+  changes no authority and keeps the listener. The panel shows saved/disconnected; **Connect** applies
   the new scope without stopping the Agent. A failed or stale save leaves the old
   listener intact. Work already running may continue; no recall of content already
   sent to the model or Feishu is possible. Connect/Recovery offers carry `scope`;

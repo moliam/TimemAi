@@ -42,6 +42,7 @@ async fn connected_with(
                 app_id: Some("cli_a".into()),
                 scope: Default::default(),
                 group_name: None,
+                group_names: std::collections::BTreeMap::new(),
             }])
             .unwrap();
     }
@@ -140,6 +141,7 @@ async fn an_event_delivered_before_the_adoption_waits_and_is_then_served_once() 
                 app_id: Some("cli_a".into()),
                 scope: Default::default(),
                 group_name: None,
+                group_names: std::collections::BTreeMap::new(),
             }])
             .unwrap();
     }
@@ -695,6 +697,7 @@ async fn an_overlong_line_without_a_newline_ends_the_connection_at_the_bound() {
                     app_id: Some("cli_a".into()),
                     scope: Default::default(),
                     group_name: None,
+                    group_names: std::collections::BTreeMap::new(),
                 }])
                 .unwrap();
         }
@@ -753,6 +756,7 @@ async fn a_flood_of_stderr_diagnostics_is_drained_and_events_still_flow() {
                     app_id: Some("cli_a".into()),
                     scope: Default::default(),
                     group_name: None,
+                    group_names: std::collections::BTreeMap::new(),
                 }])
                 .unwrap();
         }
@@ -854,6 +858,7 @@ async fn a_line_split_across_a_follow_tick_is_admitted_exactly_once() {
                     app_id: Some("cli_a".into()),
                     scope: Default::default(),
                     group_name: None,
+                    group_names: std::collections::BTreeMap::new(),
                 }])
                 .unwrap();
         }
@@ -1780,6 +1785,7 @@ async fn approved_connected_in_scope(
                     app_id: Some("cli_a".into()),
                     scope,
                     group_name: None,
+                    group_names: std::collections::BTreeMap::new(),
                 }])
                 .unwrap();
             sessions
@@ -2026,7 +2032,7 @@ async fn feishu_scope_pending_outbound_waits_for_verified_restore_or_revocation(
         let link_id = test_api::binding_link_id(&state, &key).unwrap();
         let consume_count = consume_children(&cli);
         let verification_count =
-            cli.calls("api GET /open-apis/im/v1/chats/oc_alpha/members/is_in_chat --as bot --json");
+            cli.calls("im +chat-list --as bot --types group --page-size 20 --format json");
         let reaction_gate = test_api::pause_before_reaction_spawn(&state);
         let restore_gate = test_api::pause_before_restore(&state);
         let mut group = question("om_outbound", "@Bot A question");
@@ -2093,9 +2099,7 @@ async fn feishu_scope_pending_outbound_waits_for_verified_restore_or_revocation(
             assert_eq!(test_api::binding_link_id(&state, &key), Some(link_id));
             assert_eq!(consume_children(&cli), consume_count + 1);
             assert_eq!(
-                cli.calls(
-                    "api GET /open-apis/im/v1/chats/oc_alpha/members/is_in_chat --as bot --json"
-                ),
+                cli.calls("im +chat-list --as bot --types group --page-size 20 --format json"),
                 verification_count + 1
             );
             assert!(test_api::take_binding(&state, &key));

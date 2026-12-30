@@ -1,7 +1,9 @@
 //! External access settings of a Session: the single-binding fields every
 //! Host knows, the multi-binding list, and the structural bounds a corrupt or
 //! hostile record must not escape.
-use crate::session_store::{ExternalAccessSettings, FeishuBinding, FeishuScope};
+use crate::session_store::{
+    ExternalAccessSettings, FeishuBinding, FeishuScope, MAX_FEISHU_GROUPS_PER_BINDING,
+};
 
 fn binding(profile: &str, app_id: &str) -> FeishuBinding {
     FeishuBinding {
@@ -9,6 +11,7 @@ fn binding(profile: &str, app_id: &str) -> FeishuBinding {
         app_id: Some(app_id.to_owned()),
         scope: Default::default(),
         group_name: None,
+        group_names: std::collections::BTreeMap::new(),
     }
 }
 
@@ -203,4 +206,235 @@ fn feishu_scope_serialization_defaults_to_private_and_audience_controls_reconnec
     let moved = ExternalAccessSettings::from_feishu_bindings([first]).unwrap();
     assert!(ExternalAccessSettings::retain_reconnect(&both, &moved).is_empty());
     assert!(ExternalAccessSettings::retain_reconnect(&both, &old).is_empty());
+}
+
+#[test]
+fn feishu_multi_group_scope_is_a_canonical_bounded_exact_id_list() {
+    let scope = FeishuScope::from_groups(["oc_b", "oc_a", "oc_c"]).unwrap();
+    // Canonical: sorted, whatever order the IDs were chosen in.
+    assert_eq!(
+        serde_json::to_value(&scope).unwrap(),
+        serde_json::json!({"mode":"private_and_groups","chat_ids":["oc_a","oc_b","oc_c"]})
+    );
+    assert_eq!(
+        scope,
+        FeishuScope::from_groups(["oc_c", "oc_a", "oc_b"]).unwrap(),
+        "an order-only difference is no difference in authority"
+    );
+    assert!(scope.contains_group("oc_b") && !scope.contains_group("oc_d"));
+    assert!(
+        scope.group_id().is_none(),
+        "the first of several is never \"the\" group"
+    );
+    assert_eq!(scope.groups(), ["oc_a", "oc_b", "oc_c"]);
+    // One group stays the one-group shape; two or more is the list shape.
+    assert_eq!(
+        FeishuScope::from_groups(["oc_a"]).unwrap(),
+        FeishuScope::PrivateAndGroup {
+            chat_id: "oc_a".into()
+        }
+    );
+    // Nothing to select, a duplicate, a malformed ID and an over-bound list
+    // are refused, never silently narrowed.
+    assert!(FeishuScope::from_groups(Vec::<&str>::new()).is_none());
+    assert!(FeishuScope::from_groups(["oc_a", "oc_a"]).is_none());
+    assert!(FeishuScope::from_groups(["oc_a", "bad"]).is_none());
+    let over = (0..=MAX_FEISHU_GROUPS_PER_BINDING).map(|i| format!("oc_{i}"));
+    assert!(FeishuScope::from_groups(over).is_none());
+    let at_bound = (0..MAX_FEISHU_GROUPS_PER_BINDING).map(|i| format!("oc_{i}"));
+    assert!(FeishuScope::from_groups(at_bound).unwrap().valid());
+    // Deserialization canonicalizes an unsorted stored list and refuses
+    // a duplicate, a malformed ID, a single-element list (that is the
+    // one-group shape) and an unknown field.
+    let unsorted: FeishuScope = serde_json::from_value(serde_json::json!({
+        "mode":"private_and_groups","chat_ids":["oc_b","oc_a"]
+    }))
+    .unwrap();
+    assert_eq!(unsorted.groups(), ["oc_a", "oc_b"]);
+    for bad in [
+        serde_json::json!({"mode":"private_and_groups","chat_ids":["oc_a","oc_a"]}),
+        serde_json::json!({"mode":"private_and_groups","chat_ids":["oc_a","x"]}),
+        serde_json::json!({"mode":"private_and_groups","chat_ids":["oc_a"]}),
+        serde_json::json!({"mode":"private_and_groups","chat_ids":[]}),
+        serde_json::json!({"mode":"private_and_groups","chat_ids":["oc_a","oc_b"],"group_names":{}}),
+    ] {
+        let accepted = serde_json::from_value::<FeishuScope>(bad.clone()).is_ok();
+        assert!(!accepted, "accepted {bad}");
+    }
+    // An over-bound wire list is read as sent — never normalized into a
+    // smaller valid scope (a duplicate stays a duplicate) — and is never
+    // valid, so the Host can answer the specific limit code.
+    let mut raw = vec!["oc_a".to_owned(); MAX_FEISHU_GROUPS_PER_BINDING + 1];
+    raw[1] = "oc_b".into();
+    let over: FeishuScope = serde_json::from_value(serde_json::json!({
+        "mode":"private_and_groups","chat_ids":raw
+    }))
+    .unwrap();
+    assert!(over.over_group_limit());
+    assert!(!over.valid());
+    assert_eq!(over.groups().len(), MAX_FEISHU_GROUPS_PER_BINDING + 1);
+    assert!(
+        ExternalAccessSettings::from_feishu_bindings([FeishuBinding {
+            scope: over,
+            ..binding("team-a", "cli_a")
+        }])
+        .is_err()
+    );
+    // A one-group record still reads and writes exactly as before.
+    let single: FeishuScope = serde_json::from_value(serde_json::json!({
+        "mode":"private_and_group","chat_id":"oc_a"
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&single).unwrap(),
+        serde_json::json!({"mode":"private_and_group","chat_id":"oc_a"})
+    );
+}
+
+#[test]
+fn feishu_multi_group_names_are_presentation_and_never_authority() {
+    let mut first = binding("team-a", "cli_a");
+    first.scope = FeishuScope::from_groups(["oc_a", "oc_b"]).unwrap();
+    first.group_names = [
+        ("oc_a".to_owned(), "Group A".to_owned()),
+        ("oc_b".to_owned(), "Group B".to_owned()),
+    ]
+    .into();
+    let saved = ExternalAccessSettings::from_feishu_bindings([first.clone()]).unwrap();
+    assert_eq!(saved.feishu_group_names.len(), 2);
+    assert!(
+        saved.feishu_group_name.is_none(),
+        "the list shape carries no single name"
+    );
+    assert_eq!(
+        saved.feishu_binding("team-a").unwrap().group_names,
+        first.group_names
+    );
+    // A renamed group keeps the connection: authority is IDs only.
+    let mut renamed = first.clone();
+    renamed.group_names.insert("oc_a".into(), "Renamed".into());
+    assert!(first.same_authority(&renamed));
+    let next = ExternalAccessSettings::from_feishu_bindings([renamed.clone()]).unwrap();
+    let mut old = ExternalAccessSettings::from_feishu_bindings([first.clone()]).unwrap();
+    old.feishu_reconnect = vec!["team-a".into()];
+    assert_eq!(
+        ExternalAccessSettings::retain_reconnect(&old, &next),
+        ["team-a"]
+    );
+    // Adding or removing one ID changes authority and drops the intent.
+    // Narrowing through `set_scope` drops the name of the group that left;
+    // assigning the scope alone would leave a stray name, which the
+    // constructor refuses (below) rather than silently drop.
+    let mut removed = renamed.clone();
+    removed.set_scope(FeishuScope::from_groups(["oc_a"]).unwrap());
+    assert!(removed.group_names.is_empty());
+    assert_eq!(removed.group_name.as_deref(), Some("Renamed"));
+    assert!(!renamed.same_authority(&removed));
+    let narrowed = ExternalAccessSettings::from_feishu_bindings([removed]).unwrap();
+    assert!(ExternalAccessSettings::retain_reconnect(&old, &narrowed).is_empty());
+    // A name for an ID outside the audience is refused, not dropped.
+    let mut stray = first.clone();
+    stray.group_names.insert("oc_z".into(), "Stray".into());
+    assert_eq!(
+        ExternalAccessSettings::from_feishu_bindings([stray]).unwrap_err(),
+        "feishu_group_invalid"
+    );
+    // The single shape carries one name and no list; the list shape no single name.
+    let mut mixed = binding("team-a", "cli_a");
+    mixed.scope = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_a".into(),
+    };
+    mixed.group_name = Some("Group A".into());
+    mixed.group_names.insert("oc_a".into(), "Group A".into());
+    assert_eq!(
+        ExternalAccessSettings::from_feishu_bindings([mixed]).unwrap_err(),
+        "feishu_group_invalid"
+    );
+    // Display names have their own budget and never crowd IDs out of the
+    // authority budget, and they never refuse a save: when they exceed it,
+    // names are dropped (the projection shows the ID) and every binding and
+    // chat ID stays exactly as requested.
+    let ids: Vec<String> = (0..50).map(|i| format!("oc_{i}")).collect();
+    let mut many = binding("team-a", "cli_a");
+    many.scope = FeishuScope::from_groups(ids.clone()).unwrap();
+    many.group_names = ids
+        .iter()
+        .map(|id| (id.clone(), "名".repeat(120)))
+        .collect();
+    let trimmed = ExternalAccessSettings::from_feishu_bindings([many.clone()]).unwrap();
+    assert_eq!(trimmed.feishu_binding("team-a").unwrap().scope, many.scope);
+    assert!(trimmed.feishu_group_names_bytes().is_some());
+    assert!(trimmed.feishu_binding("team-a").unwrap().group_names.len() < 50);
+    // Later bindings lose their names first: a first binding's single name
+    // survives while an over-budget later list is trimmed to what fits.
+    let mut late = binding("team-b", "cli_b");
+    late.scope = FeishuScope::from_groups((0..100).map(|i| format!("oc_{i}"))).unwrap();
+    late.group_names = (0..100)
+        .map(|i| (format!("oc_{i}"), "名".repeat(120)))
+        .collect();
+    let mut first_small = binding("team-a", "cli_a");
+    first_small.scope = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_a".into(),
+    };
+    first_small.group_name = Some("Group A".into());
+    let pair = ExternalAccessSettings::from_feishu_bindings([first_small, late]).unwrap();
+    assert_eq!(pair.feishu_group_name.as_deref(), Some("Group A"));
+    assert!(pair.feishu_bindings[0].group_names.len() < 100);
+    assert!(pair.feishu_group_names_bytes().is_some());
+    many.group_names = ids
+        .iter()
+        .map(|id| (id.clone(), format!("Group {}", &id[3..])))
+        .collect();
+    let settings = ExternalAccessSettings::from_feishu_bindings([many]).unwrap();
+    assert!(settings.feishu_bindings_bytes().unwrap() < 8 * 1024);
+    assert!(settings.feishu_group_names_bytes().is_some());
+    let round: ExternalAccessSettings =
+        serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+    assert_eq!(round, settings);
+    assert_eq!(
+        round.feishu_binding("team-a").unwrap().scope.groups().len(),
+        50
+    );
+    // The per-binding bound itself is accepted: 200 IDs with short names.
+    let ids: Vec<String> = (0..MAX_FEISHU_GROUPS_PER_BINDING)
+        .map(|i| format!("oc_{i}"))
+        .collect();
+    let mut full = binding("team-a", "cli_a");
+    full.scope = FeishuScope::from_groups(ids.clone()).unwrap();
+    full.group_names = ids.iter().map(|id| (id.clone(), id.clone())).collect();
+    let full = ExternalAccessSettings::from_feishu_bindings([full]).unwrap();
+    assert_eq!(
+        full.feishu_binding("team-a").unwrap().scope.groups().len(),
+        MAX_FEISHU_GROUPS_PER_BINDING
+    );
+    assert_eq!(
+        full.feishu_binding("team-a").unwrap().group_names.len(),
+        MAX_FEISHU_GROUPS_PER_BINDING
+    );
+}
+
+#[test]
+fn feishu_set_scope_keeps_only_the_presentation_that_still_applies() {
+    let mut b = binding("team-a", "cli_a");
+    b.scope = FeishuScope::PrivateAndGroup {
+        chat_id: "oc_a".into(),
+    };
+    b.group_name = Some("Group A".into());
+    // Single → multi: the single name becomes the name of its ID.
+    b.set_scope(FeishuScope::from_groups(["oc_a", "oc_b"]).unwrap());
+    assert!(b.group_name.is_none());
+    assert_eq!(
+        b.group_names.get("oc_a").map(String::as_str),
+        Some("Group A")
+    );
+    // Multi → single: the list collapses to that one name.
+    b.set_scope(FeishuScope::PrivateAndGroup {
+        chat_id: "oc_a".into(),
+    });
+    assert!(b.group_names.is_empty());
+    assert_eq!(b.name_of("oc_a"), Some("Group A"));
+    // Clearing drops every name.
+    b.set_scope(FeishuScope::PrivateOnly);
+    assert!(b.group_name.is_none() && b.group_names.is_empty());
+    assert!(ExternalAccessSettings::from_feishu_bindings([b]).is_ok());
 }

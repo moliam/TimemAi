@@ -154,30 +154,51 @@ case "$1" in
       *) exit 1 ;;
     esac ;;
   api)
+    # The joined-group list is read only through `im +chat-list` (below);
+    # the other API calls are the identity probes.
     case "$3" in
-      */chats/oc_alpha/members/is_in_chat|*/chats/oc_beta/members/is_in_chat)
-        echo '{"ok":true,"identity":"bot","data":{"is_in_chat":true}}' ;;
-      */members/is_in_chat)
-        echo '{"ok":true,"identity":"bot","data":{"is_in_chat":false}}' ;;
       *) echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"open_id\":\"ou_bota\",\"app_name\":\"Bot A\"}}" ;;
     esac ;;
   im)
-    # The connection's short-lived calls. +messages-reply appends its
-    # arguments and the stdin text to replies.log; mget prints mget.json
-    # (the real shape: data.messages[] with the rendered `content`); the
-    # download writes payload.bin to --output (or 2 MiB + 1 bytes when
-    # `oversize` exists) and answers with data.saved_path like the CLI.
+    # The connection's short-lived calls. +chat-list prints the groups the
+    # bot has joined, two pages: alpha, then beta behind cursor2. A group
+    # named in $FAKE_DIR/left_groups (one chat_id per line) is omitted as a
+    # bot that left it would be. +messages-reply appends its arguments and
+    # the stdin text to replies.log; mget prints mget.json (the real shape:
+    # data.messages[] with the rendered `content`); the download writes
+    # payload.bin to --output (or 2 MiB + 1 bytes when `oversize` exists)
+    # and answers with data.saved_path like the CLI.
+    left() { [ -f "$FAKE_DIR/left_groups" ] && grep -qx "$1" "$FAKE_DIR/left_groups"; }
+    page() { # page <has_more> <page_token> <chat_id>... -> the joined groups of this page, minus the left ones
+      h="$1"; t="$2"; shift 2; first=1; out="["
+      for c in "$@"; do
+        left "$c" && continue
+        case "$c" in oc_alpha) n="Group A" ;; oc_beta) n="Group B" ;; oc_gamma) n="Group C" ;; *) n="Group ${c#oc_}" ;; esac
+        [ "$first" = 1 ] || out="$out,"; first=0
+        out="$out{\"chat_id\":\"$c\",\"name\":\"$n\",\"ignored\":\"never project\"}"
+      done
+      echo "{\"ok\":true,\"identity\":\"bot\",\"data\":{\"chats\":$out],\"has_more\":$h,\"page_token\":\"$t\"}}"
+    }
     case "$2" in
       +chat-list)
+        # list_hold: every joined-list call parks until list_release exists
+        # (a proof in flight), so a test can observe what runs beside it.
+        if [ -f "$FAKE_DIR/list_hold" ]; then
+          while [ ! -f "$FAKE_DIR/list_release" ]; do sleep 0.02; done
+        fi
+        # chat_pages: scripted pages for the proof tests, one per line as
+        # `<cursor>\t<page json>`; the first page has the empty cursor. A
+        # cursor with no line is a page the CLI fails on (exit 1).
+        if [ -f "$FAKE_DIR/chat_pages" ]; then
+          tok=""; for a in "$@"; do case "$a" in --page-token=*) tok="${a#--page-token=}" ;; esac; done
+          line="$(awk -F'\t' -v c="$tok" '$1 == c { print $2; exit }' "$FAKE_DIR/chat_pages")"
+          [ -n "$line" ] && { echo "$line"; exit 0; }
+          exit 1
+        fi
         case "$*" in
-          *--page-token=cursor2*) echo '{"ok":true,"identity":"bot","data":{"chats":[{"chat_id":"oc_beta","name":"Group B","ignored":"never project"}],"has_more":false,"page_token":""}}' ;;
-          *) echo '{"ok":true,"identity":"bot","data":{"chats":[{"chat_id":"oc_alpha","name":"Group A","ignored":"never project"}],"has_more":true,"page_token":"cursor2"}}' ;;
-        esac ;;
-      chats)
-        case "$*" in
-          *oc_alpha*) echo '{"ok":true,"identity":"bot","data":{"chat_mode":"group","name":"Group A"}}' ;;
-          *oc_beta*) echo '{"ok":true,"identity":"bot","data":{"chat_mode":"topic","name":"Group B"}}' ;;
-          *) exit 1 ;;
+          # third_group: the bot has also joined oc_gamma (behind the cursor).
+          *--page-token=cursor2*) if [ -f "$FAKE_DIR/third_group" ]; then page false "" oc_beta oc_gamma; else page false "" oc_beta; fi ;;
+          *) page true cursor2 oc_alpha ;;
         esac ;;
       +messages-reply)
         printf -- '--- reply\n' >> "$FAKE_DIR/replies.log"
@@ -358,6 +379,15 @@ impl FakeCli {
             .filter(|line| line.ends_with(tail))
             .count()
     }
+
+    /// Calls whose argument list contains `part`, cursor pages included.
+    pub(in crate::server) fn calls_containing(&self, part: &str) -> usize {
+        std::fs::read_to_string(self.root.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(part))
+            .count()
+    }
 }
 
 #[cfg(unix)]
@@ -410,6 +440,7 @@ fn saved_feishu(profile: &str, app_id: &str) -> ExternalAccessSettings {
         app_id: Some(app_id.to_string()),
         scope: Default::default(),
         group_name: None,
+        group_names: std::collections::BTreeMap::new(),
     }])
     .unwrap()
 }
@@ -421,6 +452,7 @@ fn saved_feishu_many(bindings: &[(&str, &str)]) -> ExternalAccessSettings {
             app_id: Some(app_id.to_string()),
             scope: Default::default(),
             group_name: None,
+            group_names: std::collections::BTreeMap::new(),
         }
     }))
     .unwrap()
@@ -769,6 +801,7 @@ fn legacy_single_field_update_cannot_overwrite_a_multi_binding_agent() {
             app_id: Some("cli_a".into()),
             scope: Default::default(),
             group_name: None,
+            group_names: std::collections::BTreeMap::new(),
         }]
     );
     // A list the client misremembers is a conflict, never a silent rewrite.
@@ -1327,6 +1360,7 @@ async fn a_frozen_team_member_keeps_its_bindings_but_cannot_change_or_start_them
             app_id: Some("cli_a".to_string()),
             scope: Default::default(),
             group_name: None,
+            group_names: std::collections::BTreeMap::new(),
         }],
         ..ExternalAccessSettings::default()
     };
@@ -3372,4 +3406,536 @@ async fn feishu_scope_changes_invalidate_an_unconsumed_confirmation() {
     );
     assert!(matches!(take(Some(&a)), Err(CONFLICT)));
     assert!(matches!(take(Some(&b)), Err(CONFLICT)));
+}
+
+/// `verify_groups` proves an audience against a scripted joined list. Every
+/// negative is table-driven: the proof reports nonmembership only when the
+/// complete list was read and lacks the ID; anything that cuts the walk
+/// short (a failing page, a loop, a page listed twice, a malformed required
+/// ID, a CLI that cannot be reached) is "unavailable", never "not in".
+#[cfg(unix)]
+#[tokio::test]
+async fn feishu_group_proof_reports_nonmembership_only_from_a_complete_list() {
+    let cli = FakeCli::install();
+    let identity = feishu_process::Identity {
+        profile: "team-a".into(),
+        app_id: "cli_a".into(),
+        user_open_id: "ou_usera".into(),
+        user_name: None,
+        bot_open_id: "ou_bota".into(),
+        bot_name: "Bot A".into(),
+    };
+    let page = |has_more: bool, token: &str, ids: &[(&str, &str)]| {
+        let chats: Vec<String> = ids
+            .iter()
+            .map(|(id, name)| format!(r#"{{"chat_id":"{id}","name":"{name}"}}"#))
+            .collect();
+        format!(
+            r#"{{"ok":true,"identity":"bot","data":{{"chats":[{}],"has_more":{has_more},"page_token":"{token}"}}}}"#,
+            chats.join(",")
+        )
+    };
+    let script = |pages: &[(String, String)]| {
+        std::fs::write(
+            cli.root.join("chat_pages"),
+            pages
+                .iter()
+                .map(|(cursor, body)| format!("{cursor}\t{body}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    };
+    let both: Vec<String> = vec!["oc_alpha".to_owned(), "oc_beta".to_owned()];
+    let alpha_only: Vec<String> = vec!["oc_alpha".to_owned()];
+    // Complete over two pages, both required present: proven with names.
+    script(&[
+        (
+            "".into(),
+            page(true, "c2", &[("oc_x", "X"), ("oc_alpha", "Group A")]),
+        ),
+        ("c2".into(), page(false, "", &[("oc_beta", "Group B")])),
+    ]);
+    let proof = feishu_process::verify_groups(&identity, &both)
+        .await
+        .unwrap();
+    assert_eq!(
+        proof.names,
+        [
+            ("oc_alpha".to_owned(), "Group A".to_owned()),
+            ("oc_beta".to_owned(), "Group B".to_owned()),
+        ]
+        .into_iter()
+        .collect()
+    );
+    // Complete, one required ID missing: explicit nonmembership.
+    script(&[("".into(), page(false, "", &[("oc_alpha", "Group A")]))]);
+    assert_eq!(
+        feishu_process::verify_groups(&identity, &both).await,
+        Err(feishu_process::GroupProofFailure::NotIn("oc_beta".into()))
+    );
+    // A required ID that is only on the next page is proven by reading on.
+    script(&[
+        (
+            "".into(),
+            page(true, "c2", &[("oc_x", "X"), ("oc_alpha", "Group A")]),
+        ),
+        ("c2".into(), page(true, "c3", &[("oc_beta", "Group B")])),
+        ("c3".into(), page(false, "", &[("oc_y", "Y")])),
+    ]);
+    assert!(feishu_process::verify_groups(&identity, &both)
+        .await
+        .is_ok());
+    // Cut short: every one of these is unavailable, never nonmembership.
+    let cases: Vec<(&str, Vec<(String, String)>, Vec<String>)> = vec![
+        (
+            "the list continues but the next page fails",
+            vec![("".into(), page(true, "c2", &[("oc_x", "X")]))],
+            both.clone(),
+        ),
+        (
+            "the list continues past the page bound",
+            (0..20)
+                .map(|i| {
+                    (
+                        if i == 0 {
+                            String::new()
+                        } else {
+                            format!("c{i}")
+                        },
+                        page(true, &format!("c{}", i + 1), &[(&format!("oc_x{i}"), "X")]),
+                    )
+                })
+                .collect(),
+            both.clone(),
+        ),
+        (
+            "a cursor that hands back an earlier page (loop)",
+            vec![
+                ("".into(), page(true, "c2", &[("oc_x", "X")])),
+                ("c2".into(), page(true, "c2", &[("oc_y", "Y")])),
+            ],
+            both.clone(),
+        ),
+        (
+            "a cursor on the very page that completed the set hands back an earlier page",
+            vec![
+                (
+                    "".into(),
+                    page(true, "c2", &[("oc_x", "X"), ("oc_alpha", "Group A")]),
+                ),
+                ("c2".into(), page(true, "c2", &[("oc_beta", "Group B")])),
+            ],
+            both.clone(),
+        ),
+        (
+            "the same group listed on two pages",
+            vec![
+                (
+                    "".into(),
+                    page(true, "c2", &[("oc_x", "X"), ("oc_alpha", "Group A")]),
+                ),
+                ("c2".into(), page(false, "", &[("oc_alpha", "Group A")])),
+            ],
+            both.clone(),
+        ),
+        (
+            "a malformed required ID is refused, not filtered",
+            vec![("".into(), page(false, "", &[("oc_alpha", "Group A")]))],
+            vec!["oc_alpha".into(), "not an id".into()],
+        ),
+        ("a page the CLI cannot answer", vec![], alpha_only.clone()),
+    ];
+    for (name, pages, required) in cases {
+        script(&pages);
+        assert_eq!(
+            feishu_process::verify_groups(&identity, &required).await,
+            Err(feishu_process::GroupProofFailure::Unavailable),
+            "{name}"
+        );
+    }
+    // A group the bot left is simply not in the list: explicit nonmembership.
+    std::fs::remove_file(cli.root.join("chat_pages")).unwrap();
+    std::fs::write(cli.root.join("left_groups"), "oc_beta\n").unwrap();
+    assert_eq!(
+        feishu_process::verify_groups(&identity, &both).await,
+        Err(feishu_process::GroupProofFailure::NotIn("oc_beta".into()))
+    );
+    std::fs::remove_file(cli.root.join("left_groups")).unwrap();
+}
+
+/// One binding, several explicitly selected groups: additions are proven
+/// from one fresh joined list and need the confirmation; the saved audience
+/// is a canonical ID list with presentation names; a real @ in each
+/// selected group is admitted and one in any other group is silently
+/// dropped; narrowing (even with the CLI unreachable) and an order-only
+/// difference need neither confirmation nor the CLI, and only a real
+/// authority change revokes the running listener.
+#[cfg(unix)]
+#[tokio::test]
+async fn feishu_multi_group_binding_admits_exactly_the_selected_groups() {
+    use crate::server::agent_api;
+    let cli = FakeCli::install();
+    let mut state = crate::server::tests::routing_test_state();
+    let log_path = cli.root.join("runtime.log");
+    state.runtime_log =
+        crate::runtime_log::RuntimeLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    let id = crate::server::tests::register_real_worker(&state, "FEISHU_MULTI_GROUP");
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .external_access = saved_feishu("team-a", "cli_a");
+    let epoch = *state.mem_epoch.read().unwrap();
+    let profile = "team-a";
+    let key = Key::new(&id, profile);
+    let private = FeishuScope::PrivateOnly;
+    let both = FeishuScope::from_groups(["oc_alpha", "oc_beta"]).unwrap();
+    let alpha = FeishuScope::from_groups(["oc_alpha"]).unwrap();
+    let payload = |prior: &FeishuScope, next: &FeishuScope, confirm: Option<bool>| {
+        let mut edit = json!({"profile":profile,"scope":next});
+        if let Some(confirm) = confirm {
+            edit["confirm_group"] = json!(confirm);
+        }
+        json!({
+            "mem_epoch":epoch, "feishu_profiles":[profile],
+            "previous":{"feishu_profiles":[profile],"feishu_scopes":[{"profile":profile,"scope":prior}]},
+            "feishu_scopes":[edit],
+        })
+    };
+    let scope_of =
+        |body: &serde_json::Value| projected_scope(&body["feishu_bindings"][0]["scope"]).unwrap();
+    let link_id = || {
+        state
+            .external_access
+            .locked()
+            .unwrap()
+            .bindings
+            .get(&key)
+            .and_then(|b| b.link.as_ref())
+            .map(feishu_link::Link::id)
+    };
+    let connect = |scope: FeishuScope| {
+        let state = state.clone();
+        let id = id.clone();
+        async move {
+            let claim = claim_recovery(&state, Purpose::Manual).await.unwrap();
+            let ticket = claim["ticket"].as_str().unwrap();
+            let row = claimed_items(&claim)
+                .into_iter()
+                .find(|r| r["session_id"] == id && r["profile"] == profile)
+                .unwrap();
+            assert_eq!(projected_scope(&row["scope"]), Some(scope.clone()));
+            // A Start that echoes a different audience than the saved one
+            // is refused: the user confirmed exactly this list.
+            let mut wrong = scope.clone();
+            if let FeishuScope::PrivateAndGroups { chat_ids } = &mut wrong {
+                let mut ids = chat_ids.to_vec();
+                ids.pop();
+                wrong = FeishuScope::from_groups(ids).unwrap_or(FeishuScope::PrivateOnly);
+            }
+            if wrong != scope {
+                assert!(matches!(
+                    take_scoped_recovery(
+                        &state,
+                        &id,
+                        profile,
+                        epoch,
+                        ticket,
+                        Purpose::Manual,
+                        Some(&wrong)
+                    ),
+                    Err(CONFLICT)
+                ));
+            }
+            let response = recover(
+                State((state.clone(), 0)),
+                ConnectInfo(loopback()),
+                web_headers(),
+                Json(RecoveryRequest::Start {
+                    ticket: ticket.to_owned(),
+                    mem_epoch: epoch,
+                    session_id: id,
+                    profile: profile.into(),
+                    feishu_scope: Some(scope),
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{:?}",
+                json_response(response).await
+            );
+        }
+    };
+    let event = |message_id: &str, chat_id: &str| {
+        json!({"type":feishu_process::EVENT,"message_type":"text","message_id":message_id,
+        "sender_id":"ou_usera","sender_type":"user","chat_type":"group","chat_id":chat_id,
+        "content":"@Bot A question","mentions":[{"id":"ou_bota","key":"@_user_1","name":"Bot A"}]})
+    };
+    // Wait for the next admitted request of this Agent beyond `known`.
+    let admit = |state: &AppState, id: &str, known: Vec<String>| {
+        let state = state.clone();
+        let id = id.to_owned();
+        async move {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(admitted) = agent_api::test_api::admitted(&state, &id)
+                    .into_iter()
+                    .find(|(key, _, _)| !known.contains(key))
+                {
+                    break admitted;
+                }
+                assert!(Instant::now() < deadline, "group request was not admitted");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    connect(private.clone()).await;
+    let first = link_id().unwrap();
+    // Adding IDs needs the per-binding confirmation; nothing is persisted.
+    let (status, body) = scope_put(&state, &id, payload(&private, &both, Some(false))).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("feishu_group_confirm_required")
+        )
+    );
+    assert_eq!(link_id(), Some(first));
+    // Every refusal is one bounded-log line with its exact code and nothing
+    // that names the user's data: no body, profile, App ID or chat ID.
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let line = log
+        .lines()
+        .rfind(|line| line.contains("\"external_access_put\""))
+        .unwrap_or_default();
+    assert!(
+        line.contains("\"outcome\":\"feishu_group_confirm_required\""),
+        "{log}"
+    );
+    for secret in [
+        "oc_alpha",
+        "oc_beta",
+        "team-a",
+        "cli_a",
+        "feishu_scopes",
+        "confirm_group",
+    ] {
+        assert!(!line.contains(secret), "{secret} leaked into {line}");
+    }
+    // Over the per-binding bound is refused before any CLI call.
+    let over: Vec<String> = (0..=agent_core::session_store::MAX_FEISHU_GROUPS_PER_BINDING)
+        .map(|i| format!("oc_{i}"))
+        .collect();
+    let over_scope = json!({"mode":"private_and_groups","chat_ids":over});
+    let mut over_edit = payload(&private, &both, Some(true));
+    over_edit["feishu_scopes"][0]["scope"] = over_scope;
+    let (status, body) = scope_put(&state, &id, over_edit).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("feishu_group_limit"))
+    );
+    // A duplicate or one-element list is malformed wire (refused by the
+    // scope type itself, so the route answers `feishu_group_invalid` as for
+    // any malformed `feishu_scopes`); the type-level cases are in Core.
+    // The list proves both additions in one walk: alpha on page one, beta
+    // behind the cursor, so exactly one traversal of two pages.
+    let list_before = cli.calls_containing("im +chat-list --as bot --types group");
+    let (status, body) = scope_put(&state, &id, payload(&private, &both, Some(true))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cli.calls_containing("im +chat-list --as bot --types group") - list_before,
+        2
+    );
+    assert_eq!(
+        cli.calls("members/is_in_chat"),
+        0,
+        "membership is proven by the list only"
+    );
+    assert_eq!(cli.calls("im chats get"), 0);
+    assert_eq!(
+        body["feishu_bindings"][0]["scope"],
+        json!({"mode":"private_and_groups","chat_ids":["oc_alpha","oc_beta"],"group_names":{"oc_alpha":"Group A","oc_beta":"Group B"}})
+    );
+    assert_eq!(body["feishu_multi_group_supported"], true);
+    assert_eq!(
+        body["feishu_running"], false,
+        "a saved scope change revokes the old listener"
+    );
+    assert_eq!(link_id(), None);
+    let saved = state.sessions.lock().unwrap()[&id].external_access.clone();
+    assert_eq!(saved.feishu_binding(profile).unwrap().scope, both);
+    connect(both.clone()).await;
+    let both_link = link_id().unwrap();
+    // A real @ in each selected group is admitted, naming that group.
+    cli.push_event(&event("om_multi_a", "oc_alpha"));
+    let (request_a, text_a, _) = admit(&state, &id, Vec::new()).await;
+    assert!(
+        text_a.contains(r#""group_id":"oc_alpha""#) && text_a.contains(r#""group_name":"Group A""#),
+        "{text_a}"
+    );
+    let (context, worker) = agent_api::test_api::request_scope(&state, &request_a);
+    let late = agent_api::test_api::reply_event(
+        &state,
+        &id,
+        &request_a,
+        "old audience must not receive this",
+        true,
+    );
+    cli.push_event(&event("om_multi_b", "oc_beta"));
+    let (_, text_b, _) = admit(&state, &id, vec![request_a.clone()]).await;
+    assert!(
+        text_b.contains(r#""group_id":"oc_beta""#) && text_b.contains(r#""group_name":"Group B""#),
+        "{text_b}"
+    );
+    // A group the user did not select — joined (`oc_gamma`) or not
+    // (`oc_x`) — is silently dropped: no admission, no reply, no reaction.
+    let admitted_before = agent_api::test_api::admitted(&state, &id).len();
+    cli.push_event(&event("om_multi_c", "oc_gamma"));
+    cli.push_event(&event("om_multi_x", "oc_x"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        agent_api::test_api::admitted(&state, &id).len(),
+        admitted_before
+    );
+    assert!(cli.replies().is_empty());
+    // Order alone is not a change: no confirmation, no CLI, the listener
+    // keeps running.
+    let reordered = FeishuScope::from_groups(["oc_beta", "oc_alpha"]).unwrap();
+    assert_eq!(reordered, both, "canonical: the same set in any order");
+    let (status, body) = scope_put(&state, &id, payload(&both, &reordered, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(link_id(), Some(both_link));
+    assert_eq!(scope_of(&body), both);
+    // The discovery slot is held for the whole addition proof, not only
+    // at the entry check: park the proof on the CLI's first list page and
+    // observe that a metadata listing is refused busy until it releases.
+    std::fs::write(cli.root.join("third_group"), "").unwrap();
+    std::fs::write(cli.root.join("list_hold"), "").unwrap();
+    let list_calls = cli.calls_containing("im +chat-list --as bot --types group");
+    let wide = FeishuScope::from_groups(["oc_alpha", "oc_beta", "oc_gamma"]).unwrap();
+    let saving = {
+        let state = state.clone();
+        let id = id.clone();
+        let (profile, epoch) = (profile.to_owned(), epoch);
+        let (prior, next) = (both.clone(), wide.clone());
+        tokio::spawn(async move {
+            scope_put(
+                &state,
+                &id,
+                json!({
+                    "mem_epoch":epoch, "feishu_profiles":[profile],
+                    "previous":{"feishu_profiles":[profile],"feishu_scopes":[{"profile":profile,"scope":prior}]},
+                    "feishu_scopes":[{"profile":profile,"scope":next,"confirm_group":true}],
+                }),
+            )
+            .await
+        })
+    };
+    // Drive the save until the fake CLI has been asked for the list page.
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if cli.calls_containing("im +chat-list --as bot --types group") > list_calls {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(parked.is_ok(), "the proof never reached the CLI");
+    let listing = feishu_groups(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path(id.clone()),
+        web_headers(),
+        Ok(Json(GroupsRequest {
+            profile: profile.into(),
+            page_token: None,
+        })),
+    )
+    .await;
+    assert_eq!(
+        listing.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a listing ran beside an addition proof"
+    );
+    assert_eq!(
+        json_response(listing).await.1["error"],
+        "external_access_busy"
+    );
+    // A pure narrowing takes no slot and is saved even now.
+    let (status, body) = scope_put(&state, &id, payload(&wide, &alpha, None)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("external_access_busy")),
+        "the update lock serializes saves"
+    );
+    std::fs::write(cli.root.join("list_release"), "").unwrap();
+    let (status, body) = saving.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(scope_of(&body), wide);
+    std::fs::remove_file(cli.root.join("list_hold")).unwrap();
+    std::fs::remove_file(cli.root.join("list_release")).unwrap();
+    std::fs::remove_file(cli.root.join("third_group")).unwrap();
+    let listing = feishu_groups(
+        State((state.clone(), 0)),
+        ConnectInfo(loopback()),
+        Path(id.clone()),
+        web_headers(),
+        Ok(Json(GroupsRequest {
+            profile: profile.into(),
+            page_token: None,
+        })),
+    )
+    .await;
+    assert_eq!(
+        listing.status(),
+        StatusCode::OK,
+        "the slot is free once the proof is done"
+    );
+    // Back to the two-group audience the rest of this test continues from.
+    let (status, body) = scope_put(&state, &id, payload(&wide, &both, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(link_id(), None);
+    connect(both.clone()).await;
+    let both_link = link_id().unwrap();
+    // Narrowing to one group needs no CLI either: prove it with a CLI
+    // that answers nothing at all.
+    let narrow = payload(&both, &alpha, None);
+    std::fs::write(cli.root.join("chat_pages"), "\tnot json").unwrap();
+    let list_calls = cli.calls_containing("im +chat-list --as bot --types group");
+    let (status, body) = scope_put(&state, &id, narrow).await;
+    std::fs::remove_file(cli.root.join("chat_pages")).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        cli.calls_containing("im +chat-list --as bot --types group"),
+        list_calls
+    );
+    assert_eq!(
+        body["feishu_bindings"][0]["scope"],
+        json!({"mode":"private_and_group","chat_id":"oc_alpha","group_name":"Group A"})
+    );
+    assert_eq!(link_id(), None);
+    assert!(!state.external_access.holds_link(&key, epoch, both_link));
+    // The old audience's permits are closed: a late reply records nothing
+    // and no request of that audience is still admitted.
+    agent_api::record_topic(&state, &id, &context, &worker, late);
+    assert!(agent_api::test_api::admitted(&state, &id).is_empty());
+    assert!(cli.replies().is_empty());
+    connect(alpha.clone()).await;
+    assert!(link_id().is_some());
+    // Clearing is a narrowing too.
+    let (status, body) = scope_put(&state, &id, payload(&alpha, &private, None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(scope_of(&body), private);
+    assert_eq!(*state.mem_epoch.read().unwrap(), epoch);
+    assert_eq!(
+        body["feishu_bindings"][0]["scope"],
+        serde_json::json!({"mode":"private_only"})
+    );
 }

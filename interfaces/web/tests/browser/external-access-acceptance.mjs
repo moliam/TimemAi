@@ -310,7 +310,7 @@ const panelState = `(() => {
     notice: dialog.querySelector('.external-access-notice')?.textContent ?? null,
     confirm: dialog.querySelector('.external-access-confirm')?.textContent ?? null,
     status: [...dialog.querySelectorAll('.external-access-status')].map((node) => ({ listening: !!node.querySelector(".external-access-dot.listening"), saved: !!node.querySelector(".external-access-dot.saved"), text: node.textContent })),
-    discovered: [...dialog.querySelectorAll('.external-access-panel > fieldset > .external-access-hint')].map((node) => node.textContent).find((text) => /发现|Found/.test(text)) ?? null,
+    localBots: dialog.querySelector('.external-access-feishu-section')?.textContent ?? null,
     askButton: (() => { const button = dialog.querySelector('.external-access-ask-button'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
     probeButton: (() => { const button = dialog.querySelector('.external-access-probe'); return button ? { text: button.textContent, disabled: button.disabled } : null; })(),
     visible: rect.width > 0 && rect.height > 0, left: Math.round(rect.left), right: Math.round(rect.right),
@@ -838,8 +838,8 @@ async function main() {
 
     // 7c. Three natural-language paths on the Feishu tab.
     await browser.evaluate(`document.querySelector('dialog.external-access [role="tab"]:nth-child(2)').click()`);
-    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.discovered && current; }, "discovered-bots intro");
-    assert(/发现 4 个本机飞书机器人，可同时连接多个。/.test(state.discovered) && /同一个 Agent 可以同时连接多个飞书机器人/.test(state.text), `discovered intro names the count and the multi-binding rule: ${state.discovered}`);
+    state = await waitFor(async () => { const current = await browser.evaluate(panelState); return current.tab === "飞书" && current.localBots && current; }, "local bot controls");
+    assert(state.localBots === "本机机器人（4）" && state.feishu.filter(row => !row.saved).length === 4, "compact label and one direct control per local bot");
     const putsBeforeProbes = host.state.puts.length;
     assert(state.askButton?.text === "让 AI 帮我连接" && !state.askButton.disabled, `ask-the-Agent entry: ${JSON.stringify(state.askButton)}`);
     // 7c-1: App ID probe says the CLI is not logged in -> plain-language login guidance, draft untouched.
@@ -905,14 +905,15 @@ async function main() {
 
     // 9. Escape closes the panel without changes and sends nothing.
     const commandsBeforeClose = host.commands.length;
-    await browser.evaluate(`document.querySelector('dialog.external-access').dispatchEvent(new Event('cancel', { cancelable: true }))`);
+    await browser.evaluate(`document.querySelector('dialog.external-access .external-access-heading .icon-button:last-child').focus()`);
+    for (const type of ["keyDown", "keyUp"]) await browser.call("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await waitFor(async () => !(await browser.evaluate(panelState)), "Escape closes the panel");
     assert(host.commands.length === commandsBeforeClose, "closing sends no command");
     // Opening, probing, saving and closing never talk to the model; only the explicit
     // "let the AI help me connect" click does, exactly once.
     const prompts = promptCommands(host, before);
     assert(prompts.length === 1 && prompts[0].text.startsWith("使用 timem-aboutme skill 帮我连接到我的飞书机器人"), `exactly one prompt, the explicit guidance request: ${JSON.stringify(prompts)}`);
-    console.log("PASS external-access acceptance: mark hover, no row tint, working mark breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, explicit connect (offer → confirm → restored → close → refresh), discovered-bots intro, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
+    console.log("PASS external-access acceptance: mark hover, no row tint, working mark breathes colour (ordinary dot does not), live updates, flag-gated menu, no prompt except explicit ask, GET/PUT with previous+mem_epoch, inherit label, explicit allow without flag, App ID unique/ambiguous/unknown, no user names, unsaved-close confirm, 409 keeps conflict notice, explicit connect (offer → confirm → restored → close → refresh), local bot controls, probe unauthenticated/not_found/ready (no auto-save), ask-the-Agent prompt with bot list, zh/en, 390px, Escape");
   } finally {
     await browser.close();
     await host.close();

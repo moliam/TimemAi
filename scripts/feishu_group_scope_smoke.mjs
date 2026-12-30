@@ -9,6 +9,21 @@
 // advertise feishu_scopes_supported, unless W3_FEISHU_DRIVER_ALLOW_BASELINE=1
 // selects the legacy baseline plumbing mode explicitly (phases 2-4 reported
 // "unsupported on base" instead of failing).
+//
+// Multi-group (frozen contract) is likewise REQUIRED through
+// `feishu_multi_group_supported:true` on the same GET (same opt-out, phases
+// 1c/4m/5 "unsupported on base"). Wire: 1 group = the legacy scalar
+// `private_and_group{chat_id}`, 2+ = `private_and_groups{chat_ids}` sorted by
+// ASCII, names never on the wire; `confirm_group` only when an edit ADDS an
+// ID. Proved here on a fake CLI whose joined list is paged (20/page, the
+// target on page 2), can be made unavailable at runtime, and logs every
+// group call: the Host must prove membership from a FRESH `--as bot --types
+// group` listing with bounded pagination (no per-ID probe), refuse invalid /
+// duplicate / >200 IDs (422) and settings over 16 KiB (413, early refusal
+// or bounded work) keeping the last settings, refuse an addition while the
+// listing is down (503 feishu_group_list_unavailable), and narrow without it. Runtime: >1 authorized real @ (A and B) answered on their own messages,
+// the joined-but-unselected C silent, and no stale permit for B after a
+// narrowing save on the same PID.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -18,7 +33,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { privatePutBody, scopePutBody, startBody, wireScope } from "./feishu_group_scope_wire.mjs";
+import { MAX_GROUP_IDS, draftScope, groupsScope, privatePutBody, scopeIds, sameAuthority, scopeEditsPutBody, scopePutBody, startBody, wireScope } from "./feishu_group_scope_wire.mjs";
 
 const binary = resolve(process.argv[2]);
 const evidencePath = resolve(process.argv[3]);
@@ -59,7 +74,7 @@ const model = createServer(async (req, res) => {
   const frames = JSON.stringify(parsed.messages);
   const keys = [...new Set(Array.from(frames.matchAll(/EXTERNAL_REQUEST_WHILE_WORKING request_id=(req_[0-9a-f]{32})/g), (m) => m[1]))];
   const keyText = (id) => (frames.split(`request_id=${id}`)[1] ?? "").split("EXTERNAL_REQUEST_WHILE_WORKING")[0];
-  const tagOf = (id) => keyText(id).match(/w3-(dm-plain|hold-dm|hold-after|comb-dm|group-a|thread|group-b|stranger|noment|nomention-false|cmd-status|live-group|live-after|sentinel|live-sentinel|generic)\b/)?.[0] ?? null;
+  const tagOf = (id) => keyText(id).match(/w3-(dm-plain|hold-dm|hold-after|comb-dm|group-a|thread|group-b|stranger|noment|nomention-false|cmd-status|live-group|live-after|sentinel|live-sentinel|multi-a2|multi-a|multi-b2|multi-b|multi-c|multi-sentinel|generic)\b/)?.[0] ?? null;
   // Admission is observed from the model's own input, never from what the
   // mock chooses to answer.
   for (const id of keys) if (!modelSaw.has(id)) { modelSaw.add(id); admittedKeys.set(tagOf(id), id); record("admitted", { key: id.slice(0, 12), tag: tagOf(id) }); }
@@ -160,8 +175,23 @@ const repliesPath = join(mem, "managed-replies.ndjson");
 const liveEvents = join(mem, "live-events.ndjson");
 const groupList = join(mem, "groups.json");
 await writeFile(liveEvents, "");
-const GROUPS = [{ chat_id: "oc_group_a", name: "A", chat_mode: "group" }, { chat_id: "oc_group_b", name: "B", chat_mode: "group" }, { chat_id: "oc_topic", name: "T", chat_mode: "topic" }];
+// Realistic joined list of the bot, paged 20 per page by the fake CLI:
+// page 1 = A + 19 pads, page 2 = B, C (joined, never selected), the topic
+// chat T and pads, then a block of 200 long-ID groups (85 chars each) the
+// 16 KiB limit probe selects in full. A on page 1 keeps the legacy phases
+// unchanged; B on page 2 proves the Host's membership proof walks pages.
+const pad = (n, from) => Array.from({ length: n }, (_, i) => ({ chat_id: `oc_pad_${String(from + i).padStart(3, "0")}`, name: `pad${from + i}`, chat_mode: "group" }));
+const LONG_ID = (i) => `oc_long_${String(i).padStart(3, "0")}_` + "x".repeat(85 - `oc_long_${String(i).padStart(3, "0")}_`.length);
+const LONG_GROUPS = Array.from({ length: MAX_GROUP_IDS }, (_, i) => ({ chat_id: LONG_ID(i), name: `long${i}`, chat_mode: "group" }));
+const GROUPS = [{ chat_id: "oc_group_a", name: "A", chat_mode: "group" }, ...pad(19, 0),
+  { chat_id: "oc_group_b", name: "B", chat_mode: "group" }, { chat_id: "oc_group_c", name: "C", chat_mode: "group" }, { chat_id: "oc_topic", name: "T", chat_mode: "topic" }, ...pad(16, 100), ...LONG_GROUPS];
 await writeFile(groupList, JSON.stringify(GROUPS));
+// The fake CLI reads `<list>.down` on every `im +chat-list`: present = the
+// listing is unavailable (non-zero exit) while every other call still works.
+const listingDown = async (down) => down ? writeFile(`${groupList}.down`, "") : rm(`${groupList}.down`, { force: true });
+// One JSON line per group-related fake CLI call ({kind,args,...}), as written
+// since the first call; the proof bound is read from here, never from clocks.
+const groupCalls = async () => existsSync(`${repliesPath}.groups-argv`) ? (await readFile(`${repliesPath}.groups-argv`, "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 const env = { PATH: `${join(mem, "bin")}:/usr/bin:/bin`, HOME: mem, USERPROFILE: mem, XDG_RUNTIME_DIR: mem, TMPDIR: mem,
   LARK_MOCK_REPLIES: repliesPath, LARK_MOCK_MANAGED_STOP: `${repliesPath}.stop`, LARK_MOCK_MANAGED_EVENTS_LIVE: liveEvents, LARK_MOCK_GROUP_LIST: groupList,
   TIMEM_NO_INDEPENDENT_SCOPE: "1", TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native",
@@ -195,6 +225,10 @@ const mention = () => [{ id: BOT, key: "@_user_1", name: "Fixture Bot" }];
 const pid0 = host.pid;
 
 const scopePut = async (id, current, mode, chat) => { const body = scopePutBody(current, "smoke-profile", mode, chat); record("scope_put_command", { body }); return api(settingsPath(id), { method: "PUT", body: JSON.stringify(body) }); };
+// A scope edit with an arbitrary (already wire-shaped) scope, e.g. the strict
+// negatives (duplicate, invalid, >200 IDs) the UI never produces.
+const rawScopePut = async (id, current, scope) => { const body = scopeEditsPutBody(current, [["smoke-profile", scope]]); record("scope_put_command", { body: { ...body, feishu_scopes: body.feishu_scopes.map((e) => ({ ...e, scope: { ...e.scope, chat_ids: e.scope.chat_ids ? `${e.scope.chat_ids.length} ids` : undefined } })) } }); return api(settingsPath(id), { method: "PUT", body: JSON.stringify(body) }); };
+const savedScope = (body) => body.feishu_bindings?.find((b) => b.profile === "smoke-profile")?.scope ?? null;
 // The initial private binding goes through the ordinary settings PUT (the
 // legacy, W2-tested path): profiles list only, no `feishu_scopes` at all.
 const privatePut = async (id, current) => api(settingsPath(id), { method: "PUT", body: JSON.stringify(privatePutBody(current, "smoke-profile")) });
@@ -232,11 +266,19 @@ try {
   const initial = await settings(id);
   record("capability", { status: initial.status, feishu_scopes_supported: initial.body.feishu_scopes_supported ?? null, body_keys: Object.keys(initial.body) });
   const supported = initial.body.feishu_scopes_supported === true;
+  const multiSupported = initial.body.feishu_multi_group_supported === true;
+  record("capability_multi", { feishu_multi_group_supported: initial.body.feishu_multi_group_supported ?? null });
   // Final gate: the feature is REQUIRED. Only an explicit opt-in
   // (W3_FEISHU_DRIVER_ALLOW_BASELINE=1) keeps the legacy baseline mode where
-  // phases 2-4 are reported "unsupported on base" instead of failing.
+  // phases 2-4 are reported "unsupported on base" instead of failing. The
+  // multi-group contract is required the same way (phases 1c/5/4m).
   const allowBaseline = process.env.W3_FEISHU_DRIVER_ALLOW_BASELINE === "1";
   if (!supported && !allowBaseline) throw new Error(`feishu_scopes_supported is not advertised by this Host (GET ${settingsPath(id)}); the group-scope feature is required. Set W3_FEISHU_DRIVER_ALLOW_BASELINE=1 only for a legacy baseline plumbing run.`);
+  // The multi-group contract is required the same way: a Host that advertises
+  // only the single-group shape fails the strict run here (phases 1c/5/4m
+  // are what prove it), and is reported "unsupported on base" only under the
+  // explicit legacy opt-out.
+  if (!multiSupported && !allowBaseline) throw new Error(`feishu_multi_group_supported is not advertised by this Host (GET ${settingsPath(id)}); the multi-group contract is required. Set W3_FEISHU_DRIVER_ALLOW_BASELINE=1 only for a legacy single-group baseline run.`);
 
   // ---------------------------------------------------------------- 1. default DM (private only)
   phase = "1 default DM";
@@ -276,6 +318,69 @@ try {
   await settled(sinceH);
   assert.equal(readReplies().filter((r) => r.message_id === "om_hold_dm").length, 2, "exactly progress + final on the held message");
   summary.holdGate = "held key: progress receipt, next response held, queued message admitted after release, final routed exactly";
+  record("phase_done", { ...summary });
+
+  // ---------------------------------------------------------------- 1c. strict shape and limits (multi-group contract; no runtime effect)
+  phase = "1c shape and limits";
+  if (!multiSupported) { summary.shapeLimits = "unsupported on base"; record("skipped", { reason: "feishu_multi_group_supported absent on this Host" }); }
+  else {
+    const before = await settings(id);
+    assert.equal(savedScope(before.body)?.mode, "private_only", "1c starts from the saved private binding");
+    const runningBefore = before.body.feishu_running;
+    const callsBefore = (await groupCalls()).length;
+    // Refused before any membership proof: the listing is never consulted for
+    // a scope the Host rejects by shape, and the running listener is kept.
+    const shapeCases = [
+      ["duplicate IDs", groupsScope(["oc_group_a", "oc_group_a"])],
+      ["invalid ID shape (space)", groupsScope(["oc_group_a", "oc_bad id"])],
+      ["non-chat ID prefix", groupsScope(["oc_group_a", "ou_owner"])],
+      ["empty ID", { mode: "private_and_groups", chat_ids: ["oc_group_a", ""] }],
+      ["zero IDs in multi shape", { mode: "private_and_groups", chat_ids: [] }],
+    ];
+    for (const [what, scope] of shapeCases) {
+      const refused = await rawScopePut(id, before.body, scope);
+      record("shape_refused", { what, status: refused.status, code: refused.body?.error ?? null });
+      assert.equal(refused.status, 422, `${what}: 422, got ${refused.status} ${JSON.stringify(refused.body).slice(0, 200)}`);
+      assert.equal(refused.body?.error, "feishu_group_invalid", `${what}: feishu_group_invalid, got ${JSON.stringify(refused.body)}`);
+    }
+    // (A one-ID `private_and_groups` is not probed: the UI never produces it —
+    // the form of one group is the scalar — and the contract only fixes that
+    // 2+ IDs are the multi shape.)
+    const shapeBase = before.body;
+    // 201 IDs: above the per-binding maximum, refused as feishu_group_limit
+    // (422) — not as a shape error and not a payload error.
+    const overLimit = Array.from({ length: MAX_GROUP_IDS + 1 }, (_, i) => `oc_limit_${String(i).padStart(3, "0")}`);
+    const limited = await rawScopePut(id, shapeBase, groupsScope(overLimit));
+    record("limit_refused", { what: "201 IDs", status: limited.status, code: limited.body?.error ?? null });
+    assert.equal(limited.status, 422, `201 IDs: 422 feishu_group_limit, got ${limited.status} ${JSON.stringify(limited.body).slice(0, 200)}`);
+    assert.equal(limited.body?.error, "feishu_group_limit", `201 IDs: feishu_group_limit, got ${JSON.stringify(limited.body)}`);
+    const callsAfterShape = await groupCalls();
+    assert.equal(callsAfterShape.length, callsBefore, `shape/limit refusals consult no CLI listing: ${JSON.stringify(callsAfterShape.slice(callsBefore).map((c) => c.kind))}`);
+    // 200 valid joined IDs are within the count limit but the saved settings
+    // exceed 16 KiB: 413 feishu_bindings_limit. An early refusal (before any
+    // membership work) is the correct behaviour; a proof-then-refuse is
+    // tolerated only when its work is bounded to one walk of the joined list
+    // (pages + 1 calls) with no probe per ID. Either way the scope is
+    // unchanged and the last settings are kept (private, listener untouched).
+    const twoHundred = Array.from({ length: MAX_GROUP_IDS }, (_, i) => LONG_ID(i));
+    const bulk = await rawScopePut(id, limited.status === 200 ? limited.body : shapeBase, groupsScope(twoHundred));
+    record("bulk_refused", { what: "200 long IDs (>16 KiB)", status: bulk.status, code: bulk.body?.error ?? null });
+    assert.equal(bulk.status, 413, `200 long IDs: 413 feishu_bindings_limit, got ${bulk.status} ${JSON.stringify(bulk.body).slice(0, 200)}`);
+    assert.equal(bulk.body?.error, "feishu_bindings_limit", `200 long IDs: feishu_bindings_limit, got ${JSON.stringify(bulk.body)}`);
+    const proofCalls = (await groupCalls()).slice(callsAfterShape.length);
+    const listings = proofCalls.filter((c) => c.kind === "chat-list");
+    const perId = proofCalls.filter((c) => c.kind === "is_in_chat").length;
+    const listPages = Math.ceil(GROUPS.length / 20);
+    record("bulk_proof", { chat_list_calls: listings.length, list_pages: listPages, is_in_chat_calls: perId, chats_get: proofCalls.filter((c) => c.kind === "chats-get").length });
+    assert(listings.length <= listPages + 1, `oversize refusal does bounded work (0 early, or at most one walk of ${listPages + 1} listing calls), got ${listings.length}`);
+    assert(perId <= 1, `no per-ID membership probe: ${perId} is_in_chat calls`);
+    const after = await settings(id);
+    assert.equal(savedScope(after.body)?.mode, "private_only", "every refused save kept the last settings (private)");
+    assert.deepEqual(scopeIds(savedScope(after.body)), [], `kept exactly the previous selection: ${JSON.stringify(savedScope(after.body))}`);
+    assert.equal(after.body.feishu_running, runningBefore, "refused saves never touch the running listener");
+    assert.equal(host.pid, pid0, "same Host PID through the refused saves");
+    summary.shapeLimits = "duplicate/invalid/empty/0-ID multi shapes → 422 feishu_group_invalid and 201 IDs → 422 feishu_group_limit with no listing call; 200 joined long IDs (>16 KiB) → 413 feishu_bindings_limit with bounded work (no per-ID probe); last settings and the running listener kept";
+  }
   record("phase_done", { ...summary });
 
   // ---------------------------------------------------------------- 2. combined: verified DM held + valid @ in group A
@@ -386,6 +491,141 @@ try {
     const reactionsSince = readReactions().slice(reactionsBefore);
     assert.deepEqual(reactionsSince.map((r) => r.message_id), ["om_sentinel"], `reaction only for the sentinel: ${JSON.stringify(reactionsSince)}`);
     summary.negatives = "wrong group/sender, no or false mention, group command, stranger DM: not admitted (model input), no reply, no reaction; window closed by a sentinel";
+  }
+  record("phase_done", { ...summary });
+
+  // ---------------------------------------------------------------- 5. multi-group: {A,B} authorized, C (joined, unselected) silent
+  phase = "5 multi-group admission";
+  if (!multiSupported) { summary.multiAdmission = "unsupported on base"; }
+  else {
+    const cur = await settings(id);
+    assert.equal(savedScope(cur.body)?.mode, "private_and_group", "phase 5 starts from the single-group binding");
+    const callsBefore5 = (await groupCalls()).length;
+    // Expansion {A} → {A,B}: B is added (confirm required) and sits on page 2
+    // of the joined list, so the membership proof must have walked pages.
+    const put = await scopePut(id, cur.body, "private_and_groups", ["oc_group_b", "oc_group_a"]);
+    assert(put.status === 200, `save {A,B}: ${put.status} ${JSON.stringify(put.body).slice(0, 300)}`);
+    const shown = savedScope(put.body);
+    record("multi_saved", { mode: shown?.mode, count: shown?.chat_ids?.length, names: shown?.group_names ?? null });
+    assert.equal(shown?.mode, "private_and_groups", `saved mode: ${JSON.stringify(shown)}`);
+    // Canonical order is part of the contract: compare the emitted IDs as
+    // they are (never sorted by the driver), so a non-canonical save fails.
+    assert.deepEqual(shown?.chat_ids, ["oc_group_a", "oc_group_b"], `saved IDs (ASCII-sorted, as emitted): ${JSON.stringify(shown)}`);
+    // Presentation names are Host-owned and bounded; where present they must
+    // be the names the listing shows for exactly those IDs.
+    if (shown?.group_names !== undefined) assert.deepEqual(shown.group_names, { oc_group_a: "A", oc_group_b: "B" }, `group_names: ${JSON.stringify(shown.group_names)}`);
+    const proof5 = (await groupCalls()).slice(callsBefore5);
+    const listings5 = proof5.filter((c) => c.kind === "chat-list").length;
+    const listPages5 = Math.ceil(GROUPS.length / 20);
+    const perId5 = proof5.filter((c) => c.kind === "is_in_chat").length;
+    const chatsGet5 = proof5.filter((c) => c.kind === "chats-get").length;
+    record("multi_proof", { chat_list_calls: listings5, list_pages: listPages5, is_in_chat_calls: perId5, chats_get: chatsGet5 });
+    assert(listings5 >= 2 && listings5 <= listPages5 + 1, `membership proof reached page 2 (B) with a bounded walk: ${listings5} listing calls`);
+    // The proof is the joined list alone: no per-ID membership probe and no
+    // per-ID metadata fetch for the saved selection.
+    assert.equal(perId5, 0, `successful multi proof uses no is_in_chat probe: ${perId5}`);
+    assert.equal(chatsGet5, 0, `successful multi proof uses no per-ID chats get: ${chatsGet5}`);
+    // Saved, not running: the explicit reconnect is the user's action.
+    assert.equal(put.body.feishu_running, false, "a scope save reports nothing running before the explicit Connect");
+    // The claim row shows the exact saved authority; the Start confirms it
+    // canonically (sorted IDs, no names).
+    await armFreshConsumer();
+    const offer = await claim();
+    const item5 = offer.body.items?.find((i) => i.session_id === id && i.profile === "smoke-profile" && i.feishu);
+    assert.equal(offer.status, 200, `multi claim: ${offer.status} ${JSON.stringify(offer.body).slice(0, 300)}`);
+    assert(item5, `multi binding offered: ${JSON.stringify(offer.body).slice(0, 300)}`);
+    assert.deepEqual(wireScope(item5.scope), { mode: "private_and_groups", chat_ids: ["oc_group_a", "oc_group_b"] }, `claim item scope: ${JSON.stringify(item5.scope)}`);
+    const start = await claim(startBody(id, "smoke-profile", offer.body.ticket, offer.body.mem_epoch, item5.scope));
+    assert(start.status === 200 && start.body.feishu_running === true, `connect {A,B}: ${start.status} ${JSON.stringify(start.body).slice(0, 300)}`);
+    record("multi_start", { ok: true });
+    await waitFor(() => existsSync(`${repliesPath}.listener`), "listener ready (multi)");
+    assert.equal(host.pid, pid0, "same Host PID after the multi Connect");
+    // Both authorized groups get a REAL @ from the owner; each is admitted
+    // (seen in model input) and answered only on its own message.
+    const since5 = mark(); const repliesBefore5 = readReplies().length; const admittedBefore5 = (await admittedTags()).length;
+    await event({ message_id: "om_multi_a", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_a", content: "@Fixture Bot w3-multi-a please", mentions: mention() });
+    await admitted("w3-multi-a");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_multi_a" && r.text === "REPLY[w3-multi-a]"), "group A answered on its own message");
+    await event({ message_id: "om_multi_b", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_b", content: "@Fixture Bot w3-multi-b please", mentions: mention() });
+    await admitted("w3-multi-b");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_multi_b" && r.text === "REPLY[w3-multi-b]"), "group B answered on its own message");
+    // C is joined (page 2) but not selected: a real @ there is silent — never
+    // admitted, no reply, no reaction.
+    await event({ message_id: "om_multi_c", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_c", content: "@Fixture Bot w3-multi-c please", mentions: mention() });
+    // Private sentinel through the same consumer closes the window.
+    const sinceC = mark();
+    await event({ message_id: "om_multi_dm", sender_id: OWNER, chat_type: "p2p", chat_id: "oc_dm", content: "w3-multi-sentinel please" });
+    await admitted("w3-multi-sentinel");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_multi_dm" && r.text === "REPLY[w3-multi-sentinel]"), "private DM still admitted under the multi scope");
+    await settled(sinceC);
+    const tags5 = (await admittedTags()).slice(admittedBefore5);
+    assert.deepEqual(tags5.sort(), ["w3-multi-a", "w3-multi-b", "w3-multi-sentinel"], `A, B and the private sentinel admitted; C not: ${JSON.stringify(tags5)}`);
+    await settled(since5);
+    const out5 = readReplies().slice(repliesBefore5);
+    assert.deepEqual(out5.map((r) => [r.message_id, r.text]).sort(), [["om_multi_a", "REPLY[w3-multi-a]"], ["om_multi_b", "REPLY[w3-multi-b]"], ["om_multi_dm", "REPLY[w3-multi-sentinel]"]], `outbound exactly A, B and the sentinel: ${JSON.stringify(out5.map((r) => [r.message_id, r.text]))}`);
+    assert(out5.every((r) => r.profile === "smoke-profile"), "all replies through the bound bot");
+    assert(!readReactions().some((r) => r.message_id === "om_multi_c"), "no receipt reaction on the unselected group C");
+    summary.multiAdmission = "{A,B} saved with confirm (B added, found on page 2: bounded listing walk), Start confirmed the canonical scope; real @ in A and in B each admitted and answered on its own message; joined-but-unselected C silent; private DM still admitted";
+  }
+  record("phase_done", { ...summary });
+
+  // ---------------------------------------------------------------- 4m. multi narrowing: no stale permit for B
+  phase = "4m multi narrowing";
+  if (!multiSupported) { summary.multiNarrowing = "unsupported on base"; }
+  else {
+    // Admit a real @ in B; the mock holds the NEXT response.
+    hold("w3-multi-b2");
+    const sinceM = mark();
+    await event({ message_id: "om_multi_b2", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_b", content: "@Fixture Bot w3-multi-b2 please", mentions: mention() });
+    await admitted("w3-multi-b2");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_multi_b2" && r.text === "RECEIPT[w3-multi-b2]"), "B progress receipt (admitted, response held)");
+    const live = await settings(id);
+    assert.equal(sameAuthority(savedScope(live.body), { mode: "private_and_groups", chat_ids: ["oc_group_a", "oc_group_b"] }), true, `live scope still {A,B}: ${JSON.stringify(savedScope(live.body))}`);
+    // Listing unavailable: an ADDITION cannot be proven and is refused; the
+    // last settings and the running listener are kept.
+    await listingDown(true);
+    const addD = await rawScopePut(id, live.body, groupsScope(["oc_group_a", "oc_group_b", "oc_topic"]));
+    record("add_while_down", { status: addD.status, code: addD.body?.error ?? null });
+    // Frozen code: the listing's own failure reaches the user as
+    // 503 feishu_group_list_unavailable (actionable in the panel).
+    assert.equal(addD.status, 503, `addition while the listing is unavailable: 503, got ${addD.status} ${JSON.stringify(addD.body).slice(0, 200)}`);
+    assert.equal(addD.body?.error, "feishu_group_list_unavailable", `addition while down: feishu_group_list_unavailable, got ${JSON.stringify(addD.body)}`);
+    const kept = await settings(id);
+    assert.equal(sameAuthority(savedScope(kept.body), { mode: "private_and_groups", chat_ids: ["oc_group_a", "oc_group_b"] }), true, "refused addition kept the last settings");
+    assert.equal(kept.body.feishu_running, true, `refused addition kept the running listener: feishu_running=${kept.body.feishu_running} err=${JSON.stringify(kept.body.feishu_error ?? null)}`);
+    // Narrowing {A,B} → {A} needs no proof (nothing added): accepted while the
+    // listing is still unavailable, without confirm_group.
+    const narrowed = await scopePut(id, kept.body, "private_and_group", "oc_group_a");
+    assert(narrowed.status === 200, `narrowing {A,B}→{A} with the listing down: ${narrowed.status} ${JSON.stringify(narrowed.body).slice(0, 300)}`);
+    const narrowedScope = savedScope(narrowed.body);
+    assert.equal(narrowedScope?.mode, "private_and_group", `narrowed to the scalar: ${JSON.stringify(narrowedScope)}`);
+    assert.equal(narrowedScope?.chat_id, "oc_group_a", `narrowed to A: ${JSON.stringify(narrowedScope)}`);
+    assert.equal(narrowed.body.feishu_running, false, `scope save must stop the binding: feishu_running=${narrowed.body.feishu_running}`);
+    await listingDown(false);
+    // The old in-flight request for B: release the held response; the permit
+    // for B is gone, so its final external_reply is refused by Core and seen
+    // as a revoked tool receipt, and nothing new reaches the B message.
+    const progressRows = readReplies().filter((r) => r.message_id === "om_multi_b2" && r.text === "RECEIPT[w3-multi-b2]").length;
+    assert.equal(progressRows, 1, "exactly the one progress receipt on the B message before release");
+    const heldKey = await keyOfTag("w3-multi-b2"); assert(heldKey, "held B request key known from model admission");
+    holds.get("w3-multi-b2").released = true; holds.get("w3-multi-b2").release();
+    await waitFor(() => revokedFor(heldKey), "revoked tool receipt (unknown_request_id) for the held B key");
+    record("revoked_confirmed", { key: heldKey.slice(0, 12), tag: "w3-multi-b2" });
+    await settled(sinceM);
+    assert.equal(readReplies().filter((r) => r.message_id === "om_multi_b2").length, progressRows, "no new outbound row to the B message after the narrowing save");
+    // Explicit re-Connect with the exact narrowed authority; B is silent, A answers.
+    await connect(id, { mode: "private_and_group", chat_id: "oc_group_a" }); assert.equal(host.pid, pid0, "same Host PID after the narrowing re-Connect");
+    const admittedBeforeM = (await admittedTags()).length; const repliesBeforeM = readReplies().length;
+    const sinceM2 = mark();
+    await event({ message_id: "om_multi_b_after", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_b", content: "@Fixture Bot w3-multi-after-b please", mentions: mention() });
+    await event({ message_id: "om_multi_a2", sender_id: OWNER, chat_type: "group", chat_id: "oc_group_a", content: "@Fixture Bot w3-multi-a2 please", mentions: mention() });
+    await admitted("w3-multi-a2");
+    await waitFor(() => readReplies().some((r) => r.message_id === "om_multi_a2" && r.text === "REPLY[w3-multi-a2]"), "A still answered after narrowing");
+    await settled(sinceM2);
+    assert.deepEqual((await admittedTags()).slice(admittedBeforeM), ["w3-multi-a2"], `only A admitted after narrowing (B not): ${JSON.stringify((await admittedTags()).slice(admittedBeforeM))}`);
+    assert.deepEqual(readReplies().slice(repliesBeforeM).map((r) => r.message_id), ["om_multi_a2"], `no reply for the narrowed-out B: ${JSON.stringify(readReplies().slice(repliesBeforeM).map((r) => [r.message_id, r.text]))}`);
+    // The claim/Start of the narrowed binding confirmed exactly {A}.
+    summary.multiNarrowing = "addition refused with 503 feishu_group_list_unavailable while the listing is unavailable (settings and listener kept); {A,B}→{A} accepted without proof and without confirm; released in-flight B request got the revoked receipt and no outbound row; after re-Connect B is silent and A answers";
   }
   record("phase_done", { ...summary });
 
