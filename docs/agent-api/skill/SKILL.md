@@ -18,6 +18,8 @@ Prefer `TIMEM_TOKEN` in the environment so the token is not a command-line argum
 
 ## Commands (run from this directory)
 
+Replace all angle-bracket placeholders before running a command.
+
 ```bash
 python3 timem_agent_api.py ask <session_id> "<question>"                 # prints admission or duplicate JSON
 python3 timem_agent_api.py ask --wait 180 <session_id> "<question>"    # ask + wait, prints the result projection as JSON
@@ -40,6 +42,6 @@ Exit code 0 means the helper got a successful HTTP response, even if the request
 
 ```bash
 export TIMEM_BASE=http://127.0.0.1:13764  # replace with the actual startup URL
-rid=$(python3 timem_agent_api.py ask 6f3a "Which test is failing in core/agent?" | jq -r .request_id)
-python3 timem_agent_api.py wait 6f3a "$rid" --timeout 180
+AGENT_ID="replace-with-the-target-agent-id"
+python3 timem_agent_api.py ask --wait 180 "$AGENT_ID" "Which test is failing in core/agent?"
 ```

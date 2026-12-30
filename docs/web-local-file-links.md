@@ -47,7 +47,11 @@
 
 ## 测试看护
 
-先区分[浏览器的链接识别](../interfaces/web/src/file_links.tsx)与 [Host 的签发和只读预览](../applications/timem/src/server/file_preview/mod.rs)。从仓库根目录运行 `pnpm --dir interfaces/web exec vitest run tests/file_links.test.ts tests/markdown_render.test.tsx` 检查前者。后者的产品用例需要真实二进制：`stream-preview-product.mjs` 的阅读器场景要求 `STREAM_PREVIEW_PROTOCOL=native`、默认 `normal` 场景且开启流式界面；可用 `TIMEM_STREAM_TEST_BINARY` 指向已构建的绝对路径。
+先区分[浏览器的链接识别](../interfaces/web/src/file_links.tsx)与 [Host 的签发和只读预览](../applications/timem/src/server/file_preview/mod.rs)。从仓库根目录运行 `pnpm --dir interfaces/web exec vitest run tests/file_links.test.ts tests/markdown_render.test.tsx` 检查前者。后者的产品用例需要真实二进制：[stream-preview-product.mjs](../interfaces/web/tests/browser/stream-preview-product.mjs) 的阅读器场景要求 `STREAM_PREVIEW_PROTOCOL=native`、默认 `normal` 场景且开启流式界面；可用 `TIMEM_STREAM_TEST_BINARY` 指向已构建的绝对路径。
+
+```bash
+STREAM_PREVIEW_PROTOCOL=native STREAM_UI_MODE=true node interfaces/web/tests/browser/stream-preview-product.mjs
+```
 
 - Rust `file_preview` 单测：canonical root 边界、票据 TTL 和容量、图片类型、下载文件名。
 - Host `web_host_tests`：签发、越界拒绝、未认证访问、跨语言实际着色、跨行注释、转义、超长行、分页、目标越界、二进制和图片入口；Markdown 的标题/表格/任务列表/代码高亮、原始 HTML 转义、危险链接降级、`#L` 强制源码、CSV/TSV 表格转义与回退。
