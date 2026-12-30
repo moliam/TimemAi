@@ -5,6 +5,15 @@
   src: local("AR PL UKai CN"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("楷体-简"), local("楷体"), local("KaiTi"), local("FZKai-Z03");
   unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
 }
+/* Some WebKit ports resolve an absent local name to a substitute instead of
+   trying the next source. Prefer the native Kai face on Apple WebKit. */
+@supports (font: -apple-system-body) or (-webkit-touch-callout: none) {
+  @font-face {
+    font-family: "Timem Kai";
+    src: local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("楷体-简"), local("楷体"), local("KaiTi"), local("FZKai-Z03"), local("AR PL UKai CN");
+    unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
+  }
+}
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-300.woff2") format("woff2"); font-style: normal; font-weight: 300; font-display: swap; }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-400.woff2") format("woff2"); font-style: normal; font-weight: 400; font-display: swap; }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-600.woff2") format("woff2"); font-style: normal; font-weight: 600; font-display: swap; }

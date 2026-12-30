@@ -78,3 +78,12 @@ code and tests. If a row cannot be fully automated, record the manual smoke in
 ### 模型与上下文：Agent 独立思考链设置
 
 `session-insights-acceptance.mjs`：长度、用量和加入思考链共享上下文区块；跟随系统时不可复位；勾选与默认复位均等待 Host 投影。
+
+
+### Appearance: local Kai manual checks
+
+- **macOS Safari, Kaiti SC enabled in Font Book, AR PL UKai absent**: Record OS/Safari versions and `CSS.supports('(font: -apple-system-body) or (-webkit-touch-callout: none)')`. Select 楷体 for Agent only, then for user only. Compare “汉字風语中文楷体 Agent 123” against a direct Kaiti SC sample in Web Inspector, also after reload. Actual Han glyphs match Kai; Latin and the other role are unchanged. Check rendered fonts, not only computed family. Report a false feature probe or unresolved alias separately.
+- **Safari without an accessible Kai face**: Repeat without installing or downloading fonts. Text remains readable; no network Kai request. Do not claim Kai glyphs when unavailable.
+- **WebKitGTK and Chrome, AR PL UKai CN available**: Compare Han pixels with a direct local sample, then change Latin font and switch roles. Kai matches the reference, Latin follows its own setting, no role leakage.
+
+The feature query chooses a preferred source order, not a font availability test. Simulating an Apple-first source with a known local substitute does not verify native Safari.
