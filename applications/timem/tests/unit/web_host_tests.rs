@@ -5262,17 +5262,19 @@ fn restored_session_inherits_system_reasoning_context_switch() {
     // The cached copy records the system switch as it was when the Session last
     // saved. The switch promises that restored Sessions inherit its current
     // state, so only an explicit per-Session override may keep a former value.
-    let cached = BTreeMap::from([(
-        "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
-        "on".to_string(),
-    )]);
+    let cached = BTreeMap::from([
+        ("TIMEM_INCLUDE_REASONING_IN_CONTEXT".into(), "on".into()),
+        ("TIMEM_MODEL".into(), "cached-model".into()),
+        ("TIMEM_BASH_APPROVAL".into(), "approve".into()),
+    ]);
     let inherited = sanitize_restored_session_env(cached.clone(), &BTreeMap::new());
     assert!(!inherited.contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT"));
     assert_eq!(
-        inherited.get("TIMEM_BASH_APPROVAL").map(String::as_str),
-        Some("approve"),
+        inherited.get("TIMEM_MODEL").map(String::as_str),
+        Some("cached-model"),
         "other cached per-Session settings must still survive a restore"
     );
+    assert!(!inherited.contains_key("TIMEM_BASH_APPROVAL"));
     let explicit_overrides = BTreeMap::from([(
         "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
         "on".to_string(),
