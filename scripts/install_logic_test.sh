@@ -90,6 +90,22 @@ if [ "$(readlink "$atomic_test_dir/timem-web")" != "timem" ]; then
   exit 1
 fi
 
+(
+  export TIMEM_SHELL_INSTALL_DIR="$atomic_test_dir/proxy bin"
+  export TIMEM_RESOURCES_DIR="$atomic_test_dir/proxy resources"
+  RESOURCE_DIR="$TIMEM_RESOURCES_DIR"
+  guide="$RESOURCE_DIR/skills/timem-aboutme/guides/local-proxy-workflow.md"
+  before="$(print_install_success)"
+  [[ "$before" != *local-proxy-workflow.md* ]]
+  install_proxy_guide
+  cmp "$guide" "$ROOT_DIR/resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
+  prompt="$(print_install_success)"
+  [[ "$prompt" == *"$(cd "$(dirname "$guide")" && pwd -P)/local-proxy-workflow.md"* ]]
+  touch "$(dirname "$guide")/custom.md"
+  bash "$ROOT_DIR/uninstall.sh" >/dev/null
+  [[ ! -e "$guide" && -e "$(dirname "$guide")/custom.md" ]]
+)
+
 install_prompt="$(
   INSTALL_DIR="/example/bin"
   RESOURCE_DIR="/example/share/timem/resources"

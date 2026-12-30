@@ -345,6 +345,14 @@ install_resource_atomically() {
   fi
 }
 
+install_proxy_guide() {
+  local src="$ROOT_DIR/resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
+  local dest="$RESOURCE_DIR/skills/timem-aboutme/guides/local-proxy-workflow.md"
+  # Older pinned sources may not include this guide.
+  [ -f "$src" ] || return 0
+  install_resource_atomically "$src" "$dest"
+}
+
 print_install_success() {
   local reset='' bold='' green='' cyan=''
   if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ]; then
@@ -361,7 +369,10 @@ print_install_success() {
   echo
   printf '%sRun Timem:%s  %stimem%s\n' "$bold" "$reset" "$bold$cyan" "$reset"
   printf 'Shell mode: %stimem --shell%s\n' "$cyan" "$reset"
-  echo
+  local guide="$RESOURCE_DIR/skills/timem-aboutme/guides/local-proxy-workflow.md"
+  if [ -r "$guide" ]; then
+    printf '复制给 Codex 或其他 Agent：请按「%s/local-proxy-workflow.md」搭建 Codex 代理，写入 Timem 接入点，并交付分享码、配置表及令牌文件位置。\n' "$(cd -- "$(dirname "$guide")" && pwd -P)"
+  fi
   if [ "${TIMEM_INSTALL_SOURCE_KIND:-checkout}" = "online" ]; then
     echo "Update:    rerun the same one-line install command"
     echo "Uninstall: curl -fsSL https://raw.githubusercontent.com/moliam/TimemAi/main/uninstall.sh | bash"
@@ -391,6 +402,7 @@ main() {
     install_resource_atomically "$diagram" "$RESOURCE_DIR/skills/timem_diagram/SKILL.md"
   fi
 
+  install_proxy_guide
   install_web_alias "$INSTALL_DIR/$WEB_ALIAS_NAME"
   rm -f "$INSTALL_DIR/$OLD_BIN_NAME" "$INSTALL_DIR/$OLD_WRAPPER_NAME"
   chmod +x "$INSTALL_DIR/$COMMAND_NAME"
