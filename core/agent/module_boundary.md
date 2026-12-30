@@ -239,6 +239,16 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   injection, generic repair audit events, and realtime
   `audit/api_output_repair.json` diagnostics containing malformed output plus
   the RUNTIME repair message.
+- Provider output-limit stops enter bounded same-Turn repair before any
+  action, final-answer or compaction validation. Partial native calls are
+  diagnostic only and the model resumes from confirmed results. Routine
+  reminders wait until the repair dispatch no longer needs that prompt. Exhaustion
+  fails only that Turn with `truncated_model_output`; a new input starts with a
+  fresh repair budget. Core may temporarily raise only the retry request's
+  output reservation, at most twice the configured limit and never above a
+  known model's output limit or remaining context reservation. Unknown limits,
+  unverifiable input cost, and no headroom keep the original cap; no settings
+  or future ordinary requests change.
 - Turn supporting-context assembly, including runtime identity and host-provided
   additional context. Hosts provide source values; core owns how they are
   combined for the model.

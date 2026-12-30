@@ -4143,7 +4143,7 @@ impl AgentCore {
     }
 
     pub fn should_suppress_model_response(&self, response: &LlmResponse) -> bool {
-        if !self.context_compress_required {
+        if response.truncated || !self.context_compress_required {
             return false;
         }
         let mut parsed = if self.resolved_tool_call_mode == ToolCallMode::Native {
@@ -6112,8 +6112,38 @@ impl AgentCore {
         self.last_observed_prompt_tokens = self
             .last_observed_prompt_tokens
             .max(response.usage.prompt_tokens);
-        let raw_model_output = response.content.clone();
         let protocol_suite = self.response_protocol.suite();
+        // A provider-truncated prefix is not a response, even if it happens to
+        // contain a complete action, answer, or compaction request.
+        if response.truncated {
+            const ISSUE: &str = "truncated_model_output";
+            runtime.on_model_response_validated(false, false);
+            if self.repair_attempts < MAX_PROTOCOL_REPAIR_ATTEMPTS {
+                let instruction =
+                    protocol_suite.repair_instruction_for_response(ISSUE, &response.content);
+                return self.request_protocol_repair(
+                    ISSUE,
+                    &instruction,
+                    &response.content,
+                    runtime,
+                );
+            }
+            return CoreStep::Final(Box::new(TurnFinal {
+                final_answer: String::new(),
+                toolgen_retrospect: String::new(),
+                stats: self.current_stats.clone(),
+                profile_label: self.profile.label(),
+                repair_issue: Some(ISSUE.to_string()),
+                stop_summary: Some(TurnStopSummary::protocol_repair_failed(
+                    self.last_repair_issue.as_deref().unwrap_or(ISSUE),
+                    ISSUE,
+                    true,
+                    self.current_stats.clone(),
+                    Some(response.usage),
+                )),
+            }));
+        }
+        let raw_model_output = response.content.clone();
         let mut native_calls = response.tool_calls.clone();
         let mut parsed = if self.resolved_tool_call_mode == ToolCallMode::Native {
             self.parse_native_response(&response)
@@ -6122,7 +6152,6 @@ impl AgentCore {
         };
         self.normalize_intrinsic_actions(&mut parsed);
         let preview_accepted = parsed.repair_issue.is_none()
-            && !response.truncated
             && (!self.context_compress_required || parsed.context_compresses.len() == 1);
         runtime.on_model_response_validated(preview_accepted, !parsed.continue_work);
 
@@ -6159,16 +6188,6 @@ impl AgentCore {
                 "forced_compaction_abandoned",
                 "The model did not run context_compress as required, so the automatic compression requirement was dropped. Keep context small during later work or request a manual compression.",
                 "turn_runtime",
-            );
-        }
-        if response.truncated && self.repair_attempts < MAX_PROTOCOL_REPAIR_ATTEMPTS {
-            let instruction = protocol_suite
-                .repair_instruction_for_response("truncated_model_output", &response.content);
-            return self.request_protocol_repair(
-                "truncated_model_output",
-                &instruction,
-                &response.content,
-                runtime,
             );
         }
         let mut slices = Vec::new();

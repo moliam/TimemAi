@@ -2337,6 +2337,32 @@ fn openai_compatible_sse_length_with_partial_tool_arguments_is_repairable() {
 }
 
 #[test]
+fn openai_compatible_sse_length_discards_complete_calls_but_keeps_bounded_diagnostics() {
+    let calls = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":0,"id":"first","function":{"name":"run_bash","arguments":"{\"cmd\":\"true\"}"}},
+        {"index":1,"id":"second","function":{"name":"run_bash","arguments":"{\"cmd\":\"true\"}"}}
+    ]}}]});
+    let mut config = config(ApiProtocol::OpenAiCompatible);
+    config.interaction.max_tool_calls_per_response = 1;
+    let response_for = |finish_reason| {
+        let terminal = json!({"choices":[{"delta":{},"finish_reason":finish_reason}],
+            "usage":{"prompt_tokens":12,"completion_tokens":23}});
+        let body = format!("data: {calls}\n\ndata: {terminal}\n\ndata: [DONE]\n");
+        interpret_model_http_response(&config, 200, &body, "").result
+    };
+
+    let response = response_for("length").unwrap();
+    assert!(response.truncated);
+    assert!(response.tool_calls.is_empty());
+    assert_eq!(response.usage.completion_tokens, 23);
+    assert!(response.content.contains("tool_call[0] name=run_bash"));
+    assert!(!response.content.contains("tool_call[1]"));
+    assert!(response_for("tool_calls")
+        .unwrap_err()
+        .starts_with("too_many_tool_calls:"));
+}
+
+#[test]
 fn openai_compatible_sse_assembles_parallel_tool_arguments_by_index() {
     let first = json!({"choices":[{"delta":{"tool_calls":[
         {"index":0,"id":"a","function":{"name":"count_lines","arguments":"{\"lang\""}},

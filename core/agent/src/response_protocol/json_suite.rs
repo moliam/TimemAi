@@ -365,7 +365,7 @@ pub fn protocol_repair_instruction(issue: &str) -> &'static str {
     }
     match issue {
         "truncated_model_output" => {
-            "检查到刚刚的输出被 max output token 截断，未形成完整 JSON。上一次已收到的截断回复和原生工具参数片段已附在上下文中，请不要再次生成同样长的整段内容。把工作拆成小块：本次只生成一个较小、完整的步骤或工具调用，拿到结果后再继续下一小块；如果是长报告，可分段写入文件，最后只在 final_answer 中给出简短总结和路径。Return exactly one valid JSON object. Do not use markdown fences."
+            "检查到刚刚的输出被 max output token 截断。上一次已收到的截断回复和原生工具参数片段已附在上下文中。截断回复中的工具调用没有执行；请从已确认的工具结果继续，不要重复已经完成的操作，也不要再次生成同样长的整段内容。把工作拆成小块：本次只生成一个较小、完整的步骤或工具调用，拿到结果后再继续下一小块；如果是长报告，可分段写入文件，最后只在 final_answer 中给出简短总结和路径。Return exactly one valid JSON object. Do not use markdown fences."
         }
         "context_compress_must_be_first" => {
             "检查到 context_compress 不是本次响应的第一个工具调用。请把 context_compress 放在所有其他 capability calls 之前；后续 calls 可以保留，它们只会在压缩成功后执行。Return exactly one valid JSON object. Do not use markdown fences."
@@ -409,7 +409,7 @@ pub fn protocol_repair_reason(issue: &str) -> &'static str {
     }
     match issue {
         "truncated_model_output" => {
-            "The model output stopped before a complete response_v1 JSON object was produced."
+            "The provider reported that the model output reached its output token limit."
         }
         "context_compress_must_be_first" => {
             "The response included context_compress after another capability call, but context compression must be the first action."

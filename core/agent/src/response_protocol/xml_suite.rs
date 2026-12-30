@@ -1467,7 +1467,7 @@ pub fn xml_repair_instruction(issue: &str) -> &'static str {
             "检查到模型没有生成可解析的内容。请重新输出一个完整的 <ASSISTANT>...</ASSISTANT>；需要工具时提供 XML-native <actions>，已经完成时提供 <final_answer>。"
         }
         "truncated_model_output" => {
-            "检查到刚刚的输出被 max output token 截断。上一次已收到的截断回复和原生工具参数片段已附在上下文中，请不要再次生成同样长的整段内容。请继续使用 XML response protocol，把工作拆成小块：本次只生成一个较小、完整的 <actions>、<free_talk> 或 <final_answer>，拿到结果后再继续下一小块；长报告可分段写入文件，最后给出简短总结和路径。"
+            "检查到刚刚的输出被 max output token 截断。上一次已收到的截断回复和原生工具参数片段已附在上下文中。截断回复中的工具调用没有执行；请从已确认的工具结果继续，不要重复已经完成的操作，也不要再次生成同样长的整段内容。请继续使用 XML response protocol，把工作拆成小块：本次只生成一个较小、完整的 <actions>、<free_talk> 或 <final_answer>，拿到结果后再继续下一小块；长报告可分段写入文件，最后给出简短总结和路径。"
         }
         "context_compress_must_be_first" => {
             "检查到 <context_compress> 不是 <actions> 中的第一个 capability。请把它移到所有其他工具之前；后续工具可以保留，它们只会在压缩成功后执行。"

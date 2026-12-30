@@ -1011,7 +1011,11 @@ impl TurnUi for FinishPreviewOrderUi {
     }
 }
 
-struct StreamingFinishModel;
+#[derive(Default)]
+struct StreamingFinishModel {
+    truncate_first: bool,
+    calls: u32,
+}
 
 impl ModelClient for StreamingFinishModel {
     fn call_model(
@@ -1027,12 +1031,22 @@ impl ModelClient for StreamingFinishModel {
     fn call_model_interaction_streaming(
         &mut self,
         config: &ModelServiceConfig,
-        _request: &ModelInteractionRequest,
+        request: &ModelInteractionRequest,
         _audit_file: &Path,
         _should_cancel: &mut dyn FnMut() -> bool,
         on_content: &mut dyn FnMut(&serde_json::Value),
     ) -> Result<LlmResponse, String> {
-        let fragments = ["{\"summary\":\"乐观", "流式", "输出\"}"];
+        self.calls += 1;
+        let truncated = self.truncate_first && self.calls == 1;
+        if self.truncate_first && !truncated {
+            assert_eq!(self.calls, 2);
+            assert!(request.rendered_prompt.contains("上一次已收到的截断回复"));
+        }
+        let (summary, fragments) = if self.truncate_first && !truncated {
+            ("小步完成", ["{\"summary\":\"小", "步", "完成\"}"])
+        } else {
+            ("乐观流式输出", ["{\"summary\":\"乐观", "流式", "输出\"}"])
+        };
         for (index, fragment) in fragments.iter().enumerate() {
             let mut function = serde_json::Map::new();
             if index == 0 {
@@ -1052,15 +1066,55 @@ impl ModelClient for StreamingFinishModel {
                 assistant_continuation: None,
                 id: "call_finish_stream".to_string(),
                 name: "task_finished".to_string(),
-                arguments: serde_json::json!({"summary": "乐观流式输出"}),
+                arguments: serde_json::json!({"summary": summary}),
                 raw_arguments: String::new(),
             }],
             content: String::new(),
             model_name: config.model.clone(),
             usage: usage(100, 10),
-            truncated: false,
+            truncated,
         })
     }
+}
+
+#[test]
+fn truncated_native_finish_preview_never_confirms_final() {
+    let dir = tmp_dir("truncated_native_finish_preview");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut config = test_config();
+    config.response_protocol = crate::ResponseProtocolKind::Xml;
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    let mut model = StreamingFinishModel {
+        truncate_first: true,
+        ..Default::default()
+    };
+    let mut ui = FinishPreviewOrderUi::default();
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "short answer",
+            session: "truncated_native_finish_preview",
+            audit_file: &audit,
+            runtime: "test",
+            run_bash_target: "test_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(model.calls, 2);
+    assert_eq!(outcome.text, "小步完成");
+    assert!(ui.log.iter().any(|entry| entry == "preview:streaming:乐观"));
+    assert!(!ui
+        .log
+        .iter()
+        .any(|entry| entry == "preview:final:乐观流式输出"));
+    assert!(ui.log.iter().any(|entry| entry == "preview:final:小步完成"));
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1071,7 +1125,7 @@ fn native_task_finished_summary_streams_optimistically_then_confirms_final() {
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Xml;
     config.interaction.tool_call_mode = crate::ToolCallMode::Native;
-    let mut model = StreamingFinishModel;
+    let mut model = StreamingFinishModel::default();
     let mut ui = FinishPreviewOrderUi::default();
 
     let outcome = run_session_turn_with_model_client(
@@ -6193,15 +6247,14 @@ fn session_turn_forced_shrink_runs_to_final_without_repeated_shrink() {
 
 #[derive(Default)]
 struct ObserveTruncatedRepairUi {
-    output_expansion_requests: u32,
+    decision_requests: u32,
     repair_topics: u32,
+    output_limits: Vec<u64>,
+    finished: Vec<FinishedTurnProjection>,
+    cancel: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl TurnUi for ObserveTruncatedRepairUi {
-    fn can_request_output_expansion(&mut self) -> bool {
-        true
-    }
-
     fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
         for event in events {
             if event
@@ -6214,10 +6267,23 @@ impl TurnUi for ObserveTruncatedRepairUi {
     }
 
     fn request_host_decision(&mut self, request: HostDecisionRequest) -> HostDecision {
-        if matches!(request, HostDecisionRequest::OutputExpansion(_)) {
-            self.output_expansion_requests += 1;
-        }
+        self.decision_requests += 1;
         request.safe_default().into()
+    }
+
+    fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, body: &Value) {
+        self.output_limits
+            .push(body["max_tokens"].as_u64().expect("output ceiling"));
+    }
+
+    fn on_turn_projection(&mut self, projection: &TurnProjection) {
+        if let TurnProjection::Finished(finished) = projection {
+            self.finished.push(finished.clone());
+        }
+    }
+
+    fn is_cancel_requested(&mut self) -> bool {
+        self.cancel.get()
     }
 }
 
@@ -6258,7 +6324,8 @@ fn session_turn_truncated_output_replays_partial_response_and_requests_small_ite
 
     assert_eq!(outcome.text, "已改为小块迭代并完成。");
     assert_eq!(outcome.stop_reason, None);
-    assert_eq!(ui.output_expansion_requests, 0);
+    assert_eq!(ui.decision_requests, 0);
+    assert_eq!(ui.output_limits, [8192, 8192]);
     assert_eq!(ui.repair_topics, 1);
     assert_eq!(model.prompts.len(), 2);
     assert!(model.prompts[1].contains(partial));
@@ -6271,6 +6338,342 @@ fn session_turn_truncated_output_replays_partial_response_and_requests_small_ite
     assert_eq!(audit_event_count(&events, "max_llm_output_increased"), 0);
     assert_eq!(audit_event_count(&events, "turn_final"), 1);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn truncated_output_exhaustion_does_not_run_prefix_and_same_agent_accepts_next_input() {
+    let dir = tmp_dir("truncated_exhaustion_next_input");
+    let audit = dir.join("audit.json");
+    let effects = dir.join("effects.txt");
+    let bash_response = |value: &str| {
+        serde_json::json!({
+            "working_still_action": {"run_bash": {
+                "cmd": format!("printf '%s\\n' {value} >> {}", shell_quote(&effects)),
+                "timeout_ms": 5000
+            }}
+        })
+        .to_string()
+    };
+    let completed_action = bash_response("confirmed");
+    let truncated_action = bash_response("truncated_prefix_must_not_run");
+    let attempts = crate::MAX_PROTOCOL_REPAIR_ATTEMPTS;
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.set_max_rounds(attempts + 3);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Inline;
+    config.max_llm_output_tokens = 8192;
+    let mut ui = ObserveTruncatedRepairUi::default();
+    let mut model = ReplayModel::new(
+        std::iter::once(Ok(llm(completed_action, 1_000, false)))
+            .chain((0..=attempts).map(|_| Ok(llm(truncated_action.clone(), 1_000, true))))
+            .chain(std::iter::once(Ok(llm(
+                r#"{"status":"ALL_FINISHED","final_answer":"next input completed"}"#,
+                1_000,
+                false,
+            )))),
+    );
+    let input = |text| TurnInput {
+        input: text,
+        session: "truncation_recovery_agent",
+        audit_file: &audit,
+        runtime: "test",
+        run_bash_target: "test_machine",
+        additional_context: None,
+        images: &[],
+    };
+
+    let failed = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        input("first task"),
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert!(failed.text.is_empty());
+    assert_eq!(
+        failed.stop_reason,
+        Some(TurnStopReason::ProtocolRepairFailed)
+    );
+    assert_eq!(
+        failed.repair_issue.as_deref(),
+        Some("truncated_model_output")
+    );
+    assert_eq!(
+        failed.stop_summary.as_ref().unwrap().detail,
+        TurnStopDetail::ProtocolRepairFailure {
+            first_issue: "truncated_model_output".into(),
+            final_issue: "truncated_model_output".into(),
+            truncated: true,
+        }
+    );
+    assert_eq!(failed.stats.llm_calls, attempts + 2);
+    assert_eq!(failed.stats.repair_calls, attempts);
+    assert!(
+        matches!(&ui.finished[0].outcome, TurnProjectionOutcome::Failed { code } if code == "protocol_repair_failed")
+    );
+    assert_eq!(model.prompts.len(), (attempts + 2) as usize);
+    assert!(model.prompts[2].contains("不要重复已经完成的操作"));
+    assert_eq!(fs::read_to_string(&effects).unwrap(), "confirmed\n");
+
+    let completed = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        input("second task"),
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(completed.text, "next input completed");
+    assert_eq!(completed.stop_reason, None);
+    assert_eq!(completed.repair_issue, None);
+    assert_eq!(completed.stats.repair_calls, 0);
+    assert_eq!(ui.finished.len(), 2);
+    assert_eq!(ui.finished[1].outcome, TurnProjectionOutcome::Completed);
+    assert_eq!(
+        ui.finished[0].token.session_id,
+        ui.finished[1].token.session_id
+    );
+    assert_ne!(ui.finished[0].token, ui.finished[1].token);
+    let following_prompt = model.prompts.last().unwrap();
+    assert!(!following_prompt.contains("truncated_prefix_must_not_run"));
+    assert!(!following_prompt.contains("上一次已收到的截断回复"));
+    assert_eq!(ui.decision_requests, 0);
+    assert_eq!(ui.repair_topics, attempts);
+    assert_eq!(ui.output_limits, vec![8192; (attempts + 3) as usize]);
+    assert_eq!(config.max_llm_output_tokens, 8192);
+    assert_eq!(fs::read_to_string(&effects).unwrap(), "confirmed\n");
+    let events = read_audit_events(&audit);
+    assert_eq!(
+        audit_event_count(&events, "model_repair_request"),
+        attempts as usize
+    );
+    assert_eq!(audit_event_count(&events, "turn_final"), 2);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn truncated_output_retry_can_be_cancelled_in_flight() {
+    struct CancelRetryModel {
+        calls: u32,
+        cancel: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl ModelClient for CancelRetryModel {
+        fn call_model(
+            &mut self,
+            _: &ModelServiceConfig,
+            prompt: &str,
+            _: &Path,
+            should_cancel: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Ok(llm(r#"{"final_answer":"untrusted"#, 1000, true));
+            }
+            assert_eq!(self.calls, 2);
+            assert!(prompt.contains("上一次已收到的截断回复"));
+            assert!(!should_cancel());
+            self.cancel.set(true);
+            assert!(should_cancel());
+            // Even a valid late response must lose to this cancellation.
+            Ok(llm(
+                r#"{"status":"ALL_FINISHED","final_answer":"late"}"#,
+                1100,
+                false,
+            ))
+        }
+    }
+
+    let dir = tmp_dir("cancel_truncated_retry");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut config = test_config();
+    config.interaction.tool_call_mode = crate::ToolCallMode::Inline;
+    let mut ui = ObserveTruncatedRepairUi::default();
+    let mut model = CancelRetryModel {
+        calls: 0,
+        cancel: ui.cancel.clone(),
+    };
+    let outcome = run_session_turn_with_model_client(
+        &mut core,
+        &mut config,
+        TurnInput {
+            input: "stop during the automatic retry",
+            session: "truncated_retry_cancel",
+            audit_file: &dir.join("audit.json"),
+            runtime: "test",
+            run_bash_target: "test_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.stop_reason, Some(TurnStopReason::CancelledByUser));
+    assert!(outcome.text.is_empty());
+    assert_eq!(outcome.stats.repair_calls, 1);
+    assert_eq!(model.calls, 2);
+    assert_eq!(ui.finished.len(), 1);
+    assert_eq!(ui.finished[0].outcome, TurnProjectionOutcome::Cancelled);
+    assert_eq!(ui.decision_requests, 0);
+    assert_eq!(ui.repair_topics, 1);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn catalog_output_retry_fixture() -> ModelServiceConfig {
+    let mut config = test_config();
+    config.model = "gpt-5.5".into();
+    config.openai_compatible.catalog_id = Some("openai/gpt-5.5".into());
+    config.interaction.tool_call_mode = crate::ToolCallMode::Inline;
+    config
+}
+
+#[test]
+fn truncated_output_retry_respects_catalog_context_and_output_limits() {
+    let mut config = catalog_output_retry_fixture();
+    let model = crate::model_requirements::capabilities(&config).unwrap();
+    let request = ModelInteractionRequest::inline("repair");
+    config.max_llm_output_tokens = model.max_output / 2 + 1;
+    let expanded = output_limit_retry_config(&config, &request, None).unwrap();
+    assert_eq!(expanded.max_llm_output_tokens, model.max_output);
+    config.max_llm_input_tokens = model.context_window - config.max_llm_output_tokens - 1;
+    let expanded = output_limit_retry_config(&config, &request, None).unwrap();
+    assert_eq!(
+        expanded.max_llm_output_tokens,
+        config.max_llm_output_tokens + 1
+    );
+    config.max_llm_input_tokens += 1;
+    assert!(output_limit_retry_config(&config, &request, None).is_none());
+    let config = catalog_output_retry_fixture();
+    let usage = usage(config.max_llm_input_tokens + 1, 1);
+    assert!(output_limit_retry_config(&config, &request, Some(&usage)).is_none());
+    let mut request = request;
+    request
+        .images
+        .push(crate::ModelImagePart::new("image/png", "R1JFRU4="));
+    assert!(output_limit_retry_config(&config, &request, None).is_none());
+}
+
+#[test]
+fn truncated_catalog_retry_has_one_attempt_local_ceiling_on_actual_http_requests() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut config = catalog_output_retry_fixture();
+    config.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let ceiling = config.max_llm_output_tokens;
+    let server = thread::spawn(move || {
+        let script = [
+            ("length", r#"{"final_answer":"unfinished"#),
+            ("length", r#"{"final_answer":"still unfinished"#),
+            (
+                "stop",
+                r#"{"working_still_action":{"memmgr":{"type":"scratch","op":"search","search_text":"","limit":1}}}"#,
+            ),
+            (
+                "stop",
+                r#"{"status":"ALL_FINISHED","final_answer":"recovered"}"#,
+            ),
+            (
+                "stop",
+                r#"{"status":"ALL_FINISHED","final_answer":"next task"}"#,
+            ),
+        ];
+        let mut ceilings = Vec::new();
+        for (index, (finish_reason, content)) in script.into_iter().enumerate() {
+            let start = Instant::now();
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(4) =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("missing fixture POST: {error}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut content_length = None;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; content_length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["model"], "gpt-5.5");
+            ceilings.push(body["max_tokens"].as_u64().unwrap());
+            let messages = body["messages"].to_string();
+            if matches!(index, 1 | 2) {
+                assert!(messages.contains("上一次已收到的截断回复"));
+                assert!(messages.contains("不要重复已经完成的操作"));
+                assert!(!messages.contains("TIPS: deferred round fixture"));
+            } else if index == 3 {
+                assert!(messages.contains("TIPS: deferred round fixture"));
+            }
+            let answer = serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":finish_reason}],"usage":{"prompt_tokens":500,"completion_tokens":100}}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
+        }
+        ceilings
+    });
+    let dir = tmp_dir("truncated_retry_wire_ceiling");
+    let audit = dir.join("audit.json");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.set_reminder_tips_config(crate::ReminderTipsConfig {
+        schedules: vec![crate::ReminderScheduleConfig {
+            every_minutes: None,
+            every_rounds: Some(1),
+            tips: vec!["TIPS: deferred round fixture".to_string()],
+        }],
+    });
+    let mut ui = ObserveTruncatedRepairUi::default();
+    let mut client = crate::HttpModelClient::default();
+    for (input, expected_answer, expected_repairs) in
+        [("first", "recovered", 2), ("second", "next task", 0)]
+    {
+        let outcome = run_session_turn_with_model_client(
+            &mut core,
+            &mut config,
+            TurnInput {
+                input,
+                session: "truncated_retry_wire",
+                audit_file: &audit,
+                runtime: "test",
+                run_bash_target: "test_machine",
+                additional_context: None,
+                images: &[],
+            },
+            &mut ui,
+            None,
+            &mut client,
+        );
+        assert_eq!(outcome.stop_reason, None, "{:?}", outcome.stop_summary);
+        assert_eq!(outcome.text, expected_answer);
+        assert_eq!(outcome.stats.repair_calls, expected_repairs);
+        assert_eq!(config.max_llm_output_tokens, ceiling);
+    }
+    let ceiling = u64::from(ceiling);
+    let wire = server.join().unwrap();
+    assert_eq!(wire, [ceiling, ceiling * 2, ceiling * 2, ceiling, ceiling]);
+    assert_eq!(wire, ui.output_limits);
+    assert_eq!(ui.decision_requests, 0);
+    let _ = fs::remove_dir_all(dir);
 }
 
 struct ContinueRoundLimitUi {

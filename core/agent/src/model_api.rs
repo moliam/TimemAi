@@ -1886,14 +1886,35 @@ pub fn parse_model_response(
             )
         }
     };
-    let mut tool_calls = match parse_native_tool_calls(config.api_protocol, raw) {
-        Ok(tool_calls) => tool_calls,
-        Err(error) if truncated => {
-            append_truncated_native_tool_context(&mut content, raw, config.api_protocol, &error);
-            Vec::new()
+    if truncated {
+        // Length stops are diagnostic, not eligible for native dispatch or
+        // continuation, even when the arguments are syntactically valid.
+        match parse_native_tool_calls(config.api_protocol, raw) {
+            Ok(calls) if calls.is_empty() => {}
+            Ok(_) => append_truncated_native_tool_context(
+                &mut content,
+                raw,
+                config.api_protocol,
+                None,
+                config.interaction.max_tool_calls_per_response,
+            ),
+            Err(error) => append_truncated_native_tool_context(
+                &mut content,
+                raw,
+                config.api_protocol,
+                Some(&error),
+                config.interaction.max_tool_calls_per_response,
+            ),
         }
-        Err(error) => return Err(error),
-    };
+        return Ok(LlmResponse {
+            content,
+            tool_calls: Vec::new(),
+            model_name: config.model.clone(),
+            usage,
+            truncated: true,
+        });
+    }
+    let mut tool_calls = parse_native_tool_calls(config.api_protocol, raw)?;
     if tool_calls.len() > config.interaction.max_tool_calls_per_response {
         return Err(format!(
             "too_many_tool_calls: received {}, limit {}",
@@ -2089,7 +2110,8 @@ fn append_truncated_native_tool_context(
     content: &mut String,
     raw: &Value,
     api_protocol: ApiProtocol,
-    parse_error: &str,
+    parse_error: Option<&str>,
+    max_fragments: usize,
 ) {
     let fragments = match api_protocol {
         ApiProtocol::OpenAiCompatible => raw
@@ -2098,6 +2120,7 @@ fn append_truncated_native_tool_context(
             .map(|calls| {
                 calls
                     .iter()
+                    .take(max_fragments)
                     .enumerate()
                     .map(|(index, call)| {
                         let name = call
@@ -2122,6 +2145,7 @@ fn append_truncated_native_tool_context(
                     .filter(|item| {
                         item.get("type").and_then(Value::as_str) == Some("function_call")
                     })
+                    .take(max_fragments)
                     .enumerate()
                     .map(|(index, call)| {
                         let name = call
@@ -2142,9 +2166,11 @@ fn append_truncated_native_tool_context(
     if !content.is_empty() {
         content.push_str("\n\n");
     }
-    content.push_str("[TRUNCATED NATIVE TOOL CALL OUTPUT]\n");
-    content.push_str("parse_error: ");
-    content.push_str(parse_error);
+    content.push_str("[TRUNCATED NATIVE TOOL CALL OUTPUT]");
+    if let Some(parse_error) = parse_error {
+        content.push_str("\nparse_error: ");
+        content.push_str(parse_error);
+    }
     for fragment in fragments {
         content.push('\n');
         content.push_str(&fragment);
@@ -2320,9 +2346,10 @@ fn interpret_openai_compatible_sse(
     let mut reasoning_content = String::new();
     let preserve_reasoning = crate::model_catalog::chat_preserves_reasoning(config);
     let mut parse_error = None;
+    let mut native_batch_error = None;
     let mut streamed_calls: Vec<(String, String, String)> = Vec::new();
 
-    'events: for line in body_text.lines() {
+    for line in body_text.lines() {
         let line = line.trim_start();
         let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
             continue;
@@ -2345,14 +2372,14 @@ fn interpret_openai_compatible_sse(
             if !text.is_empty() {
                 reasoning_chunk_count += 1;
             }
-            if preserve_reasoning {
+            if preserve_reasoning && native_batch_error.is_none() {
                 if reasoning_content.len().saturating_add(text.len())
                     > MAX_ASSISTANT_CONTINUATION_BYTES
                 {
-                    parse_error = Some("model_reasoning_continuation_too_large".into());
-                    break;
+                    native_batch_error = Some("model_reasoning_continuation_too_large");
+                } else {
+                    reasoning_content.push_str(text);
                 }
-                reasoning_content.push_str(text);
             }
         }
         if let Some(text) = event
@@ -2372,8 +2399,11 @@ fn interpret_openai_compatible_sse(
                     .and_then(|value| usize::try_from(value).ok())
                     .unwrap_or(streamed_calls.len());
                 if index >= config.interaction.max_tool_calls_per_response {
-                    parse_error = Some("too_many_tool_calls: stream index exceeds limit".into());
-                    break 'events;
+                    // Do not retain or allocate the excess call. Keep reading
+                    // the bounded body for terminal output-limit metadata.
+                    native_batch_error
+                        .get_or_insert("too_many_tool_calls: stream index exceeds limit");
+                    continue;
                 }
                 if streamed_calls.len() <= index {
                     streamed_calls
@@ -2402,6 +2432,9 @@ fn interpret_openai_compatible_sse(
         }
     }
 
+    if !matches!(finish_reason.as_str(), "length" | "max_tokens") && parse_error.is_none() {
+        parse_error = native_batch_error.map(str::to_string);
+    }
     let tool_calls = streamed_calls
         .into_iter()
         .map(|(id, name, arguments)| {

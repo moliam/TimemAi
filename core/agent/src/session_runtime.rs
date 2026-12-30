@@ -722,6 +722,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
     let mut native_compaction_attempted = false;
     let mut model_wait_this_turn = Duration::ZERO;
     let mut latest_usage: Option<UsageStats> = None;
+    let mut output_limit_retry = false;
 
     let (text, stopped, final_parts) = loop {
         if take_cancel_request(ui, &mut turn_projection) {
@@ -746,6 +747,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
         match step {
             CoreStep::NeedModel { ref prompt, .. } => {
                 if apply_user_system_prompt_update(core, ui) {
+                    output_limit_retry = false;
                     step = CoreStep::NeedModel {
                         prompt: core.build_next_prompt(),
                         rounds_remaining: core.remaining_rounds(),
@@ -779,6 +781,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     );
                 }
                 if runtime_changed || compaction_view_changed {
+                    output_limit_retry = false;
                     core.set_response_protocol(config.response_protocol);
                     profile = negotiate_interaction_for_turn(
                         model_client,
@@ -801,6 +804,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     // An unchanged refresh must not consume a model round, enqueue
                     // an input or add even a one-line compaction reminder.
                     if core.refresh_resident_work(&context) {
+                        output_limit_retry = false;
                         step = CoreStep::NeedModel {
                             prompt: core.build_next_prompt(),
                             rounds_remaining: core.remaining_rounds(),
@@ -828,6 +832,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         request.session,
                         &turn_id,
                     ) {
+                        output_limit_retry = false;
                         step = next_step;
                     }
                     continue;
@@ -835,7 +840,12 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 // Reminders guide an already-running model turn. Never inject one
                 // before the first model request, even when runtime preparation
                 // has already crossed a time boundary.
-                if rounds > 0 && reminders_evaluated_after_round != Some(rounds) {
+                // A routine reminder must not replace the temporary repair
+                // prompt or invalidate its request-local output reservation.
+                if !output_limit_retry
+                    && rounds > 0
+                    && reminders_evaluated_after_round != Some(rounds)
+                {
                     // Evaluate once per dispatch boundary, not once per prompt
                     // rebuild. Slow host work must not accumulate time reminders
                     // before the same model request can leave this loop.
@@ -956,6 +966,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         rounds,
                     ) {
                         NativeCompactionOutcome::Compacted => {
+                            output_limit_retry = false;
                             step = CoreStep::NeedModel {
                                 prompt: core.build_next_prompt(),
                                 rounds_remaining: core.remaining_rounds(),
@@ -968,10 +979,21 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         NativeCompactionOutcome::Fallback => {}
                     }
                 }
-                let api_payload =
-                    crate::prepare_model_interaction_http_request(config, &interaction_request)
-                        .model_request
-                        .body;
+                let attempt_config = std::mem::take(&mut output_limit_retry)
+                    .then(|| {
+                        output_limit_retry_config(
+                            config,
+                            &interaction_request,
+                            latest_usage.as_ref(),
+                        )
+                    })
+                    .flatten();
+                let api_payload = crate::prepare_model_interaction_http_request(
+                    attempt_config.as_ref().unwrap_or(config),
+                    &interaction_request,
+                )
+                .model_request
+                .body;
                 let reasoning = request_reasoning(config, &interaction_request);
                 let dispatched_reasoning =
                     reasoning_upgrade.as_ref().map(|change| change.to.clone());
@@ -992,6 +1014,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 let model_call = call_model_with_system_retries(
                     model_client,
                     config,
+                    attempt_config.as_ref(),
                     &interaction_request,
                     request.audit_file,
                     ui,
@@ -1095,6 +1118,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         action_runtime.projection = Some(&mut turn_projection);
                         action_runtime.preview =
                             Some((&mut response_preview, request.session, &turn_id));
+                        let truncated = response.response.truncated;
                         step = core.apply_model_response_with_repair_audit_and_runtime(
                             response.response,
                             request.audit_file,
@@ -1102,6 +1126,8 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             &turn_id,
                             &mut action_runtime,
                         );
+                        output_limit_retry =
+                            truncated && matches!(step, CoreStep::NeedModel { .. });
                         // Optimistic finish adjudication: a streamed
                         // task_finished summary stays provisional until the
                         // authoritative step is known. A terminal stop confirms
@@ -1152,6 +1178,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                                         &turn_id,
                                     )
                                 {
+                                    output_limit_retry = false;
                                     step = next_step;
                                 }
                             }
@@ -1886,10 +1913,48 @@ impl RoundQuotaFailures {
     }
 }
 
+/// An output-limit retry may reserve extra output only inside a known model's
+/// validated budget. It never rewrites the endpoint or ratchets above twice
+/// the configured output. Conservatively reserve the whole configured input
+/// limit, and fall back when observed input already exceeded that reservation.
+fn output_limit_retry_config(
+    config: &ModelServiceConfig,
+    request: &ModelInteractionRequest,
+    previous_usage: Option<&UsageStats>,
+) -> Option<ModelServiceConfig> {
+    let model = crate::model_requirements::capabilities(config)?;
+    if !request.images.is_empty()
+        || !request.supplement_image_groups.is_empty()
+        || !request.native_compaction_replays.is_empty()
+        || previous_usage.is_some_and(|usage| usage.prompt_tokens > config.max_llm_input_tokens)
+    {
+        // Without a trustworthy per-request estimate for media or opaque
+        // compaction, keep the configured reservation untouched.
+        return None;
+    }
+    let output = config
+        .max_llm_output_tokens
+        .saturating_mul(2)
+        .min(model.max_output)
+        .min(
+            model
+                .context_window
+                .saturating_sub(config.max_llm_input_tokens),
+        );
+    if output <= config.max_llm_output_tokens {
+        return None;
+    }
+    let mut attempt = config.clone();
+    attempt.max_llm_output_tokens = output;
+    crate::model_requirements::validate_config(&attempt).ok()?;
+    Some(attempt)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn call_model_with_system_retries(
     model_client: &mut dyn ModelClient,
     config: &mut ModelServiceConfig,
+    attempt_config: Option<&ModelServiceConfig>,
     request: &ModelInteractionRequest,
     audit_file: &Path,
     ui: &mut dyn TurnUi,
@@ -1959,7 +2024,7 @@ fn call_model_with_system_retries(
                 .retain(|(delta, _)| live(delta));
         }
         let result = model_client.stream_checked(
-            config,
+            attempt_config.unwrap_or(config),
             &effective_request,
             effective_request
                 .supplement_image_groups

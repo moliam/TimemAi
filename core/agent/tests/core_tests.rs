@@ -5377,7 +5377,10 @@ fn truncated_repair_failure_explains_model_max_token_reason() {
         other => panic!("unexpected step: {other:?}"),
     };
     assert_eq!(final_turn.final_answer, "");
-    assert_eq!(final_turn.repair_issue.as_deref(), Some("invalid_json"));
+    assert_eq!(
+        final_turn.repair_issue.as_deref(),
+        Some("truncated_model_output")
+    );
     let stop = final_turn
         .stop_summary
         .as_ref()
@@ -5387,7 +5390,7 @@ fn truncated_repair_failure_explains_model_max_token_reason() {
         stop.detail,
         TurnStopDetail::ProtocolRepairFailure {
             first_issue: "truncated_model_output".to_string(),
-            final_issue: "invalid_json".to_string(),
+            final_issue: "truncated_model_output".to_string(),
             truncated: true,
         }
     );
