@@ -415,6 +415,38 @@ async function saveActionFlow() {
     // Light theme keeps the same coordinated surface language.
     await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === '外观')).click()`);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.segmented-control')`), "appearance pane");
+    // Exercise the actual preference. A computed family alone does not prove glyph selection.
+    const kai = await browser.evaluate(`(async () => {
+      const choose = (role, value) => {
+        const select = document.querySelector('[aria-labelledby="appearance-' + role + '-fonts-title"] select');
+        select.value = value;
+        select.dispatchEvent(new Event('change', {bubbles:true}));
+      };
+      const probe = document.createElement('div');
+      probe.innerHTML = '<div class="turn-final-delivery"><p>汉字中文</p></div><div class="turn-user-entry">汉字中文</div>';
+      document.body.append(probe);
+      const family = node => getComputedStyle(node).fontFamily;
+      const agent = probe.querySelector('p'), user = probe.lastChild;
+      const paint = (font, text) => {
+        const c = document.createElement('canvas');
+        const ctx = c.getContext('2d'); ctx.font = '32px ' + font;
+        ctx.fillText(text, 0, 40); return c.toDataURL();
+      };
+      const latin = paint(family(agent), 'Agent 123'), before = family(user);
+      choose('agent','kaiti');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      await document.fonts.ready;
+      const f = family(agent), alias = f.split(',')[0];
+      const available = [...document.fonts].some(face => face.family.includes('Timem Kai') && face.status === 'loaded');
+      const result = { f, available, independent: family(user) === before,
+        latin: latin === paint(f,'Agent 123'), han: paint(f,'汉字中文') === paint(alias,'汉字中文') };
+      choose('agent','system'); choose('user','kaiti');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      result.switched = !family(agent).includes('Timem Kai') && family(user).startsWith('"Timem Kai"');
+      choose('user','system'); probe.remove(); return result;
+    })()`);
+    assert(kai.f.startsWith('"Timem Kai"') && kai.independent && kai.latin && kai.switched && (!kai.available || kai.han), `Kai role and glyph selection: ${JSON.stringify(kai)}`);
+    console.log('PASS Kai role, Latin and local glyphs', kai);
     await browser.evaluate(`([...document.querySelectorAll('.segmented-control button')].find(b => b.textContent.trim() === '浅色')).click()`);
     await waitFor(() => browser.evaluate(`document.documentElement.dataset.theme === 'light'`), "light theme applied");
     await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => ['管控', 'Governance'].includes(b.textContent.trim()))).click()`);

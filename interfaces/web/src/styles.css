@@ -1,20 +1,27 @@
+/* A Latin family may already resolve Han through platform fallback in WebKit.
+   Give the local Kai face first choice for CJK only, not Latin or code. */
+@font-face {
+  font-family: "Timem Kai";
+  src: local("AR PL UKai CN"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("楷体-简"), local("楷体"), local("KaiTi"), local("FZKai-Z03");
+  unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
+}
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-300.woff2") format("woff2"); font-style: normal; font-weight: 300; font-display: swap; }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-400.woff2") format("woff2"); font-style: normal; font-weight: 400; font-display: swap; }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-600.woff2") format("woff2"); font-style: normal; font-weight: 600; font-display: swap; }
 @font-face { font-family: "Space Grotesk"; src: url("/fonts/SpaceGrotesk-Latin-600.woff2") format("woff2"); font-style: normal; font-weight: 600; font-display: swap; }
 @font-face { font-family: "Rajdhani"; src: url("/fonts/Rajdhani-Latin-700.woff2") format("woff2"); font-style: normal; font-weight: 700; font-display: swap; }
-:root { --insights-title-font: "Space Grotesk", Inter, Arial, "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif; --insights-number-font: "Rajdhani", Inter, Arial, "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif; --insights-mono-font: "IBM Plex Mono", ui-monospace, "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", monospace; --insights-cn-font: "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif; --ui-font: Inter, Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; --user-other-font: Inter, Arial; --user-chinese-font: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; --user-font-weight: 400; --agent-other-font: Inter, Arial; --agent-chinese-font: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; --agent-font-weight: 400; --content-size: 13.5px; --content-lh: 20px; --content-lh-user: 21px; --content-lh-md: 22px; color-scheme: dark; font-family: var(--ui-font); background: #0c1117; color: #e9eef5; }
+:root { --insights-title-font: "Space Grotesk", Inter, Arial, "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif; --insights-number-font: "Rajdhani", Inter, Arial, "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif; --insights-mono-font: "IBM Plex Mono", ui-monospace, "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", monospace; --insights-cn-font: "Source Han Sans SC", "Noto Sans CJK SC", "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif; --ui-font: Inter, Arial, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; --user-latin-font: Inter, Arial; --user-other-font: var(--user-latin-font); --user-chinese-font: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; --user-font-weight: 400; --agent-latin-font: Inter, Arial; --agent-other-font: var(--agent-latin-font); --agent-chinese-font: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; --agent-font-weight: 400; --content-size: 13.5px; --content-lh: 20px; --content-lh-user: 21px; --content-lh-md: 22px; color-scheme: dark; font-family: var(--ui-font); background: #0c1117; color: #e9eef5; }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
-:root[data-user-font="serif"] { --user-other-font: Charter, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia; }
-:root[data-user-font="mono"] { --user-other-font: "SFMono-Regular", "Cascadia Code", Consolas; }
-:root[data-agent-font="serif"] { --agent-other-font: Charter, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia; }
-:root[data-agent-font="mono"] { --agent-other-font: "SFMono-Regular", "Cascadia Code", Consolas; }
+:root[data-user-font="serif"] { --user-latin-font: Charter, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia; }
+:root[data-user-font="mono"] { --user-latin-font: "SFMono-Regular", "Cascadia Code", Consolas; }
+:root[data-agent-font="serif"] { --agent-latin-font: Charter, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia; }
+:root[data-agent-font="mono"] { --agent-latin-font: "SFMono-Regular", "Cascadia Code", Consolas; }
 :root[data-user-chinese-font="heiti"] { --user-chinese-font: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Source Han Sans SC", "Noto Sans CJK SC", sans-serif; }
-:root[data-user-chinese-font="kaiti"] { --user-chinese-font: Kaiti SC, STKaiti, KaiTi, "FZKai-Z03", "Noto Serif CJK SC", serif; }
+:root[data-user-chinese-font="kaiti"] { --user-other-font: "Timem Kai", var(--user-latin-font); --user-chinese-font: "Kaiti SC", STKaiti, KaiTi, "FZKai-Z03", "Noto Serif CJK SC", serif; }
 :root[data-user-chinese-font="songti"] { --user-chinese-font: "Songti SC", STSong, SimSun, "Source Han Serif SC", "Noto Serif CJK SC", serif; }
 :root[data-agent-chinese-font="heiti"] { --agent-chinese-font: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Source Han Sans SC", "Noto Sans CJK SC", sans-serif; }
-:root[data-agent-chinese-font="kaiti"] { --agent-chinese-font: Kaiti SC, STKaiti, KaiTi, "FZKai-Z03", "Noto Serif CJK SC", serif; }
+:root[data-agent-chinese-font="kaiti"] { --agent-other-font: "Timem Kai", var(--agent-latin-font); --agent-chinese-font: "Kaiti SC", STKaiti, KaiTi, "FZKai-Z03", "Noto Serif CJK SC", serif; }
 :root[data-agent-chinese-font="songti"] { --agent-chinese-font: "Songti SC", STSong, SimSun, "Source Han Serif SC", "Noto Serif CJK SC", serif; }
 :root[data-user-bold="true"] { --user-font-weight: 550; }
 :root[data-agent-bold="true"] { --agent-font-weight: 650; }
