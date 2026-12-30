@@ -201,7 +201,7 @@ it("groups reasoning controls with accessible chips and a compact policy row", (
 });
 
 it("renders localized capability and save feedback instead of internal reason strings", () => {
-  expect(source).toContain("endpointCapabilityIssue(draft, selectedModel, providers)");
+  expect(source).toContain('endpointCapabilityIssue(draft, selectedModel, providers, creation ? "create" : "edit")');
   expect(source).toContain("endpointCapabilityIssueMessage(capabilityIssue)");
   expect(source).toContain("endpointSaveErrorMessage(event.error)");
   expect(source).not.toContain("selectedProtocol?.disabled_reason ?? selectedProtocol?.fixed_reason");

@@ -23444,7 +23444,7 @@ function ModelEndpointEditor({
     return updated;
   });
   const providerLabels: Record<string, string> = { openai: "OpenAI", zhipu: t("endpoints.zhipu"), kimi: t("endpoints.kimi"), kimi_code: t("endpoints.kimiCode") };
-  const capabilityIssue = endpointCapabilityIssue(draft, selectedModel, providers);
+  const capabilityIssue = endpointCapabilityIssue(draft, selectedModel, providers, creation ? "create" : "edit");
   const templateBudget = templateBudgetSuggestion(selectedModel);
   const inputBudgetInvalid = !!selectedModel && (capabilityIssue?.code === "input_budget");
   const outputBudgetInvalid = !!selectedModel && (capabilityIssue?.code === "output_budget");

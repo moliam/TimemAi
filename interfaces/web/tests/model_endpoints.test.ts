@@ -1047,6 +1047,15 @@ describe("new endpoint reasoning", () => {
     expect(resetCreationReasoning({ ...known, requirements: initialEndpointRequirements() }, [model]).reasoning_effort).toBeNull();
     expect(resetCreationReasoning(changeEndpointProtocol(known, "anthropic"), [model]).reasoning_effort).toBeNull();
   });
+  it("does not validate a missing new daily against an excluded fallback, but keeps edit and explicit checks", () => {
+    const model = { ...template, middle_default: true };
+    const draft = editEndpointRequirements(resetCreationReasoning(applyEndpointTemplate(blank(), model), [model]),
+      { allowed_reasoning: ["high", "max"] });
+    expect(endpointCapabilityIssue(draft, model, providerSpecs, "create")).toBeNull();
+    expect(endpointCapabilityIssue(draft, model, providerSpecs)?.code).toBe("daily_not_allowed");
+    expect(endpointCapabilityIssue({ ...draft, reasoning_effort: "low" }, model, providerSpecs, "create")?.code).toBe("daily_not_allowed");
+    expect(endpointCapabilityIssue({ ...draft, reasoning_effort: "max" }, model, providerSpecs, "create")).toBeNull();
+  });
   it("never labels the Host middle fallback as official or substitutes the highest", () => {
     const fallback = { ...template, middle_default: true };
     expect(creationReasoning(fallback, "openai-responses")).toEqual({ levels: template.efforts, daily: null });

@@ -532,11 +532,12 @@ export function endpointCapabilityIssue(
   draft: ModelEndpointDraft,
   model: CatalogModel | undefined,
   providers: ProviderSpec[] = [],
+  mode: "create" | "edit" = "edit",
 ): EndpointCapabilityIssue | null {
   const allowed = draft.requirements?.allowed_reasoning;
   const daily = draft.reasoning_effort === REASONING_EFFORT_DISABLED
     ? "none"
-    : draft.reasoning_effort ?? model?.default_effort;
+    : draft.reasoning_effort ?? (mode === "edit" ? model?.default_effort : null);
   if (allowed != null && (!allowed.length || (daily != null && !allowed.includes(daily))))
     return { code: "daily_not_allowed" };
   const spec = providers.find((candidate) => candidate.id === draft.requirements?.provider);

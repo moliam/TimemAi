@@ -95,11 +95,11 @@ const makeSnapshot = (session, resourceCaps = DEFAULT_CAPS) => ({
     runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"],
     mcp_servers: [], model_endpoints: [],
     model_providers: [{ id: 'fixture', allowed_protocols: ['openai-compatible', 'openai-responses'], requires_catalog: true }],
-    model_catalog: [{ id: 'fixture/example', provider: 'fixture', model: 'example', label: 'Example',
-      base_url: 'https://example.test/v1', efforts: ['none', 'medium', 'high'], default_effort: 'medium', middle_default: false,
+    model_catalog: ['example', 'fallback'].map(model => ({ id: 'fixture/' + model, provider: 'fixture', model, label: model,
+      base_url: 'https://example.test/v1', efforts: ['none', 'medium', 'high'], default_effort: 'medium', middle_default: model === 'fallback',
       min_input: 3000, max_input: 100000, min_output: 512, max_output: 20000, context_window: 120000,
       protocols: ['openai-responses', 'openai-compatible'].map(protocol => ({protocol, function_calling: 'supported',
-        fixed_effort: protocol === 'openai-compatible' ? 'none' : null})) }],
+        fixed_effort: protocol === 'openai-compatible' ? 'none' : null})) })),
   },
   sessions: [session], role_library: { roles: [], groups: [] }, session_groups: [],
 });
@@ -387,6 +387,14 @@ async function newReasoningFlow() {
         e.dispatchEvent(new Event(select?'change':'input',{bubbles:true}));
       }; window.model = 'input[placeholder="my-model-id"]';
       window.saveDraft = () => field('.endpoint-editor button.primary').click()`);
+    await run(`fill('.endpoint-catalog-picker select','fixture/fallback')`);
+    await run(`field('.endpoint-reasoning-config').open=true; document.querySelectorAll('.endpoint-reasoning-chip input')[1].click()`);
+    assert(await run(`!daily.value && !daily.querySelector('option[value="medium"]') && !field('.endpoint-editor button.primary').disabled`), 'excluded fallback cannot become a daily validation error');
+    await run(`field('.endpoint-reasoning-config').open=false; saveDraft()`);
+    assert(await run(`document.activeElement===daily && field('.endpoint-reasoning-config').open`), 'missing daily still receives focus after excluding fallback');
+    await run(`fill('.endpoint-reasoning-daily select','high')`);
+    assert(await run(`daily.value==='high' && !field('.endpoint-editor button.primary').disabled`), 'remaining level accepted');
+    await run(`field('.endpoint-reasoning-config').open=false`);
     await run(`fill('.endpoint-catalog-picker select','fixture/example')`);
     assert(await run(`daily.value==='medium' && document.querySelectorAll('.endpoint-reasoning-chip input:checked').length===3`), 'official daily, all levels');
     await run(`fill('.endpoint-api-protocol select','openai-compatible')`);
