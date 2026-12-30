@@ -22,27 +22,16 @@ The browser does not own model calls, prompt parsing, memory, tools, command
 approval policy, Session scheduling, or Turn lifecycle. It does not persist a
 command outbox or replay business commands after refresh.
 
-The folded-corner button on the left shows the current view (folder or clock).
-Click it or press Enter or Space to switch. Reduced motion skips the flip.
-Create and delete stay together on the right, with delete last. The sidebar
-remembers the last view on this browser. **Grouped**
-keeps the manual order of groups and their Sessions. **Timeline** (default) shows all
-Sessions, including those in collapsed groups, under one **Recent** heading.
-Creation, conversation messages, queued input and turn activity update the
-order immediately. The newest 45-minute window comes first. Sessions in the
-same window keep their relative order. The window is not a refresh timer.
-Opening a Session or restarting Timem never promotes it. Hover or
-focus a Session to see its full name, its group (Timeline only; “Unsorted”
-when none is assigned) and its Session ID on the last line.
-Timeline does not change manual ordering or hydrate history.
+The UI calls a Session an **Agent**. [Sidebar navigation](src/session_navigation.ts)
+shows one **Recent** list. Host activity places Agents in stable 45-minute
+windows; opening an Agent or restarting Timem does not promote it. A team
+moves with its most active member, but its admin heads the block. Folding a
+team changes neither membership nor the selected Agent.
 
-The + on a group preselects that group. The timeline + starts at Unsorted.
-With custom groups, choose the destination before creating; if a selected
-group disappears, choose again. The Host validates and persists the group ID.
-Sessions cannot later move between groups. Unsorted is permanent and receives
-legacy Sessions without `group_id`. Only empty custom groups can be deleted.
+**New Agent** creates a standalone Agent. Use the [team roster](src/session_team_create.tsx)
+to add members by role. Only empty teams can be deleted.
 
-The New Session dialog suggests the current Session’s directory first, then
+The New Agent dialog suggests the current Session’s directory first, then
 other directories in use and configured workspaces. Directory choices and
 activity indicators stay live, but streaming text in other Sessions must not
 refresh the form or disturb typing. The overlay uses a static tint instead of
@@ -57,7 +46,7 @@ UI language, including when it changes in another tab. Switching languages
 preserves form edits. Custom names, paths and saved endpoint names stay unchanged.
 The optional Name field still maps to `display_name` on the wire.
 
-New Session offers a single saved endpoint instead of individual runtime
+New Agent offers a single saved endpoint instead of individual runtime
 settings. Use defaults leaves the Session unbound with the Host defaults. A
 selected endpoint is submitted by ID in the same create command; the form never
 collects credentials. If the selection disappears, choose again before creating.
@@ -94,7 +83,7 @@ the available events; expanding the summary never downloads the entire log.
 
 ## Authoritative state contract
 
-Every WebSocket event is scoped by `session_id`; Context- and Worker-scoped topics
+Session events are scoped by `session_id`; Context- and Worker-scoped topics
 must also match their target scope. The Host's snapshots, projections, and
 semantic events are authoritative. Command ACKs report delivery or handling and
 do not substitute for business state.
@@ -117,26 +106,39 @@ context limit, and output limit to the current idle Session. API keys remain in
 the Host MEM with private permissions and are redacted from browser snapshots
 and browser-persistent data.
 
-## Development
+## Reproduce a Web issue
 
-See [Development and validation](../../docs/development.md) for toolchain
-requirements and an isolated local Host. Install dependencies:
+Start at [the development contract](../../AGENTS.md) and [Web ownership](module_boundary.md).
+Record the commit, browser, locale, viewport, stream mode and whether the issue
+starts live, after reconnect, or on reload. Use synthetic input and a fresh
+space. Do not attach credentials, private paths or real conversation logs.
+
+| Symptom | Start here | Focused case |
+|---|---|---|
+| Missing or repeated progress | [Wire types](src/protocol.ts), `receiveWireEvent` in [main.tsx](src/main.tsx), [Turn ordering](src/view_model.ts) | `tests/event_cursor.test.ts`, `tests/view_model.test.ts` |
+| Old “已选” below later work | `TurnInteraction` and [Choice feedback](src/choice_card.tsx); distinguish a `choice:{turn}:{card}` reply entry from a card without one | `choice-stack-acceptance.mjs` (active long Turn and eviction), `choice-card-acceptance.mjs` (reconnect), `choice-dock-acceptance.mjs` (controls) |
+| Codex setup fails to copy | `CodexGuideDialog` in `main.tsx` → `prepare_codex_guide` in [Host](../../applications/timem/src/server.rs) → [file preparation](../../applications/timem/src/codex_guide.rs) | `resource-caps-save-acceptance.mjs` tests the dialog; [binary smoke](../../scripts/codex_guide_smoke.mjs) tests the actual file |
+| Translated labels, file links, latency | [i18n](../../docs/web-i18n-architecture.md), [preview](../../docs/web-local-file-links.md), [tracing](../../docs/web-performance-tracing.md) | Choose the matching checks in those guides. |
+
+## Focused checks
+
+From the repository root, use the [development prerequisites](../../docs/development.md).
+For example, to investigate Choice feedback:
 
 ```bash
 pnpm --dir interfaces/web install --frozen-lockfile
+pnpm --dir interfaces/web exec vitest run tests/choice_reply_receipt.test.tsx tests/dock_fold.test.ts
+node interfaces/web/tests/browser/choice-stack-acceptance.mjs
 ```
 
-Validate changes (the multi-session check needs Chrome or Chromium and runs
-against the freshly built `dist`):
+The browser cases above launch Chrome or Chromium (`CHROME_BIN` if needed)
+against **dist**, not the Vite dev server. Reproduce on the checked-in bundle
+first. After a source edit, run `pnpm --dir interfaces/web build` and rerun the
+matching browser case. For a narrow English run, prefix the stack command with
+`STACK_LANG=en STACK_WIDTH=320`. Run this case explicitly: it is not in
+[`test:browser`](package.json). A fixture Host cannot verify an embedded binary.
 
-```bash
-pnpm --dir interfaces/web test
-pnpm --dir interfaces/web build
-node interfaces/web/tests/browser/multi-session-cpu.mjs
-node interfaces/web/tests/browser/global-title-tip-scroll-acceptance.mjs
-git diff --exit-code -- interfaces/web/dist
-cargo test -p timem
-```
-
-Commit source, tests, applicable lockfile changes, and rebuilt `dist` assets
-together. Do not commit `node_modules` or optional vendor checkouts.
+Review `git status --short -- interfaces/web/dist` for new and removed hashed
+assets. Commit rebuilt assets with source, tests and any required lockfile changes;
+never commit `node_modules`. Update the [Web matrix](../../docs/web-ui-feature-test-matrix.md)
+and [feature ledger](../../docs/feature-test-management.md) when behavior changes.

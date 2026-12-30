@@ -33,6 +33,11 @@ The executable browser baseline must assert all of the following:
 
 A test that checks only the eventual DOM state is insufficient: it must also observe connection count, close/reconnect behavior, and user-visible error notices.
 
+A fresh baseline can contain old settled Choice projections. It must not
+replay them as new confirmations. Exercise both a working reconnect and a
+reply rolling out of the entry window, not just a finished Turn. See the
+[Web UI matrix](web-ui-feature-test-matrix.md) and [focused cases](../interfaces/web/README.md#focused-checks).
+
 ## Required executable cases
 
 | Case | Fault injection point | Required invariant |

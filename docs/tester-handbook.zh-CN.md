@@ -186,14 +186,14 @@ interfaces/web   <──> applications/timem + bridges/http_websocket
 
 ### 5.1 改动中：快速检查
 
-根据改动范围执行最小相关集：
+从仓库根目录按改动范围选用下列命令，Rust 命令中的筛选词替换成实际测试名：
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p agent_core <相关测试名>
-cargo test -p timem_shell <相关测试名>
-cargo test -p timem <相关测试名>
-pnpm --dir interfaces/web test -- <相关前端测试文件>
+cargo test -p agent_core TEST_FILTER
+cargo test -p timem_shell TEST_FILTER
+cargo test -p timem TEST_FILTER
+pnpm --dir interfaces/web exec vitest run tests/choice_reply_receipt.test.tsx
 git diff --check
 ```
 
@@ -342,6 +342,12 @@ TIMEM_EDGE_ITERATIONS=5 scripts/edge_regression.sh
 - 工作中输入下一问时，Q1 final answer 先显示，Q2 再开始。
 
 ## 8. Web Host 与 Web UI 专项测试
+
+先按 [Web 复现入口](../interfaces/web/README.md#focused-checks)核对使用的 `dist`。浏览器夹具验证显示与操作，不能代替发布件验证。以下场景用临时空间和虚构数据，不连接真实模型。
+
+- **旧回执**：仍在工作的长任务中回答问题，再产生等待和两次进度更新。有回复记录时，回执只在原位置出现一次；没有记录时，只允许刚回答时的临时反馈。回复滚出 200 条窗口、重连或刷新后，末尾不得补出旧结果。另一个待答问题仍可操作。不要只看任务结束后的页面。
+- **Codex 指南**：在空接入点列表和已配置空间分别打开设置入口。检查单一复制按钮、中文和空格路径、剪贴板拒绝时能选中同一句。用两个客户端，在 A 空间暂缓交付已成功的准备响应，另一端切到 B；旧弹窗应关闭。重开后如遇 409，记录状态并点“重试”。待显示 B 后再放行 A，复制结果仍只含 B 的路径。到 **Host 所在电脑**核对文件，不在远程浏览器所在电脑找文件。
+- **已有发布件**：在仅启用回环网络的 Linux 测试环境，从同版本仓库根目录执行 `node scripts/codex_guide_smoke.mjs /absolute/path/to/timem`。记录二进制版本和脚本结果。该脚本不操作浏览器，也不验证真实代理。
 
 ### 8.1 认证与网络
 

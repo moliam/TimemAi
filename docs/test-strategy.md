@@ -5,11 +5,11 @@ only has a helper-function assertion; state-machine features need an end-to-end
 path and repeated edge regression coverage.
 
 The authoritative feature-to-test ledger is
-`docs/feature-test-management.md`. When adding or changing a feature, update
+[the feature ledger](feature-test-management.md). When adding or changing a feature, update
 that ledger in the same change so the feature, test suites, covered boundaries,
 and remaining supplement decisions stay visible.
 Host-specific release checks that cannot run in default CI are listed in
-`docs/manual-release-smoke.md`.
+[manual release smoke](manual-release-smoke.md).
 
 ## Two Quality Axes
 
@@ -96,6 +96,9 @@ occurred over a fixed delay used as evidence that it must have occurred.
   child inherits the owning Session profile/environment, reject scope mismatch,
   and prove a child finishing cannot mark a still-running primary worker ready.
 - Web frontend: Vitest protects session-aware reducers and behavior-level rendering decisions;
+  Choose a [focused reproduction](../interfaces/web/README.md#focused-checks) by symptom.
+  Check the [Web matrix](web-ui-feature-test-matrix.md) for cases outside the
+  default browser script, notably the long-Turn Choice stack. The
   Vite production build is regenerated in CI and must match the tracked bundle.
   Linux and macOS CI run real Chrome against that built bundle. Browser launchers
   respect `CHROME_BIN` and recognize the standard Chrome App bundle on macOS.

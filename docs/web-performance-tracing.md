@@ -4,6 +4,11 @@ Timem Web records structured runtime diagnostics for send/supplement latency and
 Session-switch rendering whenever the Web Host runs with `--debug`. It observes
 existing behavior; it does not apply a performance optimization.
 
+For an incorrect label, duplicate receipt or misplaced control, start with the
+[focused Web cases](../interfaces/web/README.md#focused-checks). Use tracing
+when the question is *where time was spent*. The CPU benchmarks below are
+not prerequisites for reproducing a rendering defect.
+
 ## Enable and reproduce
 
 Start the Web Host with its existing debug switch:

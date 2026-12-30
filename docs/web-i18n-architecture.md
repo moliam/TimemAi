@@ -47,8 +47,8 @@ src/i18n/
 - 断言目录文案语义的测试必须显式 `setLocale("zh")`（vitest jsdom 的
   `navigator.languages` 是 en-US，不固定语言的断言会漂移）；优先断言
   `zh.*` 目录值 + 源码 `t("key")` 引用，而不是渲染产物。
-- 浏览器验收（`tests/browser/*.mjs`）以 `--lang=zh-CN --accept-lang=zh-CN`
-  启动 Chrome，保证默认 locale 与既有中文断言一致。
+- 从仓库根目录执行 `pnpm --dir interfaces/web exec vitest run tests/i18n.test.ts tests/i18n_source_guard.test.ts`。
+- 浏览器用例不都依赖 Chrome 启动语言。例如 [Choice 栈](../interfaces/web/tests/browser/choice-stack-acceptance.mjs)会在页面启动前写入语言偏好；用 `STACK_LANG=en` 或 `STACK_LANG=zh` 显式选择。
 
 ## 4. 接入新语言
 
