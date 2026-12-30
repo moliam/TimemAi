@@ -577,10 +577,7 @@ fn aboutme_guides_open_only_with_the_host_authoring_path_and_reading_grants_noth
     bind_aboutme_library(&mut core, true);
     for (uri, marker) in [
         (ABOUTME_RECEPTION_GUIDE, "## Keeping sources apart"),
-        (
-            ABOUTME_WORKFLOW_GUIDE,
-            "This guide does not install, start or configure anything",
-        ),
+        (ABOUTME_WORKFLOW_GUIDE, "timem.endpoint"),
         (
             "timem://skills/timem-aboutme/guides/endpoint-authoring.md",
             "### 输入对象",
