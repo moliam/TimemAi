@@ -226,13 +226,11 @@ const setField = async (selector, value) => {
  await evaluate(`(() => {const e=document.querySelector(${JSON.stringify(selector)});const proto=e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event(e.tagName==='SELECT'?'change':'input',{bubbles:true}));})()`); await sleep(100);
 };
 const protocol = '.endpoint-api-protocol select';
-const effort = '.endpoint-editor-grid select:has(option[value="max"])';
+const effort = '.endpoint-reasoning-daily select';
 assert(await evaluate(`!document.querySelector('.endpoint-api-protocol option[value="anthropic"]')`),'OpenAI does not offer Anthropic');
 await choose('openai/gpt-6-sol');
 await setField(protocol,'openai-compatible');
-assert(await evaluate(`document.querySelector('.endpoint-editor button.primary').disabled`),'Sol conflicting daily effort blocks save');
-await setField(effort,'none');
-assert(await evaluate(`!document.querySelector('.endpoint-editor button.primary').disabled`),'Sol explicit none admissible');
+assert(await evaluate(`document.querySelector('${effort}').value==='none' && document.querySelector('${effort}').disabled && !document.querySelector('.endpoint-editor button.primary').disabled`),'Sol Chat fixes daily to none and does not submit a conflicting Responses default');
 await choose('openai/gpt-6.1-sol');
 assert(await evaluate(`document.querySelector(${JSON.stringify(protocol)}).value==='openai-compatible' && document.querySelector('.endpoint-editor button.primary').disabled`),'template preserves conflicting user protocol');
 // Start clean drafts to test suggestions separately from explicit user overrides.
@@ -489,6 +487,8 @@ await evaluate(`document.querySelector('.endpoint-base-reset button').click()`);
 await waitFor(()=>evaluate(`!document.querySelector('.endpoint-base-reset')`),'restore hides button and hint');
 assert(await evaluate(`document.querySelector(${JSON.stringify(baseUrl)}).value==='https://open.bigmodel.cn/api/paas/v4'`),'restore fills current default');
 await choose('openai/gpt-6-astra');
+assert(await evaluate(`document.querySelector('${effort}').required && !document.querySelector('${effort}').value`), 'Astra middle fallback is not an official default');
+await setField(effort, 'high');
 const budget = '.endpoint-token-budget';
 assert(await evaluate(`[...document.querySelectorAll('.endpoint-token-budget')].every(e=>getComputedStyle(e).appearance === 'textfield')`), 'budget spinner hidden');
 await setField(budget, '200000');

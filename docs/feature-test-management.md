@@ -970,6 +970,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - `demand_v1_*`：日常/关键调用、H1 不降级、允许子集、模板与身份独立、协议拒绝、最终 wire 篡改拦截。
 - `external_catalog_json_only_extension_reaches_payload_in_fresh_process`：OpenAI/智谱虚构未来模型只加 JSON，在独立进程加载并生成请求；不修改代码/重新编译。负例覆盖未知字段/handler、重复身份。
 - `endpoint_requirements_and_cleared_preferences_survive_session_cache_roundtrip`：来源、允许集合、自适应设置的接入点磁盘与 Session 缓存往返；空值清除旧设置。
+- 仅新增接入点：`node interfaces/web/tests/browser/resource-caps-save-acceptance.mjs --reasoning-only`（先构建 Web，离线 Chrome）验证目录匹配、协议固定档、未知 ID 清空、漏选保留输入并聚焦、明确选择后仅提交一次；`model_endpoints.test.ts` 区分官方默认与中间回退。
 - `model_endpoints.test.ts`：用户字段优先、模板移除保留、旧接入点迁移、不从 URL 猜供应商。
 - `catalog-endpoint-e2e.mjs`：独立真实 Host + Chrome；冲突不静默改值、无 Key 保存恢复、模板/无同一入口、移动端预算控件。
 - `stream-preview-acceptance.mjs`：仅真实 `reasoning_upgrade` 显示加强通知；普通 `model_request` 不显示。测试不需要付费远端 API。

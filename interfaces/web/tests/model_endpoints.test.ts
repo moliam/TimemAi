@@ -92,7 +92,7 @@ it("does not silently fall back when the bound endpoint is deleted", () => {
   expect(endpointMatchesProfile(endpoint, profile)).toBe(false);
 });
 
-import { endpointProtocolOptions, canRestoreEndpointTemplateUrl, changeEndpointProtocol, restoreEndpointTemplateReasoning, restoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBaseUrl, templateBudgetSuggestion, applyEndpointTemplate, editEndpoint, editEndpointRequirements, functionCallingDefault, initialEndpointRequirements, catalogAcceptsImages, endpointCatalogModel, isImageFileName, type CatalogModel, type ModelEndpointDraft, type ProviderSpec } from "../src/model_endpoints";
+import { creationReasoning, resetCreationReasoning, endpointProtocolOptions, canRestoreEndpointTemplateUrl, changeEndpointProtocol, restoreEndpointTemplateReasoning, restoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBaseUrl, templateBudgetSuggestion, applyEndpointTemplate, editEndpoint, editEndpointRequirements, functionCallingDefault, initialEndpointRequirements, catalogAcceptsImages, endpointCatalogModel, isImageFileName, type CatalogModel, type ModelEndpointDraft, type ProviderSpec } from "../src/model_endpoints";
 const template: CatalogModel = { id:"fixture/model", revision:1, provider:"openai", model:"fixture-model", label:"Fixture", base_url:"https://example.test/v1", efforts:["none","low","high","max"], default_effort:"low", middle_default:false, min_input:3000, max_input:200000, min_output:512, max_output:30000, context_window:230000, protocols:[{protocol:"openai-responses",disabled_reason:null,function_calling:"supported",fixed_effort:null,fixed_reason:null}] };
 const blank = (): ModelEndpointDraft => ({ ...endpoint, http_headers:{}, request_fields:{}, allow_cross_origin_redirects:false, requirements:initialEndpointRequirements() });
 const providerSpecs: ProviderSpec[] = [
@@ -1025,5 +1025,34 @@ describe("endpoint request mapping drafts", () => {
     const draft = { ...endpoint, requirements: { version: 1, field_sources: {}, wire: mapping } };
     expect(endpointDraftChanged(draft, structuredClone(draft))).toBe(false);
     expect(endpointDraftChanged(draft, { ...draft, requirements: { ...draft.requirements, wire: null } })).toBe(true);
+  });
+});
+
+
+describe("new endpoint reasoning", () => {
+  it("uses only catalog evidence for the current provider, model and protocol", () => {
+    const model = { ...template, protocols: [...template.protocols,
+      { ...template.protocols[0], protocol: "openai-compatible", fixed_effort: "none" }] };
+    const known = resetCreationReasoning(applyEndpointTemplate(blank(), model), [model]);
+    expect(known.reasoning_effort).toBe("low");
+    expect(known.requirements?.allowed_reasoning).toEqual(template.efforts);
+    const fixed = resetCreationReasoning(changeEndpointProtocol(known, "openai-compatible", model), [model]);
+    expect(fixed.reasoning_effort).toBe("none");
+    expect(fixed.requirements?.allowed_reasoning).toEqual(["none"]);
+    const manual = resetCreationReasoning(editEndpoint(known, { model: "fixture-model-extra" }), [model]);
+    expect(manual.reasoning_effort).toBeNull();
+    expect(manual.requirements?.allowed_reasoning).toBeUndefined();
+    expect(manual.requirements?.provider).toBe(template.provider);
+    expect(resetCreationReasoning(editEndpoint(manual, { model: template.model }), [model]).reasoning_effort).toBe("low");
+    expect(resetCreationReasoning({ ...known, requirements: initialEndpointRequirements() }, [model]).reasoning_effort).toBeNull();
+    expect(resetCreationReasoning(changeEndpointProtocol(known, "anthropic"), [model]).reasoning_effort).toBeNull();
+  });
+  it("never labels the Host middle fallback as official or substitutes the highest", () => {
+    const fallback = { ...template, middle_default: true };
+    expect(creationReasoning(fallback, "openai-responses")).toEqual({ levels: template.efforts, daily: null });
+    expect(creationReasoning({ ...template, default_effort: "max" }, "openai-responses").daily).toBe("max");
+    expect(creationReasoning({ ...fallback, efforts: ["high"], protocols: [
+      { ...template.protocols[0], reasoning_adapter: "fixed" },
+    ] }, "openai-responses").daily).toBe("high");
   });
 });

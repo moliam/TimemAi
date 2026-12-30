@@ -307,6 +307,7 @@ export type CatalogModel = {
   input_modalities?: string[];
   protocols: { protocol: string; base_url?: string; disabled_reason: string | null;
     function_calling: "supported" | "conditional" | "unsupported" | "unknown";
+    reasoning_adapter?: string;
     required_tool_choice?: boolean;
     fixed_effort: string | null; fixed_reason: string | null }[];
 };
@@ -792,6 +793,31 @@ export function capabilityModelForDraft(
   // Same resolution as a saved endpoint (and as the Core): the editor preview
   // must show the facts the request will get, not the template's.
   return draft && endpointCatalogModel(draft, catalog);
+}
+
+// Creation only. The catalog's middle fallback is not an official default.
+export function creationReasoning(model: CatalogModel | undefined, protocol: string) {
+  const profile = model?.protocols.find(p => p.protocol === protocol && !p.disabled_reason);
+  if (!model || !profile || protocol === "anthropic") return { levels: undefined, daily: null };
+  const fixed = profile.fixed_effort;
+  const levels = fixed ? [fixed] : model.efforts;
+  const daily = fixed ?? (model.middle_default === false && levels.includes(model.default_effort)
+    ? model.default_effort
+    : levels.length === 1 && profile.reasoning_adapter ? levels[0] : null);
+  return { levels, daily };
+}
+
+export function resetCreationReasoning(draft: ModelEndpointDraft, catalog: readonly CatalogModel[]): ModelEndpointDraft {
+  const { levels, daily } = creationReasoning(capabilityModelForDraft(draft, catalog), draft.api_protocol);
+  const requirements = { ...(draft.requirements ?? initialEndpointRequirements()) };
+  const sources = { ...requirements.field_sources };
+  for (const field of ["allowed_reasoning", "reasoning_effort", "adaptive_reasoning"]) delete sources[field];
+  if (levels) sources.allowed_reasoning = "template";
+  if (daily) sources.reasoning_effort = "template";
+  return {
+    ...draft, reasoning_effort: daily,
+    requirements: { ...requirements, field_sources: sources, allowed_reasoning: levels?.slice(), adaptive_reasoning: undefined },
+  };
 }
 
 export function restoreEndpointTemplateReasoning(

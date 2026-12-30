@@ -94,6 +94,11 @@ const makeSnapshot = (session, resourceCaps = DEFAULT_CAPS) => ({
     },
     runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"],
     mcp_servers: [], model_endpoints: [],
+    model_catalog: [{ id: 'fixture/example', provider: 'fixture', model: 'example', label: 'Example',
+      base_url: 'https://example.test/v1', efforts: ['none', 'medium', 'high'], default_effort: 'medium', middle_default: false,
+      min_input: 3000, max_input: 100000, min_output: 512, max_output: 20000, context_window: 120000,
+      protocols: ['openai-responses', 'openai-compatible'].map(protocol => ({protocol, function_calling: 'supported',
+        fixed_effort: protocol === 'openai-compatible' ? 'none' : null})) }],
   },
   sessions: [session], role_library: { roles: [], groups: [] }, session_groups: [],
 });
@@ -358,6 +363,56 @@ const capsButtonStyle = (browser) => browser.evaluate(`(() => {
     centerGap: Math.round(Math.abs((row.top + row.height / 2) - (r.top + r.height / 2))),
   };
 })()`);
+
+async function newReasoningFlow() {
+  const host = await startHost(makeSession());
+  const browser = await startBrowser(host.url);
+  try {
+    const run = browser.evaluate;
+    await waitFor(() => run(`document.body.textContent.includes('Resource caps acceptance turn')`), 'snapshot');
+    await run(`localStorage.setItem('timem-web-locale-v1','zh')`);
+    await browser.call('Page.reload');
+    await waitFor(() => run(`document.body.textContent.includes('Resource caps acceptance turn')`), 'reload');
+    await openSystemPane(browser);
+    await run(`([...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === '模型接入点')).click()`);
+    await waitFor(() => run(`!!document.querySelector('.endpoint-settings-toolbar button.primary')`), 'endpoint settings');
+    await run(`document.querySelector('.endpoint-settings-toolbar button.primary').click()`);
+    await waitFor(() => run(`!!document.querySelector('.endpoint-catalog-picker select')`), 'new editor');
+    await run(`window.field = selector => document.querySelector(selector);
+      window.daily = field('.endpoint-reasoning-daily select');
+      window.fill = (selector,value) => {
+        const e=field(selector), select=e.tagName==='SELECT';
+        Object.getOwnPropertyDescriptor(select ? HTMLSelectElement.prototype : HTMLInputElement.prototype,'value').set.call(e,value);
+        e.dispatchEvent(new Event(select?'change':'input',{bubbles:true}));
+      }; window.model = 'input[placeholder="my-model-id"]';
+      window.saveDraft = () => field('.endpoint-editor button.primary').click()`);
+    await run(`fill('.endpoint-catalog-picker select','fixture/example')`);
+    assert(await run(`daily.value==='medium' && document.querySelectorAll('.endpoint-reasoning-chip input:checked').length===3`), 'official daily, all levels');
+    await run(`fill('.endpoint-api-protocol select','openai-compatible')`);
+    assert(await run(`daily.value==='none' && daily.disabled`), 'fixed none');
+    await run(`fill('.endpoint-api-protocol select','openai-responses')`);
+    assert(await run(`daily.value==='medium'`), 'restore official default');
+    await run(`fill(model,'other')`);
+    assert(await run(`!daily.value && daily.required && !field('.endpoint-reasoning-chip input:checked') && field('#'+CSS.escape(daily.getAttribute('aria-describedby'))).innerText.includes('推理')`), 'unknown: immediate reason and no selected levels');
+    await run(`fill(model,'example')`);
+    assert(await run(`daily.value==='medium'`), 'typed ID resolves under the same provider');
+    await run(`fill(model,'manual')`);
+    await run(`fill('.endpoint-api-key input','placeholder')`);
+    await browser.call('Emulation.setDeviceMetricsOverride',{width:360,height:740,deviceScaleFactor:1,mobile:false});
+    await run(`saveDraft()`);
+    assert(await run(`document.activeElement===daily && field('.endpoint-reasoning-config').open && field(model).value==='manual' && field('.endpoint-api-key input').value==='placeholder' && daily.getBoundingClientRect().right<=innerWidth`), 'failed save reveals and focuses field, preserves input at 360px');
+    const saves = () => host.commands.filter(c => c.type === 'model_endpoint_upsert');
+    assert(!saves().length, 'missing daily never sent');
+    await run(`fill('.endpoint-reasoning-daily select','low')`);
+    await run(`saveDraft()`);
+    await waitFor(() => saves().length, 'explicit save');
+    assert(saves().length===1 && saves()[0].endpoint.reasoning_effort==='low' && saves()[0].endpoint.model==='manual', 'explicit effort in single command');
+    console.log('PASS new endpoint: catalog, fixed protocol, manual ID, focus, preserved inputs, explicit save');
+  } finally {
+    await browser.close();
+    await host.close();
+  }
+}
 
 async function saveActionFlow() {
   const host = await startHost(makeSession());
@@ -775,6 +830,8 @@ async function escalationFlow() {
 }
 
 async function main() {
+  await newReasoningFlow();
+  if (process.argv.includes("--reasoning-only")) return;
   await saveActionFlow();
   await unsupportedFlow();
   await unavailableFlow();

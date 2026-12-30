@@ -16,7 +16,7 @@ import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
-import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
+import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, creationReasoning, resetCreationReasoning, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
 import { readDockFold, writeDockFold } from "./dock_fold";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
@@ -23376,34 +23376,60 @@ function ModelEndpointEditor({
   const selectedTemplate = catalog.find((model) => model.id === draft.catalog_id);
   const selectedModel = capabilityModelForDraft(draft, catalog);
   const selectedProtocol = selectedModel?.protocols.find((p) => p.protocol === draft.api_protocol);
+  const creation = !endpoint;
+  const suggestion = creationReasoning(selectedModel, draft.api_protocol);
+  const efforts = creation ? suggestion.levels : selectedModel?.efforts;
+  const defaultDaily = creation ? suggestion.daily : selectedModel?.default_effort;
+  const reasoningAvailable = draft.api_protocol === "openai-compatible" || draft.api_protocol === "openai-responses";
+  const missingDaily = creation && reasoningAvailable && !draft.reasoning_effort;
+  const dailyHint = missingDaily && draft.model.trim()
+    ? t(selectedModel ? "endpoints.undocumentedDaily" : "endpoints.unknownDaily") : null;
+  const dailyRef = useRef<HTMLSelectElement>(null);
+  const configRef = useRef<HTMLDetailsElement>(null);
+  const hintId = useId();
   const selectModel = (id: string) => {
     setContextWindowCustomMode(false);
-    setDraft(current => applyEndpointTemplate(current, catalog.find(m => m.id === id)));
+    setDraft(current => {
+      const template = catalog.find(m => m.id === id);
+      if (!creation || !template) return applyEndpointTemplate(current, template);
+      // Picking a template explicitly selects its model, even after typing a custom ID.
+      const requirements = structuredClone(current.requirements ?? initialEndpointRequirements());
+      delete requirements.field_sources.model;
+      delete requirements.field_sources.provider;
+      return resetCreationReasoning(applyEndpointTemplate({ ...current, requirements }, template), catalog);
+    });
   };
-  const edit = (patch: Partial<ModelEndpointDraft>) => setDraft(current => editEndpoint(current, patch));
+  const edit = (patch: Partial<ModelEndpointDraft>) => setDraft(current => {
+    const next = editEndpoint(current, patch);
+    return creation && next.model !== current.model ? resetCreationReasoning(next, catalog) : next;
+  });
   const editRequirements = (patch: Parameters<typeof editEndpointRequirements>[1]) => setDraft(current => editEndpointRequirements(current, patch));
   const allowed = draft.requirements?.allowed_reasoning;
-  const daily = draft.reasoning_effort === "disabled" ? "none" : draft.reasoning_effort ?? selectedModel?.default_effort;
-  const displayedAllowed = effectiveAllowedReasoning(allowed, selectedModel?.efforts, daily);
+  const daily = draft.reasoning_effort === "disabled" ? "none" : draft.reasoning_effort ?? defaultDaily;
+  const displayedAllowed = effectiveAllowedReasoning(allowed, efforts, daily);
   // Candidate chips mirror the model's declared range (or the generic list for
   // unknown models). Only checked chips are enabled for this endpoint; unchecked
   // ones stay visible but are marked disabled so the panel never suggests a
   // level the session selector will not accept.
-  const reasoningLevelCandidates = endpointReasoningCandidates(selectedModel?.efforts, allowed);
+  const reasoningLevelCandidates = endpointReasoningCandidates(efforts, allowed);
   const updateAllowedReasoning = (level: string, checked: boolean) => setDraft((current) => {
     const model = catalog.find((candidate) => candidate.provider === current.requirements?.provider && candidate.model === current.model);
     const currentDaily = current.reasoning_effort === REASONING_EFFORT_DISABLED
       ? "none"
-      : current.reasoning_effort ?? model?.default_effort;
+      : current.reasoning_effort ?? defaultDaily;
     const next = toggleAllowedReasoning(
       current.requirements?.allowed_reasoning,
-      model?.efforts,
+      efforts,
       currentDaily,
-      model?.default_effort,
+      defaultDaily,
       level,
       checked,
     );
     let updated = editEndpointRequirements(current, { allowed_reasoning: next.allowedReasoning });
+    // Editing a range is not consent to an undocumented daily default.
+    if (creation && (!currentDaily || (!next.allowedReasoning.includes(currentDaily) && !defaultDaily))) {
+      return editEndpoint(updated, { reasoning_effort: null });
+    }
     if (next.dailyReasoning !== currentDaily) {
       updated = editEndpoint(updated, {
         reasoning_effort: next.dailyReasoning === "none" && !model
@@ -23449,7 +23475,7 @@ function ModelEndpointEditor({
   };
   const dailyReasoningOptions: readonly string[] = allowed != null
     ? displayedAllowed
-    : selectedModel?.efforts ?? REASONING_EFFORT_OPTIONS;
+    : efforts ?? REASONING_EFFORT_OPTIONS;
   const apiKey = draft.api_key ?? "";
   const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(
     apiKey,
@@ -23483,6 +23509,12 @@ function ModelEndpointEditor({
     wireInvalid ||
     !endpointDraftValid(endpointDraft);
   const save = () => {
+    if (missingDaily) {
+      if (configRef.current) configRef.current.open = true;
+      dailyRef.current?.focus({ preventScroll: true });
+      dailyRef.current?.scrollIntoView({ block: "center" });
+      return;
+    }
     if (!saveDisabled) onSave(endpointDraft);
   };
   return (
@@ -23549,12 +23581,19 @@ function ModelEndpointEditor({
           {t("endpoints.modelIdLabel")}
           <input
             value={draft.model}
+            aria-describedby={dailyHint ? hintId : undefined}
             placeholder="my-model-id"
             onChange={(event) =>
               edit({ model: event.target.value })
             }
           />
+          {dailyHint && <small className="endpoint-constraint-note" id={hintId} role="status">{dailyHint}</small>}
         </label>
+        {creation && !selectedModel && draft.requirements?.provider && (
+          <button type="button" className="secondary compact" onClick={() => editRequirements({ provider: null })}>
+            {t("endpoints.useCustom")}
+          </button>
+        )}
         <label className="wide">
           Base URL
           <input
@@ -23623,7 +23662,10 @@ function ModelEndpointEditor({
               value={draft.api_protocol}
               onChange={(event) => {
                 const api_protocol = event.target.value;
-                setDraft(current => changeEndpointProtocol(current, api_protocol, selectedTemplate));
+                setDraft(current => {
+                  const next = changeEndpointProtocol(current, api_protocol, selectedTemplate);
+                  return creation ? resetCreationReasoning(next, catalog) : next;
+                });
               }}
             >
               {endpointProtocolOptions(draft, selectedModel, providers).map(({ protocol, disabled }) => (
@@ -23778,7 +23820,7 @@ function ModelEndpointEditor({
           )}
         </label>
         <section className="wide endpoint-reasoning-panel" aria-label={t("endpoints.reasoningSettings")}>
-          <details className="endpoint-reasoning-config">
+          <details ref={configRef} className="endpoint-reasoning-config" hidden={creation && !reasoningAvailable}>
             <summary><strong>{t("endpoints.configureReasoningClick")}</strong><span>{t("endpoints.configureReasoningLevels")}</span></summary>
           <fieldset className="endpoint-allowed-reasoning">
             <legend className="endpoint-reasoning-legend">{t("endpoints.allowedReasoning")}</legend>
@@ -23800,9 +23842,9 @@ function ModelEndpointEditor({
               className="endpoint-reasoning-default"
               type="button"
               aria-pressed={selectedTemplate
-                ? JSON.stringify(allowed) === JSON.stringify(selectedTemplate.efforts)
-                : allowed == null}
-              onClick={() => selectedTemplate
+                ? JSON.stringify(allowed) === JSON.stringify(creation ? efforts : selectedTemplate.efforts)
+                : creation && efforts ? JSON.stringify(allowed) === JSON.stringify(efforts) : allowed == null}
+              onClick={() => creation ? setDraft(current => resetCreationReasoning(current, catalog)) : selectedTemplate
                 ? setDraft((current) => restoreEndpointTemplateReasoning(current, selectedTemplate))
                 : editRequirements({ allowed_reasoning: null })}
             >
@@ -23818,30 +23860,29 @@ function ModelEndpointEditor({
             <label className="endpoint-reasoning-daily">
               <span>{t("endpoints.dailyReasoningLevel")}</span>
               <select
-                value={draft.reasoning_effort ?? selectedModel?.default_effort ?? dailyReasoningOptions[0] ?? ""}
-                disabled={
-                  (draft.api_protocol !== "openai-compatible" &&
-                  draft.api_protocol !== "openai-responses")
-                }
-                onChange={(event) =>
-                  edit({
-                    reasoning_effort:
-                      selectedModel != null &&
-                      event.target.value === selectedModel.default_effort
-                        ? null
-                        : event.target.value || null,
-                  })
-                }
+                ref={dailyRef}
+                required={creation && reasoningAvailable}
+                aria-invalid={missingDaily || undefined}
+                aria-describedby={dailyHint ? hintId : undefined}
+                value={creation && draft.reasoning_effort === REASONING_EFFORT_DISABLED && dailyReasoningOptions.includes("none")
+                  ? "none" : draft.reasoning_effort ?? (creation ? "" : selectedModel?.default_effort ?? dailyReasoningOptions[0] ?? "")}
+                disabled={!reasoningAvailable || (creation && !!selectedProtocol?.fixed_effort)}
+                onChange={(event) => edit({
+                  reasoning_effort: creation && !selectedModel && event.target.value === "none"
+                    ? REASONING_EFFORT_DISABLED
+                    : !creation && selectedModel?.default_effort === event.target.value ? null : event.target.value || null,
+                })}
               >
+                {creation && !draft.reasoning_effort && <option value="" disabled>{t(reasoningAvailable ? "endpoints.chooseDaily" : "endpoints.unavailableDaily")}</option>}
                 {dailyReasoningOptions.map((effort) => (
-                  <option key={effort} value={effort}>{effort}{selectedModel?.default_effort === effort && !selectedProtocol?.fixed_effort ? t("endpoints.defaultSuffix") : ""}</option>
+                  <option key={effort} value={effort}>{effort}{defaultDaily === effort && !selectedProtocol?.fixed_effort ? t("endpoints.defaultSuffix") : ""}</option>
                 ))}
-                {!selectedModel && !dailyReasoningOptions.includes(REASONING_EFFORT_DISABLED) && (!wire.value?.reasoning_by_effort || Object.keys(wire.value.reasoning_by_effort).length === 0) && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
+                {!selectedModel && !(creation && dailyReasoningOptions.includes("none")) && !dailyReasoningOptions.includes(REASONING_EFFORT_DISABLED) && (!wire.value?.reasoning_by_effort || Object.keys(wire.value.reasoning_by_effort).length === 0) && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
               </select>
-              {selectedProtocol?.fixed_effort ? <small className="endpoint-constraint-note">{t("endpoints.fixedReasoningNote", { level: selectedProtocol.fixed_effort })}</small> : selectedModel?.middle_default ? <small>{t("endpoints.middleDefaultNote")}</small> : null}
+              {selectedProtocol?.fixed_effort ? <small className="endpoint-constraint-note">{t("endpoints.fixedReasoningNote", { level: selectedProtocol.fixed_effort })}</small> : !creation && selectedModel?.middle_default ? <small>{t("endpoints.middleDefaultNote")}</small> : null}
             </label>
             <label className="endpoint-reasoning-adaptive">
-              <input type="checkbox" checked={draft.requirements?.adaptive_reasoning ?? (!!daily && daily !== "none")} onChange={e => editRequirements({ adaptive_reasoning: e.target.checked })} />
+              <input type="checkbox" disabled={creation && (!reasoningAvailable || !!selectedProtocol?.fixed_effort)} checked={draft.requirements?.adaptive_reasoning ?? (!!daily && daily !== "none")} onChange={e => editRequirements({ adaptive_reasoning: e.target.checked })} />
               <strong>{t("endpoints.adaptiveReasoning")}</strong>
             </label>
           </div>
