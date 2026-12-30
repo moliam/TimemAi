@@ -3881,6 +3881,23 @@ describe("web topic view model", () => {
     expect(activeModelRetryStatus(superseded)).toBeNull();
   });
 
+  it("distinguishes an ongoing output-limit retry from an exhausted task in both locales", () => {
+    for (const [locale, retry, exhausted, scope, next] of [
+      ["zh", "正在自动重试", "已用完", "仅本次任务", "继续发送消息"],
+      ["en", "Retrying automatically", "ran out of automatic retries", "Only this task", "Send another message"],
+    ] as const) {
+      setLocale(locale);
+      const progress = t("repair.truncated_model_output");
+      const terminal = repairIssueText("truncated_model_output");
+      expect(progress).toContain(retry);
+      expect(progress).not.toContain(exhausted);
+      for (const message of [exhausted, scope, next]) expect(terminal).toContain(message);
+      expect(terminal).not.toContain(retry);
+      expect(progress + terminal).not.toMatch(/max_output_tokens|提高上限|raise .max output/i);
+    }
+    setLocale("zh");
+  });
+
   it("explains terminal stop reasons and repair issues in the user language", () => {
     expect(completionStopReasonText("ProtocolRepairFailed")).toBe("协议修复失败");
     expect(completionStopReasonText("ModelError")).toBe("模型请求失败");
