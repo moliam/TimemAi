@@ -70,6 +70,7 @@ const leadStart = "You lead the team. The team has one goal:";
 const aestheticStart = "You are the team’s specialist in visual design and user experience.";
 const workerStart = "You are a Worker on the team.";
 const qualityStart = "You are the team’s specialist in quality assurance, security, and integration.";
+const qualityChallenge = "You should challenge the to-be-checked results' quality in terms of comprehensiveness, performance,  compliance with user requirements, and implementation elegance.";
 const qualityBatchStart = "Lead the quality improvement process efficiently.";
 const customerAcceptance = "Review the result as if you were the customer paying for it. Would you be fully satisfied with what you received? If not, explain what falls short and what needs to improve before you would accept it.";
 const roleStarts = { admin: leadStart, aesthetic: aestheticStart, worker: workerStart, quality: qualityStart };
@@ -83,9 +84,10 @@ function checkRuntimeRole(prompt, role) {
     check(prompt.split(marker).length - 1 === Number(other === role), `${role}: runtime guidance contains only its own ${other} specialization when applicable`);
   }
   check(prompt.split(customerAcceptance).length - 1 === Number(role === "quality"), `${role}: customer acceptance paragraph is exclusive to Quality`);
+  check(prompt.split(qualityChallenge).length - 1 === Number(role === "quality"), `${role}: challenge is exclusive to Quality`);
   if (role === "quality") {
-    const last = paragraphs.slice(-3);
-    check(last[0]?.startsWith(qualityStart) && last[1]?.startsWith(qualityBatchStart) && last[2] === customerAcceptance, "Quality runtime guidance ends with its three ordered specialization paragraphs");
+    const last = paragraphs.slice(-4);
+    check(last[0]?.startsWith(qualityStart) && last[1] === qualityChallenge && last[2]?.startsWith(qualityBatchStart) && last[3] === customerAcceptance, "Quality runtime guidance ends with its four ordered specialization paragraphs");
   } else if (role === "worker") {
     check(paragraphs.at(-1)?.startsWith(workerStart), "Worker specialization follows common member guidance");
   }

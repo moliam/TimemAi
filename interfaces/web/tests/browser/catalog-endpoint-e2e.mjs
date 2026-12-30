@@ -58,7 +58,7 @@ if (!chromePath) {
   throw new Error(`Chrome/Chromium not found; checked: ${chromeCandidates.join(", ")}`);
 }
 chrome = spawn(chromePath, [
-  "--headless=new", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+  "--headless=new", "--lang=zh-CN", "--accept-lang=zh-CN", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",  "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
   "--remote-debugging-port=0", "--user-data-dir=" + chromeProfile,
   URL,
 ], { stdio: ["ignore", "pipe", "pipe"] });
