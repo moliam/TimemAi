@@ -65,15 +65,36 @@ export function keepPastedImageFiles(
 
 /** Draft-scoped preview bookkeeping shared by the upload response and the
  * Host attachment projection. `pending` holds Files of finished uploads whose
- * attachment id the Host has not listed yet; it is bounded and cleared on
- * every Agent switch. */
+ * attachment id the Host has not listed yet; it is hard-capped (see
+ * `stagePendingPreviewFile`) and cleared on every Agent switch. */
 export type PreviewDraft = { generation: number; pending: Map<string, File> | null };
+
+/** Stage a finished upload's File for its attachment id until the Host lists
+ * it. Completed responses are NOT bounded by the one-concurrent-upload gate
+ * (each `finally` releases that gate while the projection may never come), so
+ * `pending` is capped here by the same per-draft limit as the kept map, FIFO:
+ * the oldest not-yet-listed id is dropped first. A dropped id simply never
+ * previews (exactly like a never-listed id); the upload and the Host's
+ * attachment data are untouched. Returns the ids evicted. */
+export function stagePendingPreviewFile(draft: PreviewDraft, attachmentId: string, file: File): string[] {
+  const pending = (draft.pending ??= new Map());
+  const evicted: string[] = [];
+  pending.delete(attachmentId);
+  pending.set(attachmentId, file);
+  while (pending.size > PREVIEW_IMAGE_MAX_FILES) {
+    const oldest = pending.keys().next().value;
+    if (oldest === undefined) break;
+    pending.delete(oldest);
+    evicted.push(oldest);
+  }
+  return evicted;
+}
 
 /** Move a finished upload's File into the kept map only once the Host lists
  * its attachment id (the list is the authority). An id the Host never lists
  * (removed before `file_uploaded`, or a response for a draft the user left)
- * stays pending and never previews; pending is bounded (one upload per Agent
- * at a time) and cleared on every Agent switch. */
+ * stays pending and never previews until it is evicted by the cap or the
+ * Agent switch clears the draft. */
 export function admitPendingPreviewFiles(
   draft: PreviewDraft,
   attachments: readonly Attachment[],

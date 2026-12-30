@@ -427,7 +427,7 @@ import {
   shouldReduceTopLevelWireEvent,
 } from "./wire_delivery";
 import { clipboardImageFiles } from "./clipboard_images";
-import { admitPendingPreviewFiles, isPreviewableImageFile, keepPastedImageFiles } from "./composer_image_preview";
+import { admitPendingPreviewFiles, isPreviewableImageFile, keepPastedImageFiles, stagePendingPreviewFile } from "./composer_image_preview";
 import { ComposerAttachmentName } from "./composer_image_preview_component";
 import {
   formatToolElapsed,
@@ -4514,8 +4514,7 @@ function TimemApp() {
         // response for a draft the user already left (A -> B, or A -> B -> A,
         // which is a newer generation) is dropped, not re-inserted.
         if (previewable && typeof uploaded?.id === "string" && previewDraftRef.current === previewDraft) {
-          previewDraft.pending ??= new Map();
-          previewDraft.pending.set(uploaded.id, file);
+          stagePendingPreviewFile(previewDraft, uploaded.id, file);
           admitPendingPreviewFiles(previewDraft, activeSession?.attachments ?? [], setPastedImageFiles, activeSession.session_id);
         }
       } catch (error) {

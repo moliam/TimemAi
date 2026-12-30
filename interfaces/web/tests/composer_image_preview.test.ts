@@ -6,6 +6,7 @@ import {
   admitPastedImageFile,
   isPreviewableImageFile,
   keepPastedImageFiles,
+  stagePendingPreviewFile,
 } from "../src/composer_image_preview";
 import type { Attachment } from "../src/protocol";
 
@@ -95,5 +96,46 @@ describe("admitPendingPreviewFiles (Host list is the authority)", () => {
     expect(state.s1?.size).toBe(PREVIEW_IMAGE_MAX_FILES);
     expect(state.s1?.has("id0")).toBe(false);
     expect(pending.size).toBe(0);
+  });
+});
+
+describe("stagePendingPreviewFile (pending is hard-capped)", () => {
+  // Finished responses are not bounded by the one-concurrent-upload gate: each
+  // `finally` releases it while the Host projection may never come.
+  const finishedUploadsNeverListed = (count: number) => {
+    const draft = { generation: 1, pending: null as Map<string, File> | null };
+    const evicted: string[] = [];
+    for (let i = 0; i < count; i++) evicted.push(...stagePendingPreviewFile(draft, `id${i}`, png()));
+    return { draft, evicted };
+  };
+  it("never holds more than PREVIEW_IMAGE_MAX_FILES never-listed Files, FIFO", () => {
+    const { draft, evicted } = finishedUploadsNeverListed(PREVIEW_IMAGE_MAX_FILES + 10);
+    expect(draft.pending?.size).toBe(PREVIEW_IMAGE_MAX_FILES);
+    expect(evicted).toEqual(Array.from({ length: 10 }, (_, i) => `id${i}`));
+    // the 16 newest survive: id10 .. id25
+    expect(draft.pending?.has(`id${PREVIEW_IMAGE_MAX_FILES + 9}`)).toBe(true);
+    expect(draft.pending?.has("id9")).toBe(false);
+    expect(draft.pending?.has("id10")).toBe(true);
+    // still capped after more responses: the next oldest (id10) leaves
+    stagePendingPreviewFile(draft, "late", png());
+    expect(draft.pending?.size).toBe(PREVIEW_IMAGE_MAX_FILES);
+    expect(draft.pending?.has("id10")).toBe(false);
+    expect(draft.pending?.has("late")).toBe(true);
+  });
+  it("an evicted never-listed id never previews, later listed ids still do", () => {
+    const { draft } = finishedUploadsNeverListed(PREVIEW_IMAGE_MAX_FILES + 1);
+    let state: Record<string, Map<string, File>> = {};
+    const attachments = [attachment("id0"), attachment(`id${PREVIEW_IMAGE_MAX_FILES}`)];
+    admitPendingPreviewFiles(draft, attachments, (update) => { state = update(state); }, "s1");
+    expect(state.s1?.has("id0")).toBe(false);
+    expect(state.s1?.has(`id${PREVIEW_IMAGE_MAX_FILES}`)).toBe(true);
+    expect(draft.pending?.size).toBe(PREVIEW_IMAGE_MAX_FILES - 1);
+  });
+  it("re-staging the same id replaces it without growing", () => {
+    const draft = { generation: 1, pending: null as Map<string, File> | null };
+    stagePendingPreviewFile(draft, "a", png());
+    stagePendingPreviewFile(draft, "a", png(20));
+    expect(draft.pending?.size).toBe(1);
+    expect(draft.pending?.get("a")?.size).toBe(20);
   });
 });

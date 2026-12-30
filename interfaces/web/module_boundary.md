@@ -478,10 +478,14 @@ It may contain:
   (PNG/JPEG/WebP/GIF, <=16 MiB, newest 16 per draft) is still held in UI state
   under the Host-assigned attachment id, or while that upload is in flight.
   The Host's attachment list is the only authority: a finished upload's File
-  joins only once the Host lists its id, and leaves as soon as the id is gone
-  (sent, removed, queued away); every Agent switch releases all kept and
-  in-flight Files and advances the draft generation, so a late upload response
-  from a draft the user already left (also A -> B -> A) inserts nothing.
+  is staged (`pending`, hard-capped at the same 16 per draft, FIFO: a dropped
+  id simply never previews) and joins only once the Host lists its id, then
+  leaves as soon as the id is gone (sent, removed, queued away). Finished
+  responses are NOT bounded by the one-concurrent-upload gate (each `finally`
+  releases it while the projection may never come), which is why `pending`
+  has its own cap. Every Agent switch releases all kept, in-flight and staged
+  Files and advances the draft generation, so a late upload response from a
+  draft the user already left (also A -> B -> A) inserts nothing.
   Clicking decodes the File to a data URL for a native modal dialog
   (Esc/backdrop/close, focus returned to the opener); the URL is dropped on
   close. The byte cap is the only pre-decode bound; the 24 MP cap is decided
