@@ -392,3 +392,103 @@ export async function verifySkills(browser, mem, waitFor, socket, requests, reci
   await evaluate(`document.querySelector('.mcp-panel-header-actions button[aria-label="Close MCP panel"]').click()`);
   console.log("PASS skills: frozen defaults, review/cancel/apply, mobile & desktop, light/dark, zh/en, scan, source, resident HTTP request, custom folder, target question, merge, mobile, badge across reload, sessions and remote updates");
 }
+
+// Real Host and real saved choices: edits happen outside the browser, not
+// through a synthetic catalog. No second Agent panel is open during apply.
+export async function verifySkillReload(browser, mem, waitFor, socket) {
+  const { evaluate, call } = browser;
+  const panel = 'dialog.skill-panel[open]';
+  const warning = '.skills-button .skill-load-error';
+  const name = 'fixture-reload';
+  const folder = join(mem, '.agents/skills', name);
+  const path = join(folder, 'SKILL.md');
+  const source = version => `---\nname: ${name}\ndescription: Reload acceptance fixture\n---\nReload body ${version}\n`;
+  const write = version => writeFile(path, source(version));
+  const click = async selector => {
+    await waitFor(() => evaluate(`(() => {
+      const control = document.querySelector(${JSON.stringify(selector)});
+      if (!control || control.disabled) return false;
+      control.click(); return true;
+    })()`), `click ${selector}`);
+  };
+  const closed = () => waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(panel)})`), 'Skill panel closed');
+  const select = async agent => {
+    const row = sessionButton(agent);
+    await waitFor(() => evaluate(`!!${row}`), `Agent ${agent} available`);
+    await evaluate(`${row}.click()`);
+    await waitFor(() => evaluate(`(${row})?.getAttribute("aria-current") === "page"`), `Agent ${agent} selected`);
+  };
+  const checkWarning = (expected, count) => waitFor(() => evaluate(`
+    !document.querySelector(${JSON.stringify(panel)}) && ${badge(count)} &&
+    !!document.querySelector(${JSON.stringify(warning)}) === ${expected}`),
+  `closed Skill badge: warning=${expected}, enabled=${count}`);
+  const close = async () => { await click(`${panel} header button:last-child`); await closed(); };
+  const agents = ['HTTP streaming acceptance', 'Skill reload peer'];
+  await mkdir(folder, { recursive: true });
+  await write('one');
+  socket.send(JSON.stringify({ type: 'session_create', command_id: 'skill-reload-peer', display_name: agents[1], workspace_dir: mem }));
+  for (const agent of agents) {
+    await select(agent);
+    await checkWarning(false, 2);
+    await click('.skills-button');
+    const row = `[...document.querySelectorAll('.skill-row')].find(row => row.querySelector('.skill-open strong')?.textContent === ${JSON.stringify(name)})`;
+    await waitFor(() => evaluate(`(() => {
+      const b = (${row})?.querySelector('.skill-switch[aria-checked=false]:not(:disabled)');
+      if (!b) return false;
+      b.click(); return true;
+    })()`), `enable shared source for ${agent}`);
+    await waitFor(() => evaluate(`(${row})?.querySelector('.skill-switch:not(:disabled)')?.getAttribute('aria-checked') === 'true'`), `${agent} pinned old revision`);
+    await close();
+    await checkWarning(false, 3);
+  }
+  await select(agents[0]);
+  await checkWarning(false, 3);
+  const refreshClosed = () => evaluate(`window.dispatchEvent(new Event('focus'))`);
+  const preview = async version => {
+    await click('.skills-button');
+    await waitFor(() => evaluate(`document.querySelector('.skill-source')?.textContent === ${JSON.stringify(source(version))}
+      && document.querySelector('.skill-path')?.textContent === ${JSON.stringify(path)}`),
+    `one click immediately previews exact ${version} source`);
+    assert.equal(await evaluate(`document.querySelector('.skill-reload-scope input')?.checked`), false,
+      'every new preview defaults to all existing consumers');
+  };
+  const apply = async local => {
+    if (local) await click('.skill-reload-scope input');
+    await click('.skill-reload-apply');
+    await waitFor(() => evaluate(`!!document.querySelector('.skill-report') && !document.querySelector('.skill-source')`), 'Host reported reload applied');
+    await close();
+    await checkWarning(false, 3);
+  };
+
+  await write('two');
+  await refreshClosed();
+  await checkWarning(true, 2);
+  await preview('two');
+  await click('.skill-reload-scope input');
+  await close();
+  await checkWarning(true, 2); // cancel neither changes the pin nor saves the checkbox
+  await preview('two');
+  await write('three'); // no focus or scan: Host must reject the displayed previous bytes
+  await click('.skill-reload-apply');
+  await waitFor(() => evaluate(`!!document.querySelector('.skill-error') && !document.querySelector('.skill-reload-apply')`), 'stale apply refuses to update');
+  await close();
+  await checkWarning(true, 2);
+  await preview('three');
+  await apply(true);
+  await select(agents[1]);
+  await checkWarning(true, 2);
+  await call('Page.reload', { ignoreCache: true });
+  await select(agents[0]);
+  await checkWarning(false, 3);
+  await select(agents[1]);
+  await checkWarning(true, 2);
+
+  await write('four');
+  await refreshClosed();
+  await checkWarning(true, 2);
+  await preview('four');
+  await apply(false);
+  await select(agents[0]);
+  await checkWarning(false, 3);
+  console.log('PASS real Skill reload: closed warning, exact preview, cancel, stale rejection, narrow scope survives reload, next default updates both Agents');
+}

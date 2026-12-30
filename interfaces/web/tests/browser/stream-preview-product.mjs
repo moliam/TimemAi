@@ -1,4 +1,4 @@
-import { prepareDefaultServers, setupSkills, verifySkills } from "./skills-product.mjs";
+import { prepareDefaultServers, setupSkills, verifySkillReload, verifySkills } from "./skills-product.mjs";
 import { hostRestored } from "./browser-startup.mjs";
 import { createStartupDiagnostics, sessionButton } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
@@ -785,6 +785,7 @@ async function main() {
   let requests = 0;
   const modelInputs = [];
   const model = createServer(async (req, res) => {
+    if (req.url === "/releases/latest") { res.writeHead(404).end(); return; }
     let body = ""; for await (const chunk of req) body += chunk; modelInputs.push(body);
     if (body.includes("timem_capability_probe")) {
       res.writeHead(200, {"Content-Type":"application/json"});
@@ -941,7 +942,7 @@ async function main() {
   const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root,"../../target/debug/timem");
   const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",port,...(remote ? ["--public", "--public-host", "192.0.2.20"] : []),...(diagramFixture || selfFixture ? ["--bash-approval","approve"] : [])], {
     ...(remote || diagramFixture || selfFixture ? {cwd:mem} : {}),
-    env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
+    env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_UPGRADE_BASE_URL:`http://127.0.0.1:${model.address().port}`,TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
   });
   let logs = "";
   function launch() {
@@ -1279,6 +1280,7 @@ async function main() {
       assert(modelInputs.some(input => input.includes("`mermaid`")), "Markdown system prompt omitted diagram guidance");
       await verifyDiagram(browser);
       await verifySkills(browser, mem, waitFor, socket, modelInputs, sessionId);
+      await verifySkillReload(browser, mem, waitFor, socket);
     }
     if (readerFixture) {
       await verifyHtmlReader(browser, chatUrl);

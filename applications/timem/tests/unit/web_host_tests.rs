@@ -35926,7 +35926,7 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
     assert!(matches!(
         handle_command_with_id(&state, TEST_PORT, Some("count"), count).unwrap(),
         Some(WireEvent::SkillResult {
-            session_id, request_id, result: SkillResult::EnabledCount { count: 2 }
+            session_id, request_id, result: SkillResult::EnabledCount { count: 2, inactive_count: 0 }
         }) if session_id == "session_a" && request_id == "count"
     ));
     assert!(events.try_recv().is_err());
@@ -35965,6 +35965,223 @@ fn skill_commands_limit_targets_to_this_mem_and_send_private_results_only_to_req
         "skill_target_invalid"
     );
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn skill_reload_updates_only_existing_consumers_across_teams_and_independent_agents() {
+    use timem_session::skills::SkillReloadScope;
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("skill_reload"));
+    let cwd = root.join("work");
+    let path = cwd.join(".agents/skills/reload-demo/SKILL.md");
+    let other = root
+        .join("other")
+        .join(".agents/skills/reload-demo/SKILL.md");
+    for file in [&path, &other] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    let write = |path: &Path, version| {
+        std::fs::write(
+            path,
+            format!("---\nname: reload-demo\ndescription: {version}\n---\n{version} body\n"),
+        )
+        .unwrap()
+    };
+    write(&path, "v1");
+    write(&other, "another-source");
+    set_test_mem(&state, root.join("data"), ".test_mem");
+    let (group, source) = routing_team_create(&state, "Reload Source Team", members_with(1));
+    let peer = new_member_of(&state, &group).session_id;
+    let (foreign_group, foreign) =
+        routing_team_create(&state, "Reload Other Team", members_with(1));
+    let archived = new_member_of(&state, &foreign_group).session_id;
+    let independent = "session_a";
+    let unselected = "session_b";
+    let off = "off_reload";
+    let different = "different_reload";
+    let broken = "broken_reload";
+    {
+        let mut rows = state.sessions.lock().unwrap();
+        for id in [off, different, broken] {
+            rows.insert(id.into(), test_web_session(id, 10, id.into()));
+        }
+        for id in [
+            source.as_str(),
+            peer.as_str(),
+            foreign.as_str(),
+            archived.as_str(),
+            independent,
+            unselected,
+            off,
+            broken,
+        ] {
+            rows.get_mut(id).unwrap().current_dir = cwd.to_string_lossy().into_owned();
+        }
+        rows.get_mut(different).unwrap().current_dir =
+            root.join("other").to_string_lossy().into_owned();
+    }
+    let store = current_session_store(&state).unwrap();
+    let settings = |id| {
+        store
+            .metadata_path_for_session(id)
+            .with_file_name("skills.json")
+    };
+    let lib = |id| store.skill_library(id, SkillLocations::from_env()).unwrap();
+    let entry = |id, cwd: &Path| {
+        lib(id)
+            .catalog(cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|dir| dir.entries)
+            .find(|e| e.name == "reload-demo")
+            .unwrap()
+    };
+    let old = entry(&source, &cwd).id;
+    for id in [
+        source.as_str(),
+        &peer,
+        &foreign,
+        &archived,
+        independent,
+        off,
+        broken,
+    ] {
+        lib(id).toggle(&cwd, &old, true).unwrap();
+    }
+    lib(off).toggle(&cwd, &old, false).unwrap();
+    lib(different)
+        .toggle(
+            &root.join("other"),
+            &entry(different, &root.join("other")).id,
+            true,
+        )
+        .unwrap();
+    for id in [source.as_str(), foreign.as_str(), independent] {
+        let mut data: Value =
+            serde_json::from_slice(&std::fs::read(settings(id)).unwrap()).unwrap();
+        data["choices"]["reload-demo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resolved");
+        std::fs::write(settings(id), serde_json::to_vec(&data).unwrap()).unwrap();
+    }
+    state
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&archived)
+        .unwrap()
+        .archived = true;
+    std::fs::write(settings(broken), b"invalid settings").unwrap();
+    let command = |actor: &str, action| ClientCommand::Skills {
+        session_id: actor.into(),
+        action,
+    };
+    let execute = |actor, action| {
+        handle_command_with_id(&state, TEST_PORT, Some("reload"), command(actor, action))
+    };
+    let preview = |new_id: &str| SkillAction::ReloadPreview { id: new_id.into() };
+    let apply = |new_id: &str, previous_id: &str, scope| SkillAction::ReloadApply {
+        id: new_id.into(),
+        previous_id: previous_id.into(),
+        scope,
+    };
+    let mut events = state.events.subscribe();
+    write(&path, "v2");
+    let v2 = entry(&source, &cwd).id;
+    let before = std::fs::read(settings(&foreign)).unwrap();
+    assert!(command(&source, preview(&v2)).result_is_sensitive());
+    let catalog = lib(&source).catalog(&cwd).unwrap();
+    assert!(catalog
+        .inactive_details
+        .unwrap()
+        .into_iter()
+        .any(|entry| entry.name == "reload-demo" && entry.reload_eligible));
+    assert!(matches!(
+        execute(&source, SkillAction::EnabledCount).unwrap(),
+        Some(WireEvent::SkillResult {
+            result: SkillResult::EnabledCount {
+                inactive_count: 1,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(
+        matches!(execute(&source, preview(&v2)).unwrap(), Some(WireEvent::SkillResult { result: SkillResult::ReloadPreview { id, previous_id, text, .. }, .. }) if id == v2 && previous_id == old && text.contains("v2 body"))
+    );
+    assert!(events.try_recv().is_err(), "private reads do not broadcast");
+    assert!(
+        command(&source, apply(&v2, &old, SkillReloadScope::AllConsumers))
+            .uses_global_mutation_barrier()
+    );
+    state
+        .session_restore_in_progress
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        execute(&source, apply(&v2, &old, SkillReloadScope::AllConsumers)).unwrap_err(),
+        "skill_sessions_restoring"
+    );
+    state
+        .session_restore_in_progress
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        execute(
+            &source,
+            apply(&v2, "wrong-old-pin", SkillReloadScope::AllConsumers)
+        )
+        .unwrap_err(),
+        "skill_stale"
+    );
+    let local = execute(&source, apply(&v2, &old, SkillReloadScope::CurrentAgent)).unwrap();
+    assert!(
+        matches!(local, Some(WireEvent::SkillResult { result: SkillResult::ReloadApplied { report }, .. }) if report.updated == 1 && report.failed == 0)
+    );
+    assert_eq!(std::fs::read(settings(&foreign)).unwrap(), before);
+    let changed = |events: &mut tokio::sync::broadcast::Receiver<WireEvent>| {
+        let mut ids = BTreeSet::new();
+        while let Ok(WireEvent::SemanticEvent { event, .. }) = events.try_recv() {
+            if let WireEvent::SkillsChanged { session_id } = *event {
+                assert!(ids.insert(session_id));
+            }
+        }
+        ids
+    };
+    assert_eq!(changed(&mut events), BTreeSet::from([source.clone()]));
+    write(&path, "v3");
+    let v3 = entry(&source, &cwd).id;
+    assert_eq!(
+        execute(&foreign, apply(&v2, &old, SkillReloadScope::AllConsumers)).unwrap_err(),
+        "skill_stale"
+    );
+    let global = execute(&foreign, apply(&v3, &old, SkillReloadScope::AllConsumers)).unwrap();
+    assert!(
+        matches!(global, Some(WireEvent::SkillResult { result: SkillResult::ReloadApplied { report }, .. }) if report.updated == 4 && report.failed == 1)
+    );
+    assert_eq!(
+        changed(&mut events),
+        BTreeSet::from([
+            source.clone(),
+            peer.clone(),
+            foreign.clone(),
+            independent.into()
+        ])
+    );
+    for id in [source.as_str(), &peer, &foreign, independent] {
+        assert!(entry(id, &cwd).enabled, "{id} loaded approved version");
+    }
+    for id in [archived.as_str(), unselected, off] {
+        assert!(!entry(id, &cwd).enabled, "{id} remains untouched");
+    }
+    assert!(entry(different, &root.join("other")).enabled);
+    assert_eq!(
+        std::fs::read(settings(broken)).unwrap(),
+        b"invalid settings"
+    );
+    assert!(!store.root().join("default_skills.json").exists());
+    shutdown_timer_workers(&state);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn skill_catalog_paths(state: &AppState, session_id: &str) -> Vec<String> {

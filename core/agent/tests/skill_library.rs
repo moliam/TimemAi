@@ -2221,6 +2221,27 @@ fn refresh_never_follows_a_retargeted_link_even_with_identical_bytes() {
         "changed",
         "still offered for explicit review"
     );
+    let catalog = lib.catalog(&cwd).unwrap();
+    let changed = catalog
+        .inactive_details
+        .unwrap()
+        .into_iter()
+        .find(|item| item.name == "linked")
+        .unwrap();
+    let timem_ui_contract::skills::SkillInactiveStatus::Changed { current_id } = changed.status
+    else {
+        panic!("retargeted version should still be available for local review");
+    };
+    assert!(!changed.reload_eligible);
+    assert_eq!(
+        lib.reload_preview(&cwd, &current_id).unwrap_err(),
+        "skill_stale"
+    );
+    assert_eq!(
+        lib.reload_begin(&cwd, &current_id, &id).err().as_deref(),
+        Some("skill_stale")
+    );
+    assert_eq!(read_choice(&f.store(), "a", "linked").0, id);
 }
 
 #[test]

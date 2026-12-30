@@ -3,8 +3,10 @@
 use agent_core::session_store::SessionStore;
 pub use agent_core::skills::SkillLocations;
 use std::path::PathBuf;
-use timem_ui_contract::skills::SkillMerge;
-pub use timem_ui_contract::skills::{DefaultSkillAction, SkillAction, SkillResult, SkillTarget};
+pub use timem_ui_contract::skills::{
+    DefaultSkillAction, SkillAction, SkillReloadScope, SkillResult, SkillTarget,
+};
+use timem_ui_contract::skills::{SkillApplyReport, SkillMerge};
 
 pub fn execute_defaults(
     store: &SessionStore,
@@ -53,10 +55,22 @@ pub fn execute(
     let library = store.skill_library(session_id, locations.clone())?;
     match action {
         SkillAction::EnabledCount => {
+            let (count, inactive_count) = library.selection_counts(&cwd)?;
             return Ok(SkillResult::EnabledCount {
-                count: library.enabled_count(&cwd)?,
-            })
+                count,
+                inactive_count,
+            });
         }
+        SkillAction::ReloadPreview { id } => {
+            let (previous_id, path, text) = library.reload_preview(&cwd, &id)?;
+            return Ok(SkillResult::ReloadPreview {
+                id,
+                previous_id,
+                path,
+                text,
+            });
+        }
+        SkillAction::ReloadApply { .. } => return Err("skill_reload_scope_required".into()),
         SkillAction::Scan => {
             return Ok(SkillResult::Catalog {
                 catalog: library.catalog(&cwd)?,
@@ -120,4 +134,50 @@ pub fn execute(
         SkillAction::Forget { name } => library.forget(&name)?,
     }
     Ok(SkillResult::Changed)
+}
+
+/// The Host supplies only eligible Agents from the active MEM under its
+/// global mutation barrier. Validate the initiating pin before any recipient
+/// write; one failed recipient does not discard the successful writes.
+pub fn reload(
+    store: &SessionStore,
+    locations: SkillLocations,
+    source: (&str, &std::path::Path),
+    reviewed: (&str, &str),
+    recipients: &[(String, PathBuf)],
+) -> Result<(SkillApplyReport, Vec<String>), String> {
+    let library = store.skill_library(source.0, locations.clone())?;
+    let update = library.reload_begin(source.1, reviewed.0, reviewed.1)?;
+    let mut changed = vec![source.0.to_owned()];
+    let mut report = SkillApplyReport {
+        updated: 1,
+        ..Default::default()
+    };
+    for (id, cwd) in recipients {
+        if id == source.0 {
+            continue;
+        }
+        match store
+            .skill_library(id, locations.clone())
+            .and_then(|target| target.reload_existing(cwd, &update))
+        {
+            Ok(true) => {
+                report.updated += 1;
+                changed.push(id.clone());
+            }
+            Ok(false) => report.unchanged += 1,
+            Err(error) => {
+                let reason = match error.as_str() {
+                    "skill_settings_read" => "skill_settings_read",
+                    "skill_settings_write" => "skill_settings_write",
+                    "skill_prompt_limit" => "skill_prompt_limit",
+                    "skill_stale" => "skill_stale",
+                    _ => "skill_reload_target_failed",
+                };
+                eprintln!("[timem_skill_reload_failed] session_id={id:?} reason={reason}");
+                report.failed += 1;
+            }
+        }
+    }
+    Ok((report, changed))
 }

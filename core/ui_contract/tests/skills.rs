@@ -6,8 +6,12 @@ fn skill_enabled_count_is_a_summary_without_entries_or_paths() {
     let action: SkillAction = serde_json::from_value(json!({"op":"enabled_count"})).unwrap();
     assert!(matches!(action, SkillAction::EnabledCount));
     assert_eq!(
-        serde_json::to_value(SkillResult::EnabledCount { count: 12 }).unwrap(),
-        json!({"kind":"enabled_count","count":12})
+        serde_json::to_value(SkillResult::EnabledCount {
+            count: 12,
+            inactive_count: 2
+        })
+        .unwrap(),
+        json!({"kind":"enabled_count","count":12,"inactive_count":2})
     );
 }
 
@@ -51,5 +55,35 @@ fn default_skill_actions_are_not_session_or_path_commands() {
         json!({"op":"toggle", "id":"id", "enabled":true,"path":"file"}),
     ] {
         assert!(serde_json::from_value::<DefaultSkillAction>(action).is_err());
+    }
+}
+
+#[test]
+fn reload_scope_defaults_to_all_and_apply_requires_both_reviewed_ids() {
+    use timem_ui_contract::skills::SkillReloadScope;
+    let action = serde_json::from_value::<SkillAction>(
+        json!({"op":"reload_apply","id":"current","previous_id":"old"}),
+    )
+    .unwrap();
+    assert!(
+        matches!(action, SkillAction::ReloadApply { scope: SkillReloadScope::AllConsumers, id, previous_id } if id == "current" && previous_id == "old")
+    );
+    let local = serde_json::from_value::<SkillAction>(
+        json!({"op":"reload_apply","id":"current","previous_id":"old","scope":"current_agent"}),
+    )
+    .unwrap();
+    assert!(matches!(
+        local,
+        SkillAction::ReloadApply {
+            scope: SkillReloadScope::CurrentAgent,
+            ..
+        }
+    ));
+    for malformed in [
+        json!({"op":"reload_apply","id":"current"}),
+        json!({"op":"reload_apply","id":"current","previous_id":"old","scope":"team"}),
+        json!({"op":"reload_preview","id":"current","path":"outside"}),
+    ] {
+        assert!(serde_json::from_value::<SkillAction>(malformed).is_err());
     }
 }

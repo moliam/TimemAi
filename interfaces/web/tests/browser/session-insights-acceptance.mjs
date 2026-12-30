@@ -118,11 +118,12 @@ const fullResourceCaps = {
   mem: { enabled: true, percent: 85, kernel: "applied", limit: "28310351872", reason: null, escalation_required: false },
   scope: "/sys/fs/cgroup/user.slice/ui.scope",
 };
-const makeSnapshot = (session, resourceCaps = fullResourceCaps) => ({
+const makeSnapshot = (session, resourceCaps = fullResourceCaps, reload = false) => ({
   server: {
     version: "ui-acceptance", protocol_version: 1, port: 0,
     bind_host: "127.0.0.1", public_access: false, debug_mode: false,
     supports_skill_count: true,
+    ...(reload ? { supports_skill_reload: true } : {}),
     performance_trace: false,
     mem: {
       space: "ui-test", data_dir: "/tmp", space_dir: "/tmp/timem-ui-test",
@@ -180,7 +181,7 @@ function makePeer(socket, onJson) {
       if (opcode === 0x1) onJson(JSON.parse(payload.toString("utf8")));
     }
   });
-  return { send: (event) => socket.write(encodeFrame(event)) };
+  return { send: (event) => socket.write(encodeFrame(event)), disconnect: () => socket.destroy() };
 }
 
 // Mirrors the Host's authoritative projection for the model-config commands:
@@ -248,10 +249,13 @@ function withChain(session, ids) {
   };
 }
 
-async function startHost(session) {
+async function startHost(session, reload = false) {
   let authoritative = session;
   let authoritativeCaps = fullResourceCaps;
   let enabledSkills = 1;
+  let inactiveSkills = [];
+  let eventSeq = 40;
+  const dist = resolve(process.env.TIMEM_BROWSER_TEST_DIST ?? resolve(root, "dist"));
   const firstScan = Promise.withResolvers();
   const commands = [];
   const peers = new Set();
@@ -263,8 +267,8 @@ async function startHost(session) {
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
-      const file = resolve(root, "dist", pathname === "/" ? "index.html" : pathname.slice(1));
-      assert(file.startsWith(resolve(root, "dist")), "unsafe asset path");
+      const file = resolve(dist, pathname === "/" ? "index.html" : pathname.slice(1));
+      assert(file.startsWith(`${dist}/`), "unsafe asset path");
       const body = await readFile(file);
       response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
       response.end(body);
@@ -283,13 +287,24 @@ async function startHost(session) {
     let peer;
     peer = makePeer(socket, (command) => {
       commands.push(command);
-      if (command.command_id) {
+      if (command.command_id && !(reload && command.action?.op === "reload_apply")) {
         peer.send({ type: "command_ack", command_id: command.command_id, status: "accepted" });
         peer.send({ type: "command_ack", command_id: command.command_id, status: "committed" });
       }
       if (command.type === "skills" && command.action.op === "enabled_count") {
         peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id,
-          result: { kind: "enabled_count", count: enabledSkills } });
+          result: { kind: "enabled_count", count: enabledSkills, inactive_count: inactiveSkills.length } });
+      } else if (reload && command.type === "skills") {
+        const reply = result => peer.send({ type: "skill_result", session_id: command.session_id, request_id: command.command_id, result });
+        const action = command.action;
+        if (action.op === "scan") reply({ kind: "catalog", catalog: {
+          inactive: inactiveSkills.map(row => row.name), inactive_details: inactiveSkills, disabled: [], directories: [],
+        } });
+        if (action.op === "reload_preview") {
+          const row = inactiveSkills.find(row => row.status.current_id === action.id);
+          if (row) reply({ kind: "reload_preview", id: action.id, previous_id: `old-${row.name}`, path: row.path, text: `Updated ${row.name}` });
+        }
+        if (action.op === "reload_apply") peer.send({ type: "command_ack", command_id: command.command_id, status: "rejected", error: "skill_stale" });
       } else if (command.type === "skills" && command.action.op === "scan") {
         const entries = ["first", "second"].map(name => ({
           name, id: name, description: "Fixture", path: `/work/${name}/SKILL.md`, enabled: name === "first",
@@ -358,16 +373,16 @@ async function startHost(session) {
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
     peer.send({
-      type: "hello", snapshot: makeSnapshot(authoritative),
-      event_cursor: 40, event_replay_floor: 0,
+      type: "hello", snapshot: makeSnapshot(authoritative, authoritativeCaps, reload),
+      event_cursor: eventSeq, event_replay_floor: 0,
     });
   });
   const broadcastHello = () => {
     for (const peer of peers) {
       peer.send({
         type: "hello",
-        snapshot: makeSnapshot(authoritative, authoritativeCaps),
-        event_cursor: 40, event_replay_floor: 0,
+        snapshot: makeSnapshot(authoritative, authoritativeCaps, reload),
+        event_cursor: eventSeq, event_replay_floor: 0,
       });
     }
   };
@@ -378,6 +393,14 @@ async function startHost(session) {
     setSession(next) { authoritative = next; broadcastHello(); },
     finishSkillScan: firstScan.resolve,
     setEnabledSkills(count) { enabledSkills = count; broadcastHello(); },
+    setInactiveSkills(names) {
+      inactiveSkills = names.map(name => ({ name, root: "/work", path: `/work/${name}/SKILL.md`,
+        provenance: "unproven", reload_eligible: true, status: { kind: "changed", current_id: `new-${name}` } }));
+      eventSeq++;
+      for (const peer of peers) peer.send({ type: "semantic_event", event_seq: eventSeq,
+        event: { type: "skills_changed", session_id: authoritative.session_id } });
+    },
+    disconnect() { for (const peer of peers) peer.disconnect(); },
     setResourceCaps(next) { authoritativeCaps = next; broadcastHello(); },
     close() { return new Promise((settle) => server.close(settle)); },
   };
@@ -1758,4 +1781,81 @@ async function main() {
   }
 }
 
-main().catch((error) => { console.error("FAIL Agent Insights:", error); process.exitCode = 1; });
+async function skillReloadFixture() {
+  const host = await startHost(makeSession(), true);
+  let browser;
+  try {
+    browser = await startBrowser(host.url);
+    const visible = selector => browser.evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+    const button = ".skills-button";
+    const panel = ".skill-panel[open]";
+    const warning = `${button} .skill-load-error`;
+    const actions = op => host.commands.filter(c => c.type === "skills" && c.action.op === op).map(c => c.action);
+    const hit = async selector => {
+      let point;
+      await waitFor(async () => (point = await center(browser, selector)), `${selector} is visible`);
+      await click(browser, point);
+    };
+    const close = async () => {
+      await hit(`${panel} header button:last-child`);
+      await waitFor(async () => !(await visible(panel)), "close Skill dialog");
+    };
+    await waitFor(() => visible(`${button} .header-count-badge`), "initial closed enabled count");
+    host.setEnabledSkills(0);
+    host.setInactiveSkills(["alpha"]);
+    await waitFor(async () => (await visible(warning)) && !(await visible(`${button} .header-count-badge`)) && !(await visible(panel)),
+      "warning survives zero enabled Skills and a closed panel");
+    assert(await browser.evaluate(`(() => {const b=document.querySelector('${button}'); return b.title && b.getAttribute('aria-label') && /load|加载/i.test(b.getAttribute('aria-label'));})()`),
+      "closed warning has a meaningful accessible label and tooltip");
+    assert(!actions("scan").length, "closed toolbar reads counts, not a catalog");
+    await hit(button);
+    await waitFor(() => browser.evaluate(`document.querySelector('.skill-source')?.textContent === 'Updated alpha'`), "one click previews eligible legacy source");
+    assert(await browser.evaluate(`document.querySelector('.skill-path')?.textContent === '/work/alpha/SKILL.md'`), "exact preview path");
+    assert(await browser.evaluate(`document.querySelector('.skill-reload-scope input')?.checked === false`), "global scope is default");
+    await hit('.skill-reload-scope input');
+    await close();
+    assert(!actions("reload_apply").length, "cancel never sends an apply");
+    await hit(button);
+    await waitFor(() => browser.evaluate(`document.querySelector('.skill-reload-scope input')?.checked === false`), "cancelled scope choice does not stick");
+    await hit('.skill-reload-apply');
+    await waitFor(() => visible(`${panel} .skill-error`), "stale Host reply shown as error");
+    assert(!(await visible('.skill-reload-apply')) && !(await visible(`${panel} .skill-report`)), "stale preview cannot apply again and never reports success");
+    assert(JSON.stringify(actions("reload_apply")) === JSON.stringify([{op:"reload_apply",id:"new-alpha",previous_id:"old-alpha",scope:"all_consumers"}]),
+      "default apply echoes both exact reviewed IDs and global scope");
+    await close();
+    host.setInactiveSkills(["alpha", "beta"]);
+    const previewCount = actions("reload_preview").length;
+    await hit(button);
+    await waitFor(() => browser.evaluate(`document.querySelector('select.skill-reload-select')?.value === ''`), "multiple choices open unselected");
+    assert(actions("reload_preview").length === previewCount && !(await visible('.skill-reload-apply')), "multiple choices do not silently pick a source");
+    await browser.evaluate(`(() => {const s=document.querySelector('select.skill-reload-select'); s.value='new-beta'; s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('.skill-source')?.textContent === 'Updated beta'`), "selected second exact preview");
+    await hit('.skill-reload-scope input');
+    await hit('.skill-reload-apply');
+    await waitFor(() => visible(`${panel} .skill-error`), "narrow apply receives its matching reply");
+    assert(JSON.stringify(actions("reload_apply").at(-1)) === JSON.stringify({op:"reload_apply",id:"new-beta",previous_id:"old-beta",scope:"current_agent"}),
+      "checked scope narrows the exact reviewed choice");
+    await close();
+    host.setInactiveSkills(["beta"]);
+    await hit(button);
+    await waitFor(() => visible('.skill-reload-apply'), "preview open before disconnect");
+    await hit('.skill-reload-scope input');
+    const appliesBeforeReconnect = actions("reload_apply").length;
+    const countsBeforeReconnect = actions("enabled_count").length;
+    host.disconnect();
+    await waitFor(async () => actions("enabled_count").length > countsBeforeReconnect && !(await visible(panel)) && await visible(warning),
+      "websocket reconnect discards preview and rereads authoritative warning");
+    assert(actions("reload_apply").length === appliesBeforeReconnect, "no apply replayed on reconnect");
+    await hit(button);
+    await waitFor(() => browser.evaluate(`document.querySelector('.skill-reload-scope input')?.checked === false`), "reopened review defaults to all after reconnect");
+    console.log("PASS Skill reload UI: closed warning at zero, legacy preview, cancel, stale apply, multi chooser, both scopes and reconnect");
+  } finally {
+    await browser?.close();
+    await host.close();
+  }
+}
+
+(process.env.TIMEM_SKILL_RELOAD_FIXTURE === "1" ? skillReloadFixture() : main().then(skillReloadFixture)).catch((error) => {
+  console.error("FAIL Agent Insights browser acceptance:", error);
+  process.exitCode = 1;
+});

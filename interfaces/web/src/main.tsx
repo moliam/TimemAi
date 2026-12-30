@@ -6524,6 +6524,7 @@ function TimemApp() {
               <SkillButton
                 key={`${skillBaseline}:${sessionWorkLocked}:${activeSessionKey}:${activeSession?.current_dir}`}
                 sessionId={sessionWorkLocked ? "" : activeSessionKey}
+                supportsReload={server?.supports_skill_reload === true}
                 supportsCount={server?.supports_skill_count === true}
                 supportsRefresh={server?.supports_skill_refresh === true}
                 supportsRepair={server?.supports_skill_share_repair === true}

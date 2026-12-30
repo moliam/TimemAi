@@ -471,6 +471,8 @@ pub const CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP: &str = "core.runtime_root_repair_
 pub const CORE_TOPIC_ACTION: &str = "core.action";
 pub const CORE_TOPIC_CONTEXT_COMPRESS: &str = "core.context.compress";
 pub const CORE_TOPIC_TOOLGEN: &str = "core.toolgen";
+/// Private host invalidation after selected Skill pins were actually loaded.
+pub const CORE_TOPIC_SKILL_LOAD_CHANGED: &str = "core.skill.load_changed";
 pub const CORE_TOPIC_LIFECYCLE: &str = "core.lifecycle";
 pub const CORE_TOPIC_MEMO: &str = "core.memo";
 pub const CORE_TOPIC_TIMER: &str = "core.timer";

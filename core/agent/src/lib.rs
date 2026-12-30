@@ -2604,6 +2604,10 @@ pub struct AgentCore {
     /// mapped member. Never persisted by Core.
     role_system_prompt: String,
     skill_library: Option<skills::SkillLibrary>,
+    // Runtime-only observation. Binding and configuration changes must not
+    // consume a Turn's invalidation before its actual selected pins load.
+    last_turn_skill_load_unhealthy: bool,
+    turn_skill_load_changed: bool,
     active_skill_names: Arc<[String]>,
     diagram_renderer: Option<diagram::Renderer>,
     diagram_selected: bool,
@@ -2878,6 +2882,8 @@ impl AgentCore {
             team_system_prompt: String::new(),
             role_system_prompt: String::new(),
             skill_library: None,
+            last_turn_skill_load_unhealthy: false,
+            turn_skill_load_changed: false,
             active_skill_names: Arc::default(),
             diagram_renderer: None,
             diagram_selected: false,
@@ -4290,24 +4296,22 @@ impl AgentCore {
             .map(|library| (library, self.current_prompt_cwd.clone()))
     }
 
-    fn refresh_session_skills(&mut self) {
-        let Some(library) = &self.skill_library else {
-            return;
-        };
-        let next = library
-            .prompt(
-                &self.current_prompt_cwd,
-                self.diagram_renderer.is_some()
-                    && self
-                        .capabilities
-                        .contains_tool(crate::os::local_shell_tool_name())
-                    && self.capabilities.contains_tool("readfile"),
-                self.endpoint_available && self.capabilities.contains_tool("readfile"),
-            )
-            .unwrap_or_else(|error| {
-                eprintln!("[timem_skill_warning] {error}");
-                skills::SkillPrompt::default()
-            });
+    fn refresh_session_skills(&mut self) -> Option<usize> {
+        let library = self.skill_library.as_ref()?;
+        let loaded = library.prompt(
+            &self.current_prompt_cwd,
+            self.diagram_renderer.is_some()
+                && self
+                    .capabilities
+                    .contains_tool(crate::os::local_shell_tool_name())
+                && self.capabilities.contains_tool("readfile"),
+            self.endpoint_available && self.capabilities.contains_tool("readfile"),
+        );
+        let inactive_count = loaded.as_ref().ok().map(|prompt| prompt.inactive_count);
+        let next = loaded.unwrap_or_else(|error| {
+            eprintln!("[timem_skill_warning] {error}");
+            skills::SkillPrompt::default()
+        });
         self.active_skill_names = next.names.into();
         self.residents.session_skills = next.index;
         self.diagram_selected = next.diagram;
@@ -4316,6 +4320,11 @@ impl AgentCore {
             self.capabilities.set_endpoint_tool(next.timem_aboutme);
             self.refresh_rendered_static_prompt();
         }
+        inactive_count
+    }
+
+    pub(crate) fn take_turn_skill_load_changed(&mut self) -> bool {
+        std::mem::take(&mut self.turn_skill_load_changed)
     }
 
     fn refresh_rendered_static_prompt(&mut self) {
@@ -5682,7 +5691,12 @@ impl AgentCore {
         direct_resume: bool,
         system_input: bool,
     ) -> CoreStep {
-        self.refresh_session_skills();
+        let inactive_count = self.refresh_session_skills();
+        // A repair can clear the UI between turns: equal consecutive
+        // inactive counts do not mean this load needs no invalidation.
+        let unhealthy = self.skill_library.is_some() && inactive_count != Some(0);
+        self.turn_skill_load_changed = unhealthy || self.last_turn_skill_load_unhealthy;
+        self.last_turn_skill_load_unhealthy = unhealthy;
         if self.invalid_compact_attempts != 0 {
             self.hide_prompt_slices_by_type("compaction_rejection");
         }

@@ -169,3 +169,24 @@
 .skill-defaults-link button { font-size: 12px; }
 
 .skill-managed { flex: none; font-size: 11px; color: var(--sk-muted); }
+
+/* Independent of the count above the icon: even zero enabled can need review. */
+.skills-button .skill-load-error {
+  position: absolute; right: -1px; bottom: -1px; pointer-events: none;
+  display: grid; place-items: center; width: 14px; height: 14px; border-radius: 50%;
+  color: white; background: #c13227; font: 800 12px/1 system-ui; box-shadow: 0 0 0 1px #fff;
+}
+.skill-layout:has(.skill-reload-footer) { overflow-y: auto; }
+.skill-layout:has(.skill-reload-footer) .skill-source { min-height: 7em; }
+.skill-layout:has(.skill-reload-footer) .skill-path { max-height: 4.5em; overflow: auto; flex: none; }
+.skill-reload-name { overflow-wrap: anywhere; }
+.skill-reload-select { font: inherit; padding: 8px; max-width: 100%; color: var(--sk-ink); background: var(--sk-card); border: 1px solid var(--sk-line); border-radius: 8px; }
+.skill-reload-footer { border-top: 1px solid var(--sk-line); padding-top: 8px; }
+.skill-reload-footer > div { flex: 1 1 280px; }
+.skill-reload-scope { display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 32px; }
+.skill-panel .skill-reload-scope input[type=checkbox] { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; accent-color: #128470; }
+@media (max-width: 540px) {
+  .skill-panel .skill-inactive { flex-wrap: wrap; justify-content: start; }
+  .skill-inactive > span { flex-basis: 100%; }
+  .skill-panel .skill-reload-apply { width: 100%; }
+}

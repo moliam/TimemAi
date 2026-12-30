@@ -170,6 +170,14 @@ pub struct SkillLibrary {
     defaults: DefaultSkills,
 }
 
+/// Internal evidence for one explicitly reviewed update. Session orchestration
+/// can carry it to existing consumers but cannot construct another source.
+pub struct SkillReload {
+    name: String,
+    previous: Choice,
+    replacement: Choice,
+}
+
 impl SessionStore {
     pub fn default_skills(&self, locations: impl Into<SkillLocations>) -> DefaultSkills {
         DefaultSkills {
@@ -244,6 +252,7 @@ fn valid_path(path: &Path) -> bool {
 #[derive(Default)]
 pub(crate) struct SkillPrompt {
     pub names: Vec<String>,
+    pub inactive_count: usize,
     pub index: Option<String>,
     pub diagram: bool,
     /// The timem-aboutme guide is selected; the Host may then offer its tools.
@@ -475,7 +484,14 @@ impl Settings {
     }
 
     fn render(&self, roots: &[scan::Root]) -> Result<SkillPrompt, String> {
-        render_entries(self.enabled_entries(roots))
+        let selected = self
+            .choices
+            .values()
+            .filter(|choice| choice.enabled)
+            .count();
+        let mut prompt = render_entries(self.enabled_entries(roots))?;
+        prompt.inactive_count = selected - prompt.names.len();
+        Ok(prompt)
     }
 }
 
@@ -524,6 +540,7 @@ No extra permissions, rule overrides or automatic script execution.",
     }
     Ok(SkillPrompt {
         names,
+        inactive_count: 0,
         index: (!section.is_empty()).then_some(section),
         diagram,
         timem_aboutme,
@@ -777,6 +794,119 @@ impl SkillLibrary {
         config.save(&self.file)
     }
 
+    fn reload_candidate(
+        &self,
+        cwd: &Path,
+        id: &str,
+        previous_id: Option<&str>,
+    ) -> Result<(SkillReload, String), String> {
+        let config = self.defaults.effective(self.load()?)?;
+        let roots = self.roots(cwd, &config);
+        for (name, previous) in &config.choices {
+            if !previous.enabled
+                || previous.id == id
+                || previous_id.is_some_and(|expected| previous.id != expected)
+                || builtin::is_reference(&previous.root, &previous.path)
+            {
+                continue;
+            }
+            let Some((entry, text, physical)) = scan::read_choice(&roots, name, previous) else {
+                continue;
+            };
+            if entry.id != id
+                || previous
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|old| old != &physical)
+            {
+                continue;
+            }
+            let replacement = Choice {
+                id: entry.id,
+                resolved: Some(physical),
+                ..previous.clone()
+            };
+            return Ok((
+                SkillReload {
+                    name: name.clone(),
+                    previous: previous.clone(),
+                    replacement,
+                },
+                text,
+            ));
+        }
+        Err("skill_stale".into())
+    }
+
+    pub fn reload_preview(&self, cwd: &Path, id: &str) -> Result<(String, String, String), String> {
+        let (reload, text) = self.reload_candidate(cwd, id, None)?;
+        Ok((
+            reload.previous.id,
+            reload.replacement.path.to_string_lossy().into_owned(),
+            text,
+        ))
+    }
+
+    /// Commit the initiating pin before touching recipients. A moved file or
+    /// changed prior pin invalidates the whole request, not just the source.
+    pub fn reload_begin(
+        &self,
+        cwd: &Path,
+        id: &str,
+        previous_id: &str,
+    ) -> Result<SkillReload, String> {
+        let (reload, _) = self.reload_candidate(cwd, id, Some(previous_id))?;
+        if !self.reload_consumer(cwd, &reload, true)? {
+            return Err("skill_stale".into());
+        }
+        Ok(reload)
+    }
+
+    /// Reuse the reviewed change for an existing eligible consumer only.
+    pub fn reload_existing(&self, cwd: &Path, reload: &SkillReload) -> Result<bool, String> {
+        self.reload_consumer(cwd, reload, false)
+    }
+
+    fn reload_consumer(
+        &self,
+        cwd: &Path,
+        reload: &SkillReload,
+        initiating: bool,
+    ) -> Result<bool, String> {
+        let mut config = self.load()?;
+        let Some(choice) = config.choices.get(&reload.name) else {
+            return Ok(false);
+        };
+        let next = &reload.replacement;
+        if !choice.enabled
+            || choice.id == next.id
+            || choice.root != next.root
+            || choice.path != next.path
+            || (initiating && choice != &reload.previous)
+            || match &choice.resolved {
+                Some(physical) => Some(physical) != next.resolved.as_ref(),
+                None => choice.id != reload.previous.id,
+            }
+        {
+            return Ok(false);
+        }
+        let effective = self.defaults.effective(config.clone())?;
+        if effective.choices.get(&reload.name) != Some(choice) {
+            return Ok(false);
+        }
+        let roots = self.roots(cwd, &config);
+        let Some((entry, _, physical)) = scan::read_choice(&roots, &reload.name, choice) else {
+            return Ok(false);
+        };
+        if entry.id != next.id || Some(&physical) != next.resolved.as_ref() {
+            return Err("skill_stale".into());
+        }
+        config.choices.insert(reload.name.clone(), next.clone());
+        config.render(&roots)?;
+        config.save(&self.file)?;
+        Ok(true)
+    }
+
     /// Deliberate user re-authorization. Read-only unless at least one choice
     /// is actually recovered; returns the authoritative post-save catalog and
     /// the recovered names (empty ⇒ nothing was written).
@@ -927,13 +1057,20 @@ impl SkillLibrary {
         Ok(catalog)
     }
 
-    /// Count only reviewed versions still available here, without discovering other files.
-    pub fn enabled_count(&self, cwd: &Path) -> Result<usize, String> {
+    /// Count existing selected pins, not discovered files.
+    pub fn selection_counts(&self, cwd: &Path) -> Result<(usize, usize), String> {
         let config = self.defaults.effective(self.load()?)?;
-        if !config.choices.values().any(|c| c.enabled) {
-            return Ok(0);
-        }
-        Ok(config.enabled_entries(&self.roots(cwd, &config)).count())
+        let selected = config
+            .choices
+            .values()
+            .filter(|choice| choice.enabled)
+            .count();
+        let enabled = config.enabled_entries(&self.roots(cwd, &config)).count();
+        Ok((enabled, selected - enabled))
+    }
+
+    pub fn enabled_count(&self, cwd: &Path) -> Result<usize, String> {
+        self.selection_counts(cwd).map(|(enabled, _)| enabled)
     }
 }
 

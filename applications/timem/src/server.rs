@@ -2243,6 +2243,7 @@ struct ServerInfo {
     supports_skill_count: bool,
     /// The Host accepts the deliberate `skills.refresh` re-authorization.
     supports_skill_refresh: bool,
+    supports_skill_reload: bool,
     /// The Host honours `repair_stale` on share/share_group. Older Hosts
     /// ignore the flag and keep target-wins, so clients must not offer it.
     supports_skill_share_repair: bool,
@@ -3707,12 +3708,14 @@ impl ClientCommand {
                 SkillAction::EnabledCount
                 | SkillAction::Scan
                 | SkillAction::Content { .. }
+                | SkillAction::ReloadPreview { .. }
                 | SkillAction::Targets { .. } => (FrozenSessionAccess::Read, None),
                 SkillAction::AddDirectory { .. }
                 | SkillAction::RemoveDirectory { .. }
                 | SkillAction::Toggle { .. }
                 | SkillAction::Forget { .. }
                 | SkillAction::Refresh
+                | SkillAction::ReloadApply { .. }
                 | SkillAction::Share { .. }
                 | SkillAction::ShareGroup { .. } => session(session_id),
             },
@@ -3779,7 +3782,10 @@ impl ClientCommand {
         match self {
             Self::DefaultSkills { .. }
             | Self::Skills {
-                action: SkillAction::Share { .. } | SkillAction::ShareGroup { .. },
+                action:
+                    SkillAction::Share { .. }
+                    | SkillAction::ShareGroup { .. }
+                    | SkillAction::ReloadApply { .. },
                 ..
             } => Some("global".to_string()),
             Self::Skills { session_id, .. } => Some(format!("session:{session_id}")),
@@ -3898,7 +3904,9 @@ impl ClientCommand {
             self,
             Self::DefaultSkills { .. }
                 | Self::Skills {
-                    action: SkillAction::Share { .. } | SkillAction::ShareGroup { .. },
+                    action: SkillAction::Share { .. }
+                        | SkillAction::ShareGroup { .. }
+                        | SkillAction::ReloadApply { .. },
                     ..
                 }
                 | Self::RuntimeUpdate { .. }
@@ -3942,6 +3950,7 @@ impl ClientCommand {
                 action: DefaultSkillAction::Scan | DefaultSkillAction::Content { .. },
             } | Self::Skills {
                 action: SkillAction::Content { .. }
+                    | SkillAction::ReloadPreview { .. }
                     | SkillAction::EnabledCount
                     | SkillAction::Scan
                     | SkillAction::Targets { .. },
@@ -25433,6 +25442,17 @@ fn handle_scoped_worker_event(
         }
         CoreSessionWorkerEvent::Topics(events) => {
             for event in events {
+                if event.topic.name == agent_core::host::CORE_TOPIC_SKILL_LOAD_CHANGED {
+                    if is_primary_worker(state, session_id, worker_id) {
+                        publish_semantic(
+                            state,
+                            WireEvent::SkillsChanged {
+                                session_id: session_id.to_owned(),
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if event.topic.name == agent_core::host::CORE_TOPIC_CHOICE {
                     choice::post_topic(state, session_id, context_id, worker_id, event);
                     continue;
@@ -27185,6 +27205,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
             protocol_version: 1,
             supports_skill_count: true,
             supports_skill_refresh: true,
+            supports_skill_reload: true,
             supports_skill_share_repair: true,
             supports_session_system_prompt: true,
             supports_default_skills: true,

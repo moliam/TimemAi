@@ -156,6 +156,20 @@ pub(super) fn selected_resolved(
     (entry.id == choice.id && entry.name == name).then_some((entry, Some(physical)))
 }
 
+/// Examine just the selected path under the Agent’s existing roots. The
+/// old name and lexical source must still resolve to the same eligible file.
+pub(super) fn read_choice(
+    roots: &[Root],
+    name: &str,
+    choice: &Choice,
+) -> Option<(SkillEntry, String, PathBuf)> {
+    let root = roots
+        .iter()
+        .find(|root| root.path == choice.root && root.available())?;
+    let result = root.read(&choice.path)?;
+    (result.0.name == name).then_some(result)
+}
+
 impl SkillLocations {
     pub(super) fn roots(&self, cwd: Option<&Path>, custom: &[PathBuf]) -> Vec<Root> {
         let mut roots = Vec::new();
@@ -486,12 +500,25 @@ impl Settings {
                 }
                 _ => SkillProvenance::Unproven,
             };
+            let reload_eligible = match &status {
+                SkillInactiveStatus::Changed { current_id } => {
+                    !builtin::is_reference(&choice.root, &choice.path)
+                        && resolved.get(current_id).is_some_and(|physical| {
+                            choice
+                                .resolved
+                                .as_ref()
+                                .is_none_or(|before| physical == before)
+                        })
+                }
+                _ => false,
+            };
             inactive_details.push(SkillInactive {
                 name: name.clone(),
                 root: choice.root.to_string_lossy().into_owned(),
                 path: choice.path.to_string_lossy().into_owned(),
                 status,
                 provenance,
+                reload_eligible,
             });
         }
         (

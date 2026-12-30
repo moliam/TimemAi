@@ -2,14 +2,14 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { setLocale } from "../src/i18n";
-import { armedReviewAfterReply, InactiveRow, shareAction, ShareTargets, SkillHeaderRefresh } from "../src/skill_panel";
+import { directoryAction, ReloadPreview, reloadChoices, matchesPreview, armedReviewAfterReply, InactiveRow, shareAction, ShareTargets, SkillHeaderRefresh } from "../src/skill_panel";
 import type { SkillInactive } from "../src/protocol";
 
 const detail = (status: SkillInactive["status"], provenance: SkillInactive["provenance"] = "proven"): SkillInactive =>
   ({ name: "demo", root: "/r", path: "/r/demo/SKILL.md", status, provenance });
 
 describe("inactive skill rows", () => {
-  it("a proven changed row reloads the same Skill in one click and never previews", () => {
+  it("without the new capability a proven changed row retains its existing local reload", () => {
     setLocale("zh");
     const request = vi.fn();
     const html = renderToStaticMarkup(<InactiveRow name="demo" detail={detail({ kind: "changed", current_id: "cur" })} request={request} busy={false} />);
@@ -166,5 +166,59 @@ describe("skill share repair option", () => {
     expect(shareAction({ kind: "one", session_id: "id_a" }, true, true)).toMatchObject({ op: "share", target_session_id: "id_a", repair_stale: true });
     expect(shareAction({ kind: "group" }, true, true)).toMatchObject({ op: "share_group", repair_stale: true });
     expect(shareAction({ kind: "group" }, true, false)).not.toHaveProperty("repair_stale");
+  });
+});
+
+
+describe("reviewed Skill updates", () => {
+  const page = { kind: "reload_preview", previous_id: "old", id: "new", path: "/r/demo/SKILL.md", text: "<script>not markup</script>" } as const;
+  const changed = { ...detail({ kind: "changed", current_id: "new" }, "unproven"), reload_eligible: true };
+  it("trusts Host eligibility, not local provenance guesses or same names", () => {
+    const other = { ...changed, name: "elsewhere", reload_eligible: false };
+    const missing = { ...changed, name: "missing", status: { kind: "unavailable" } as const };
+    const inactive_details = [changed, other, missing, { ...changed, name: "active" }];
+    expect(reloadChoices({ directories: [], inactive: ["demo", "elsewhere", "missing"], disabled: [], inactive_details }))
+      .toEqual([{ name: "demo", id: "new" }]);
+    setLocale("zh");
+    for (const provenance of ["proven", "unproven"] as const) {
+      const row = renderToStaticMarkup(<InactiveRow name="demo" supportsReload detail={{ ...changed, provenance }} busy={false} request={vi.fn()} />);
+      expect(row).toContain("预览新版 Skill");
+      expect(row).not.toContain("重新加载");
+    }
+    const local = renderToStaticMarkup(<InactiveRow name="elsewhere" supportsReload detail={other} busy={false} request={vi.fn()} />);
+    expect(local).toContain("预览当前版本");
+    expect(local).not.toContain("预览新版 Skill");
+  });
+  it("prevents directory switches bypassing either review path", () => {
+    const toggle = { op: "toggle", id: "new", enabled: true } as const;
+    const catalog = { inactive: ["demo"], inactive_details: [changed], directories: [], disabled: [] };
+    expect(directoryAction(toggle, catalog)).toEqual([{ op: "reload_preview", id: "new" }]);
+    expect(directoryAction(toggle, { ...catalog, inactive_details: [{ ...changed, reload_eligible: false }] }))
+      .toEqual([{ op: "content", id: "new" }, "new"]);
+    expect(directoryAction(toggle)).toEqual([toggle]);
+    expect(directoryAction(toggle, { ...catalog, inactive: [] })).toEqual([toggle]);
+    const other = { ...toggle, id: "other" };
+    expect(directoryAction(other, catalog)).toEqual([other]);
+  });
+  it("rejects stale, missing, unrelated or ordinary previews", () => {
+    expect(matchesPreview(page, "new", false)).toBe(true);
+    expect(matchesPreview(page, "new", true)).toBe(false);
+    expect(matchesPreview(page, "other", false)).toBe(false);
+    expect(matchesPreview(page, undefined, false)).toBe(false);
+    expect(matchesPreview({ ...page, previous_id: "" }, "new", false)).toBe(false);
+    expect(matchesPreview({ ...page, text: "" }, "new", false)).toBe(false);
+    expect(matchesPreview({ ...page, kind: "content" }, "new", false)).toBe(false);
+  });
+  it("starts every preview with explicit global scope, no mutation, and escaped content", () => {
+    setLocale("zh");
+    const request = vi.fn();
+    const render = (id: string) => renderToStaticMarkup(<ReloadPreview page={page} choices={[{ name: "demo", id }]} busy={false} request={request} />);
+    const html = render("new");
+    expect(html).toContain("仅在本 Agent 使用新版");
+    expect(html).toContain("其他团队和独立 Agent");
+    expect(html).not.toContain("checked");
+    expect(html).toContain("&lt;script&gt;");
+    expect(render("other")).not.toContain("skill-reload-apply");
+    expect(request).not.toHaveBeenCalled();
   });
 });

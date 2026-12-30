@@ -6,7 +6,7 @@ It contains no presentation, transport, persistence, model execution, or Session
 ## Current layout
 
 - `SkillScope::Builtin` identifies product-provided documents independently of a user's directory or display name.
-- `src/skills`: UI-neutral Session and default Skill actions, catalogs with a default selection revision and legacy inheritance status, one-shot apply and share counts, share targets and request replies. No file access or policy.
+- `src/skills`: UI-neutral Session and default Skill actions, catalogs with a default selection revision and legacy inheritance status, one-shot apply and share counts, share targets and request replies. `ReloadPreview` and `ReloadApply` keep the current and previous version IDs distinct; the latter defaults to existing consumers in the current MEM and can select current Agent only. Inactive details expose eligibility and the count reply distinguishes loaded and inactive selections. No file access or policy.
 - `src/preferences`: Interface-declared, UI-neutral startup preferences. Core maps these typed values to safe model instructions and to which Host-dependent builtins the model may see (`choice_support`); arbitrary prompt text is not part of the contract.
 - `src/commands`: UI-neutral Session requests. It currently owns the ToolGen request contract.
 - `src/projections`: authoritative UI-readable state shapes. It currently owns the Turn projection

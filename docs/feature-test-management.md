@@ -2106,3 +2106,8 @@ process crashes.
 - 测试看护：`composer_image_preview.test.ts` 单测（白名单/字节上限/释放/容量与重上传替换）；真实 Chrome `composer-image-preview-acceptance.mjs`（页面内 canvas 生成真实 PNG 经 `ClipboardEvent` 粘贴 → `/api/upload` 桩 → `file_uploaded` → 名称按钮 → `<img>` naturalWidth/Height=64×40 且中心像素为粘贴的红色、尺寸标签、进行中芯片预览、Esc/背景/关闭、焦点回位、草稿不变、全程无 `turn_submit`、localStorage 无 base64、刷新路径图片与文件选择器选的 txt 保持纯文本、移除释放、键盘 Enter/Esc、390×800 浅色不溢出）；父版本 dist 上同一脚本在首个预览断言处红（名称为 SPAN）。回归：`composer-draft-acceptance`、`image-attachment-warning-e2e`、`composer-input-acceptance` 全过。
 - 生命周期看护：`admitPendingPreviewFiles` 单测（Host 列出才入、未列出不预览、容量上限）；真实 Chrome 11a/11b（A 的 HTTP 被挂起→切到 B→Host 列出→在 B 释放成功→回到 A 无旧预览；A→B→A 后在 A 释放成功同样不插入）；12（挂起期间无关附件移除既不丢也不预览；先响应后列出才预览）；全程精确断言 `turn_submit`/`turn_supplement` 为零。证伪：把响应改回「无条件直接插入 + 仅切换清理」的变更体在同一脚本 11b 处红（`11b released File stays plain once listed`）；只去掉代次门或只去掉列表门均仍绿——两道防线互为冗余，必须同时退化才复现 QA 缺陷。浏览器脚本已登记到 `interfaces/web/package.json` 的 `test:browser`。
 - 验证：tsc 0；vitest 118 文件/1503 用例全绿；vite 临时构建；Chrome 验收（12 组场景）+ 3 回归 + 父版本红跑 + 变更体红跑；module_boundary/feature matrix 同步。未运行：完整 `scripts/ci.sh`、dist 受控重建（由 lead 集成时生成）。
+
+## Web：已选 Skill 更新后的告警、预览和应用
+
+- `session-insights-acceptance.mjs`：Chrome 收到 Host 的关闭态计数后显示告警（即使启用数为零），不需要先开目录。单个可更新条目一次打开即显示确切来源及新版正文；多个条目先选择再预览。覆盖可安全匹配的旧版选择、取消不发送写入、过期回应不显示成功、精确携带新旧版本 ID、默认全局/勾选仅当前两种意图，以及断线后重新查询告警、不重放写入或保留勾选。用 `TIMEM_SKILL_RELOAD_FIXTURE=1` 可单独运行该场景。
+- `skills-product.mjs` 的 `verifySkillReload`：在原有 `stream-preview-product.mjs` native 场景后实际编辑共享测试文件，由打包 Host 读取并应用。检查取消、预览后再次改文件引发的拒绝、仅当前 Agent 更新（另一个 Agent 仍提示，刷新后不变）、以及下一次预览恢复默认范围、双方恢复启用；应用时不打开另一 Agent 的目录。整个场景只使用隔离用户目录和回环服务。

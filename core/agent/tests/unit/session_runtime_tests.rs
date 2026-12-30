@@ -11990,3 +11990,98 @@ fn prompt_composition_tracks_only_sent_native_results_once() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn each_actual_inactive_skill_load_invalidates_even_after_an_inter_turn_repair() {
+    #[derive(Default)]
+    struct Ui(usize);
+    impl TurnUi for Ui {
+        fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
+            self.0 += events
+                .iter()
+                .filter(|e| e.topic.name == crate::host::CORE_TOPIC_SKILL_LOAD_CHANGED)
+                .count();
+        }
+    }
+    let dir = tmp_dir("skill_drift");
+    let cwd = dir.join("workspace");
+    let skill = cwd.join(".agents/skills/drift/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    let write = |version| {
+        fs::write(
+            &skill,
+            format!("---\nname: drift\ndescription: {version}\n---\n"),
+        )
+        .unwrap()
+    };
+    write("first-unique-version");
+    let library = crate::session_store::SessionStore::new(dir.join("mem"))
+        .skill_library("agent", crate::skills::SkillLocations::from(None))
+        .unwrap();
+    let id = || {
+        library
+            .catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == "drift")
+            .unwrap()
+            .id
+    };
+    library.toggle(&cwd, &id(), true).unwrap();
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    core.change_prompt_cwd(cwd.to_str().unwrap()).unwrap();
+    core.bind_skill_library(library.clone());
+    let mut run = || {
+        let mut model = ReplayModel::new([Ok(llm(
+            r#"{"status":"ALL_FINISHED","final_answer":"done"}"#,
+            100,
+            false,
+        ))]);
+        let mut ui = Ui::default();
+        let outcome = run_session_turn_with_model_client(
+            &mut core,
+            &mut test_config(),
+            TurnInput {
+                input: "Check skill index",
+                session: "agent",
+                audit_file: &dir.join("audit.json"),
+                runtime: "test",
+                run_bash_target: "local",
+                additional_context: None,
+                images: &[],
+            },
+            &mut ui,
+            None,
+            &mut model,
+        );
+        assert_eq!(outcome.text, "done");
+        (ui.0, model.prompts.remove(0))
+    };
+    let (events, prompt) = run();
+    assert_eq!(events, 0);
+    assert!(prompt.contains("first-unique-version"));
+    write("second-unique-version");
+    let (events, prompt) = run();
+    assert_eq!(events, 1);
+    assert!(!prompt.contains("second-unique-version"));
+    let second = id();
+    let (previous, _, _) = library.reload_preview(&cwd, &second).unwrap();
+    library.reload_begin(&cwd, &second, &previous).unwrap();
+    assert_eq!(library.selection_counts(&cwd).unwrap(), (1, 0));
+    write("third-unique-version");
+    let (events, prompt) = run();
+    assert_eq!(
+        events, 1,
+        "another bad load must invalidate after the UI repaired the prior one"
+    );
+    assert!(!prompt.contains("third-unique-version"));
+    let third = id();
+    library.reload_begin(&cwd, &third, &second).unwrap();
+    let (events, prompt) = run();
+    assert_eq!(events, 1, "the healthy load after drift also invalidates");
+    assert!(prompt.contains("third-unique-version"));
+    assert_eq!(run().0, 0);
+    fs::remove_dir_all(dir).unwrap();
+}

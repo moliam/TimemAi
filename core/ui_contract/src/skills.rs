@@ -9,6 +9,15 @@ pub enum SkillAction {
     Content {
         id: String,
     },
+    ReloadPreview {
+        id: String,
+    },
+    ReloadApply {
+        id: String,
+        previous_id: String,
+        #[serde(default)]
+        scope: SkillReloadScope,
+    },
     AddDirectory {
         path: String,
     },
@@ -43,6 +52,15 @@ pub enum SkillAction {
     /// and recover the ones whose exact reviewed version is available again.
     /// Never triggered by a scan, a reconnect or a Turn.
     Refresh,
+}
+
+/// Per-action scope; never saved in the Agent or the MEM template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillReloadScope {
+    #[default]
+    AllConsumers,
+    CurrentAgent,
 }
 
 /// MEM defaults have no session, cwd, arbitrary path or sharing operations.
@@ -123,6 +141,9 @@ pub struct SkillInactive {
     pub path: String,
     pub status: SkillInactiveStatus,
     pub provenance: SkillProvenance,
+    /// Explicit review may reload a proven source or a legacy pin with no
+    /// recorded physical origin; a known retarget never qualifies.
+    pub reload_eligible: bool,
 }
 
 /// Whether the current version at the saved root and path is proven to be
@@ -130,8 +151,8 @@ pub struct SkillInactive {
 /// the recorded physical file is the one that changed — a refresh recovers
 /// it and a one-click reload is the same Skill. `Unproven`: nothing proves
 /// the source (legacy choice without provenance, or a retargeted link), so
-/// it is kept out of automatic recovery and of the shortcut; the user
-/// previews the exact current version and enables it explicitly.
+/// it is kept out of Refresh. The separate preview-required reload uses
+/// `reload_eligible` to distinguish legacy pins from known retargets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillProvenance {
@@ -181,6 +202,16 @@ pub struct SkillApplyReport {
 pub enum SkillResult {
     EnabledCount {
         count: usize,
+        inactive_count: usize,
+    },
+    ReloadPreview {
+        id: String,
+        previous_id: String,
+        path: String,
+        text: String,
+    },
+    ReloadApplied {
+        report: SkillApplyReport,
     },
     Catalog {
         catalog: SkillCatalog,

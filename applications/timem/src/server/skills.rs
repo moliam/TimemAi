@@ -1,7 +1,7 @@
 //! Authenticated request/reply adapter. Keep documents and question snippets off broadcasts.
 use super::*;
 pub(super) use timem_session::skills::execute;
-use timem_session::skills::{execute_defaults, SkillTarget};
+use timem_session::skills::{execute_defaults, SkillReloadScope, SkillTarget};
 
 const PAGE_SIZE: usize = 50;
 
@@ -148,6 +148,97 @@ pub(super) fn handle_defaults(
     Ok(Some(WireEvent::DefaultSkillResult { request_id, result }))
 }
 
+/// Resolve only live eligible recipients, never from the visible page or
+/// client input. Snapshot the narrow row fields, not the conversation history.
+fn reload_targets(state: &AppState, source: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    let rows = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        const MAX_RELOAD_TARGETS: usize = 4096;
+        if sessions.len() > MAX_RELOAD_TARGETS {
+            return Err("skill_target_limit".into());
+        }
+        sessions
+            .values()
+            .filter(|row| {
+                row.session_id != source
+                    && !row.archived
+                    && row.team_pending.is_none()
+                    && row.roster_unavailable.is_none()
+            })
+            .map(|row| {
+                (
+                    row.session_id.clone(),
+                    PathBuf::from(&row.current_dir),
+                    row.group_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+    let mut recipients = rows
+        .into_iter()
+        .filter_map(|(id, cwd, team)| {
+            let active = team.is_none_or(|team| {
+                mem.session_groups
+                    .iter()
+                    .find(|group| group.id == team)
+                    .is_some_and(|group| {
+                        !group.draft
+                            && !group.members_unverified
+                            && !group.migration_required()
+                            && group.unsupported_version.is_none()
+                            && group.member(&id).is_some_and(|member| !member.archived)
+                    })
+            });
+            active.then_some((id, cwd))
+        })
+        .collect::<Vec<_>>();
+    recipients.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(recipients)
+}
+
+fn handle_reload(
+    state: &AppState,
+    session_id: &str,
+    id: &str,
+    previous_id: &str,
+    scope: SkillReloadScope,
+) -> Result<SkillResult, String> {
+    if state.session_restore_in_progress.load(Ordering::SeqCst) {
+        return Err("skill_sessions_restoring".into());
+    }
+    let cwd = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let source = sessions.get(session_id).ok_or("skill_target_invalid")?;
+        if source.archived || source.team_pending.is_some() || source.roster_unavailable.is_some() {
+            return Err("skill_target_invalid".into());
+        }
+        PathBuf::from(&source.current_dir)
+    };
+    let recipients = match scope {
+        SkillReloadScope::AllConsumers => reload_targets(state, session_id)?,
+        SkillReloadScope::CurrentAgent => Vec::new(),
+    };
+    mem_ownership_refusal(state)?;
+    let (report, changed) = timem_session::skills::reload(
+        &current_session_store(state)?,
+        SkillLocations::from_env(),
+        (session_id, &cwd),
+        (id, previous_id),
+        &recipients,
+    )?;
+    for session_id in changed {
+        publish_semantic(state, WireEvent::SkillsChanged { session_id });
+    }
+    Ok(SkillResult::ReloadApplied { report })
+}
+
 pub(super) fn handle(
     state: &AppState,
     request_id: Option<&str>,
@@ -155,6 +246,19 @@ pub(super) fn handle(
     action: SkillAction,
 ) -> Result<Option<WireEvent>, String> {
     let request_id = request_id.ok_or("skill_request_id_required")?.to_string();
+    if let SkillAction::ReloadApply {
+        id,
+        previous_id,
+        scope,
+    } = action
+    {
+        let result = handle_reload(state, &session_id, &id, &previous_id, scope)?;
+        return Ok(Some(WireEvent::SkillResult {
+            session_id,
+            request_id,
+            result,
+        }));
+    }
     // A share writes another Session's saved selection through this lookup.
     // The sender passed the frozen-member gate; each share target is held to
     // the same admission the group share applies, so an archived member, a

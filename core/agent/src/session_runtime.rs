@@ -700,6 +700,17 @@ fn run_session_turn_with_model_client_and_reminder_override(
     } else {
         core.begin_turn(request.input, additional_context)
     };
+    if core.take_turn_skill_load_changed() {
+        ui.on_core_topic_events(&[CoreTopicEvent::new(
+            request.session,
+            crate::host::CoreTopic::new(
+                crate::host::CORE_TOPIC_SKILL_LOAD_CHANGED,
+                serde_json::json!({}),
+            ),
+            crate::host::CoreSessionState::Running,
+            serde_json::json!({}),
+        )]);
+    }
     let mut rounds = 0u32;
     // Wire level of the previous request in this turn; the first request
     // compares against H0 inside `reasoning_change`.

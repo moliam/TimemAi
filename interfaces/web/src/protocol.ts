@@ -902,6 +902,7 @@ export type Snapshot = {
     version: string;
     protocol_version: number;
     supports_skill_count?: boolean;
+    supports_skill_reload?: boolean;
     supports_skill_refresh?: boolean;
     supports_skill_share_repair?: boolean;
     supports_session_system_prompt?: boolean;
@@ -984,6 +985,8 @@ export type Choice = {
 };
 
 export type SkillAction =
+  | { op: "reload_preview"; id: string }
+  | { op: "reload_apply"; previous_id: string; id: string; scope: "all_consumers" | "current_agent" }
   | { op: "enabled_count" }
   | { op: "scan" }
   | { op: "content"; id: string }
@@ -1011,7 +1014,7 @@ export type SkillInactiveStatus =
   | { kind: "invalid" }
   | { kind: "unavailable" };
 export type SkillProvenance = "proven" | "unproven";
-export type SkillInactive = { name: string; root: string; path: string; status: SkillInactiveStatus; provenance: SkillProvenance };
+export type SkillInactive = { reload_eligible?: boolean; name: string; root: string; path: string; status: SkillInactiveStatus; provenance: SkillProvenance };
 export type SkillCatalog = {
   follows_defaults?: boolean; default_revision?: string; directories: SkillDirectory[]; inactive: string[];
   inactive_details?: SkillInactive[]; disabled: string[];
@@ -1019,7 +1022,9 @@ export type SkillCatalog = {
 export type SkillMergeReport = { directories_added: number; choices_added: number; kept: number; skipped: number; repaired?: number };
 export type SkillResult =
   | { kind: "applied_all"; report: { updated: number; unchanged: number; failed: number } }
-  | { kind: "enabled_count"; count: number }
+  | { kind: "enabled_count"; count: number; inactive_count?: number }
+  | { kind: "reload_preview"; previous_id: string; id: string; path: string; text: string }
+  | { kind: "reload_applied"; report: { updated: number; unchanged: number; failed: number } }
   | { kind: "catalog"; catalog: SkillCatalog }
   | { kind: "content"; path: string; text: string }
   | { kind: "targets"; offset: number; total: number;
