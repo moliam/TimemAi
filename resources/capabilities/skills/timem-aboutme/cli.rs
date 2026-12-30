@@ -22,7 +22,7 @@ const HELP: &str = "timem self — via the current Agent’s live foreground Ski
   self endpoint list [offset] | get <id>      (candidates: allowed levels, shared default, revision)
   self endpoint use <id> [reasoning_effort <level|default>] [--agent <id>]   (switch this Agent, or a named agent id; next request; no level keeps the target's override)
   self endpoint validate|save [id revision]   (read shared endpoint JSON patch from stdin)
-Writes require one-time confirmation. Never replay a write after a lost reply.";
+Endpoint switches need no extra confirmation for self or a verified same-team admin acting on a member. Other switches require one-time user confirmation. Foreground command approval still applies. Never replay a write after a lost reply.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
