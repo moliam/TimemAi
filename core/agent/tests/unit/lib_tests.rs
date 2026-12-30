@@ -665,8 +665,10 @@ fn team_role_guidance_tracks_confirmed_membership_through_compaction() {
 
     const CUSTOMER_ACCEPTANCE: &str = "Review the result as if you were the customer paying for it. Would you be fully satisfied with what you received? If not, explain what falls short and what needs to improve before you would accept it.";
     let quality_paragraphs: Vec<_> = TEAM_ROLE_PROMPT_QUALITY.split("\n\n").collect();
-    assert_eq!(quality_paragraphs.len(), 3);
-    assert_eq!(quality_paragraphs[2], CUSTOMER_ACCEPTANCE);
+    assert_eq!(quality_paragraphs.len(), 4);
+    const CHALLENGE: &str = "You should challenge the to-be-checked results' quality in terms of comprehensiveness, performance,  compliance with user requirements, and implementation elegance.";
+    assert_eq!(quality_paragraphs[1], CHALLENGE);
+    assert_eq!(quality_paragraphs[3], CUSTOMER_ACCEPTANCE);
     let member_guidance =
         |specialization: &str| format!("{TEAM_ROLE_PROMPT_MEMBER}\n\n{specialization}");
     let no_role_guidance = |prompt: &str| {
@@ -748,6 +750,10 @@ fn team_role_guidance_tracks_confirmed_membership_through_compaction() {
             rendered.matches(CUSTOMER_ACCEPTANCE).count(),
             usize::from(role == TeamRole::Quality),
             "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches(CHALLENGE).count(),
+            usize::from(role == TeamRole::Quality)
         );
         for other in TeamRole::LIST.into_iter().filter(|o| *o != role) {
             assert!(!rendered.contains(other.prompt()), "{rendered}");
