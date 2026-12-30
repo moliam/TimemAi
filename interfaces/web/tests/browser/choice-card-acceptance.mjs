@@ -296,19 +296,26 @@ async function main() {
     host.send({ type: "choice_updated", choice: choice({ id: "choice-2", turn_id: TURN_FINAL, placement: "final", state: "timed_out" }) });
     await waitFor(async () => !(await browser.evaluate(cardState.replace(/choice-1/g, "choice-2"))), "timed-out follow-up removed from the finished turn");
 
+    const showPending = async (id) => {
+      host.send({ type: "choice_updated", choice: choice({ id }) });
+      await waitFor(() => browser.evaluate(cardState.replace(/choice-1/g, id)), `pending ${id}`);
+    };
     // The same outcome is still readable when its asking turn is working.
+    await showPending("choice-timeout");
     host.send({ type: "choice_updated", choice: choice({ id: "choice-timeout", state: "timed_out" }) });
     const timedOutState = cardState.replace(/choice-1/g, "choice-timeout");
     state = await waitFor(async () => { const current = await browser.evaluate(timedOutState); return current?.result && current; }, "timed-out result in the working turn");
     assert(state.turnId === TURN_WORK && /已超时/.test(state.result) && !state.confirm, `timed-out copy is read-only: ${JSON.stringify(state)}`);
 
     // 5. A cancelled question shows its state without ever offering controls.
+    await showPending("choice-3");
     host.send({ type: "choice_updated", choice: choice({ id: "choice-3", turn_id: TURN_WORK, state: "cancelled" }) });
     state = await waitFor(async () => { const current = await browser.evaluate(cardState.replace(/choice-1/g, "choice-3")); return current?.result && current; }, "cancelled card");
     assert(/已取消/.test(state.result) && !state.confirm, `cancelled card is read-only: ${JSON.stringify(state)}`);
 
     // A pick the Host could not deliver must not read as an answer the Agent
     // received: the card stays read-only but names the pick and the failure.
+    await showPending("choice-undelivered");
     host.send({ type: "choice_updated", choice: choice({ id: "choice-undelivered", turn_id: TURN_WORK, state: "cancelled", answer: { option_index: 0 } }) });
     state = await waitFor(async () => { const current = await browser.evaluate(cardState.replace(/choice-1/g, "choice-undelivered")); return current.result && current; }, "undelivered pick card");
     assert(/未能送达/.test(state.result) && state.result.includes("先写测试") && !state.confirm, `undelivered pick is explicit: ${JSON.stringify(state)}`);
@@ -481,9 +488,10 @@ async function main() {
     await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "false"); localStorage.setItem("timem-web-stream-archive-v1", "true");`);
     const bare = choice({ id: "choice-bare", turn_id: TURN_WORK, question: "折叠后还在吗？" });
     const bareSnapshot = makeSnapshot([bare]);
-    bareSnapshot.choices[0] = { ...bare, state: "answered", answer: { option_index: 0 } };
     host.setSnapshot(bareSnapshot);
     await browser.call("Page.reload");
+    await waitFor(() => browser.evaluate(cardState.replace(/choice-1/g, bare.id)), "bare question pending");
+    host.send({ type: "choice_updated", choice: { ...bare, state: "answered", answer: { option_index: 0 } } });
     const bareView = `(() => {
       const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]');
       const rc = turn?.querySelector('[data-choice-receipt]');
@@ -495,6 +503,13 @@ async function main() {
     await browser.evaluate(`document.querySelector('article[data-turn-id="${TURN_WORK}"] .work-collapse-toggle').click()`);
     const folded = await waitFor(async () => { const v = await browser.evaluate(bareView); return v.collapsed && v; }, "frame collapsed by the user");
     assert(folded.receipts === 1 && !folded.inPanel && folded.inViewport, `a collapsed frame does not swallow the bare receipt: ${JSON.stringify(folded)}`);
+    // A fresh Hello overrides even a still-mounted live receipt with identical
+    // turn and card IDs. A new pending question proves that baseline arrived.
+    const reconnect = choice({ id: "choice-reconnected" });
+    host.setSnapshot(makeSnapshot([{ ...bare, state: "answered", answer: { option_index: 0 } }, reconnect]));
+    host.disconnect();
+    await waitFor(() => browser.evaluate(cardState.replace(/choice-1/g, reconnect.id)), "same working Turn reconnect");
+    assert((await browser.evaluate(bareView)).receipts === 0, "no bare outcome after working Hello");
     console.log("PASS choice-card acceptance: working answered/timed-out/cancelled receipts without a header (also when the frame is collapsed); final pending/custom confirmation; no settled receipts after no-answer finish, reconnect or reload; stream mode: post-end task reply is one receipt in the bubble (cross-Turn card followed, one locked delete), non-stream expanded panel: bubble receipt + verbatim echo; 390px zh/en");
   } finally {
     await browser.close();

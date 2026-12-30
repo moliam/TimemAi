@@ -1,7 +1,7 @@
-import { createContext, useEffect, useId, useRef, useState } from "react";
+import { createContext, useEffect, useId, useContext, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Circle, Clock, LoaderCircle, Trash2 } from "lucide-react";
 import { useT } from "./i18n";
-import type { Choice, WebTurnUserEntry } from "./protocol";
+import type { Choice, WebTurn, WebTurnUserEntry } from "./protocol";
 import { sessionTurnKey } from "./view_model";
 import "./choice_card.css";
 
@@ -48,6 +48,40 @@ export function choiceSettledForEntry(
   const choice = (choicesByTurn.get(sessionTurnKey(sessionId, ref.turnId)) ?? [])
     .find((candidate) => candidate.id === ref.cardId);
   return choice && choice.state !== "pending" ? choice : null;
+}
+
+export const ChoiceBaselineContext = createContext(0);
+
+// A bare settled card has no chronological position. Only bridge a live
+// pending → settled transition until the reply or subsequent work arrives.
+// Keep IDs, not outcomes, and never seed feedback from a Hello or remount.
+export function useLiveChoiceFeedback(turn: WebTurn, choices: readonly Choice[]) {
+  const baseline = useContext(ChoiceBaselineContext);
+  const event = turn.events.at(-1);
+  const entry = turn.user_entries.at(-1);
+  // The counts alone stop advancing when either retention window slides.
+  const tail = choices.length ? JSON.stringify([choices[0].session_id, turn.turn_id, turn.events.length, event?.event_id, event?.timeline_seq,
+    turn.user_entries.length, entry?.timeline_seq, entry?.command_id, entry?.created_at_ms,
+    turn.preview?.timeline_seq, turn.preview?.attempt, turn.preview?.revision, turn.preview?.response?.revision]) : "";
+  const previous = useRef({ baseline, choices, tail });
+  const [ids, setIds] = useState<string[]>([]);
+  useLayoutEffect(() => {
+    const before = previous.current;
+    previous.current = { baseline, choices, tail };
+    if (!choices.length && !ids.length) return;
+    const next: string[] = [];
+    if (turn.state === "working" && before.baseline === baseline && before.tail === tail) {
+      const eligible = new Set(ids);
+      for (const card of before.choices) if (card.state === "pending") eligible.add(card.id);
+      for (const item of turn.user_entries) {
+        const ref = choiceCommandRef(item);
+        if (ref?.turnId === turn.turn_id) eligible.delete(ref.cardId);
+      }
+      for (const card of choices) if (card.state !== "pending" && eligible.has(card.id)) next.push(card.id);
+    }
+    if (next.length !== ids.length || next.some((id, i) => id !== ids[i])) setIds(next);
+  }, [baseline, choices, tail, turn.state, turn.turn_id, turn.user_entries, ids]);
+  return turn.state === "working" ? choices.filter(card => card.state !== "pending" && ids.includes(card.id)) : [];
 }
 
 // The user's pick is a command; the card stays pending until the Host publishes the

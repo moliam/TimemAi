@@ -9,7 +9,7 @@ import { GlobeCheck } from "./globe_check_icon";
 import { externalInputMark, type ExternalInputMark } from "./view_model";
 import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
-import { ChoiceCard, ChoiceReceiptContext, ChoiceReplyReceipt, choiceCommandRef, choiceSettledForEntry, type ChoiceReply } from "./choice_card";
+import { ChoiceCard, ChoiceReceiptContext, ChoiceReplyReceipt, choiceCommandRef, choiceSettledForEntry, useLiveChoiceFeedback, ChoiceBaselineContext, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon, WaitEventIcon, WaitEventInvocation, waitDisclosureLabel } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
@@ -1073,7 +1073,7 @@ function TimemApp() {
   const memorySettingsOpenRef = useRef(false);
   memorySettingsOpenRef.current =
     showAppearance && settingsSection === "memory";
-  const [skillBaseline, setSkillBaseline] = useState(0);
+  const [commandBaseline, setCommandBaseline] = useState(0);
   const systemPromptReply = useRef(new Map<string, (reply: PromptReply) => boolean>());
   const skillListener = useRef<SkillListener | null>(null);
   const defaultSkillListener = useRef<SkillListener | null>(null);
@@ -2241,7 +2241,7 @@ function TimemApp() {
   );
 
   const clearAllPendingCommands = useCallback(() => {
-    setSkillBaseline(value => value + 1);
+    setCommandBaseline(value => value + 1);
     interruptEndpointShare();
     creatingSessionRef.current = false;
     cancellingSessionIds.current.clear();
@@ -5868,6 +5868,7 @@ function TimemApp() {
     [startTurnHistoryChain, restoring],
   );
   return (
+    <ChoiceBaselineContext value={commandBaseline}>
     <TurnHistoryRequestContext.Provider value={requestTurnHistory}>
     <AssistantRuntimeProvider runtime={runtime}>
       <div
@@ -6503,7 +6504,7 @@ function TimemApp() {
               )}
               {server?.supports_session_system_prompt && activeSession && (
                 <SessionSystemPromptButton
-                  key={`${skillBaseline}:${activeSession.session_id}:${connected}`}
+                  key={`${commandBaseline}:${activeSession.session_id}:${connected}`}
                   sessionId={activeSession.session_id}
                   sessionName={activeSession.display_name}
                   team={(() => {
@@ -6527,7 +6528,7 @@ function TimemApp() {
                 />
               )}
               <SkillButton
-                key={`${skillBaseline}:${sessionWorkLocked}:${activeSessionKey}:${activeSession?.current_dir}`}
+                key={`${commandBaseline}:${sessionWorkLocked}:${activeSessionKey}:${activeSession?.current_dir}`}
                 sessionId={sessionWorkLocked ? "" : activeSessionKey}
                 supportsReload={server?.supports_skill_reload === true}
                 supportsCount={server?.supports_skill_count === true}
@@ -6667,7 +6668,7 @@ function TimemApp() {
                   default_enabled: defaultEnabled,
                 })) removePendingKey(pendingMcpKeysRef, setPendingMcpKeys, key);
               }}
-              skillBaseline={skillBaseline}
+              skillBaseline={commandBaseline}
               defaultSkillListener={defaultSkillListener}
               sendSkillCommand={sendSkillCommand}
               panelRef={appearancePanelRef}
@@ -7618,6 +7619,7 @@ function TimemApp() {
       </div>
     </AssistantRuntimeProvider>
     </TurnHistoryRequestContext.Provider>
+    </ChoiceBaselineContext>
   );
 }
 
@@ -15549,20 +15551,8 @@ const TurnInteraction = memo(function TurnInteraction({
     0,
   );
   const projectedChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
-  // Only pending follow-ups belong to the card slots. A settled question is
-  // receipted by the user entry that carries its `command_id` (see
-  // `choiceSettledForEntry`): in the bubble at the entry's own position, in
-  // every Turn state. When the projection carries no such entry (older
-  // history), the outcome keeps one line in this Turn while the Host still
-  // projects it as working — cancelling layout included, as before — and
-  // nothing is shown once the Turn has ended.
   const turnChoices = projectedChoices.filter((choice) => choice.state === "pending");
-  const settledChoiceIdsWithEntry = new Set(
-    turn.user_entries.map((entry) => choiceSettledForEntry(entry, choicesByTurn, sessionId)?.id),
-  );
-  const unreceiptedSettledChoices = turn.state === "working"
-    ? projectedChoices.filter((choice) => choice.state !== "pending" && !settledChoiceIdsWithEntry.has(choice.id))
-    : [];
+  const liveFeedback = useLiveChoiceFeedback(turn, projectedChoices);
   const hasVisibleProcess =
     scrollItems.some((item) => item.activity !== null) || decisions.length > 0 || turnChoices.length > 0;
   const runningStreamTools = useMemo(() => streamRetention
@@ -15743,11 +15733,8 @@ const TurnInteraction = memo(function TurnInteraction({
           />
         ))
       : [];
-  // A settled question whose entry the projection no longer carries (older
-  // history) still needs visible feedback where the question was asked: one
-  // line without a frame or header, outside the work stream, never after the end.
-  const unreceiptedReceipts = unreceiptedSettledChoices.map((choice) => (
-    <ChoiceReplyReceipt key={`unreceipted-${choice.id}`} choice={choice} />
+  const feedbackReceipts = liveFeedback.map((choice) => (
+    <ChoiceReplyReceipt key={`feedback-${choice.id}`} choice={choice} />
   ));
   const decisionCards = (cardsDocked ? EMPTY_DECISIONS : decisions)
     .filter((item) => item.event.topic.name !== SVG_REVIEW)
@@ -15765,7 +15752,7 @@ const TurnInteraction = memo(function TurnInteraction({
   // Anything that needs the user's answer keeps the work frame open, whether it is a
   // runtime request or an Agent question; collapsed frames render them outside.
   const pendingCards = [...decisionCards, ...choiceCards("working")];
-  // A settled question without its reply entry keeps visible feedback without
+  // A newly settled question briefly shows feedback without
   // a header: inside the work frame when the frame's stream panel renders
   // (archive layout), otherwise once after the live answer area (stream
   // layout, where the frame is archived; also when the user collapsed the
@@ -15773,8 +15760,8 @@ const TurnInteraction = memo(function TurnInteraction({
   // mutually exclusive, never two copies, and neither renders once the Turn
   // has ended.
   const workFrameShown = showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0);
-  const settledReceiptsInFrame = workFrameShown && workStreamVisible ? unreceiptedReceipts : [];
-  const settledReceiptsOutsideFrame = settledReceiptsInFrame.length > 0 ? [] : unreceiptedReceipts;
+  const settledReceiptsInFrame = workFrameShown && workStreamVisible ? feedbackReceipts : [];
+  const settledReceiptsOutsideFrame = settledReceiptsInFrame.length > 0 ? [] : feedbackReceipts;
   // A recorded reply renders exactly once, under one owner. The work-stream
   // echo owns it only when that very entry has a retained echo and the stream
   // layout is live (chronological, beside the answer the thread follows);

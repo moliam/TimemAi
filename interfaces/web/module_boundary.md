@@ -602,14 +602,12 @@ It must not contain:
   and a Turn rerenders when a referenced card changes or is evicted, even
   when that card belongs to another Turn (`areTurnInteractionPropsEqual`
   compares the resolved receipt of every entry that carries a `choice:`
-  command id). A settled
-  card with no entry shows one bare receipt without header while the Host
-  projects the Turn as working — inside the work frame only while its stream
-  panel is expanded (a user-collapsed frame's folded panel carries pending
-  cards only), otherwise once after the live answer area where the thread
-  stays pinned; never as a trailing summary once the Turn has ended (also
-  after reconnect or reload), and cancelling layout alone does not suppress
-  it. Pending questions are unaffected: while the Turn works the dock owns
+  command id). A bare settled question has no timeline position. Only a
+  pending-to-settled transition witnessed in the same mounted working Turn
+  shows temporary feedback (inside the expanded work panel, otherwise after
+  the live answer). Fold and cancellation layout alone do not remove it.
+  Later activity, a matching reply, a new connection baseline or Turn end
+  retires it. Never recreate it from a snapshot, replay or reply eviction. Pending questions are unaffected: while the Turn works the dock owns
   them, after the answer they stay actionable in their usual position.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.

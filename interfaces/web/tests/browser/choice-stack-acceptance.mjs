@@ -355,6 +355,12 @@ console.log("STEP ⑤b recorded reply in a long live stream");
     //    in the viewport next to the live action (the work-stream echo at its chronological
     //    place), not only in the bubble at the top of the Turn, thousands of pixels up.
     const longTurn = makeSnapshot([]).sessions[0].turns.find((candidate) => candidate.turn_id === TURN_WORK);
+    const advance = progressEvent(3000);
+    advance.created_at_ms = now + 200;
+    host.send({ type: "turn_updated", session_id: SESSION, turn: { ...longTurn, events: [...longTurn.events, advance] } });
+    await waitFor(() => browser.evaluate(`document.body.innerText.includes('进度 3000：')`), "new activity without reply entry");
+    assert(!(await browser.evaluate(state)).rows.length, "later activity alone clears unanchored feedback");
+    longTurn.events.push(advance);
     //    (The waiting `choice-3` is answered from the dock's queue; the open `choice-2`
     //    stays open so the following decision step still sees the same stack.)
     const recordedText = "第 3 个问题：要用哪个目录？\n用户选择了第 1 项：选项甲3";
@@ -383,13 +389,55 @@ console.log("STEP ⑤b recorded reply in a long live stream");
         };
       })()`);
       return v.target && v.inViewport && /已选：选项甲3|You chose: 选项甲3/.test(v.outcome ?? "") && v; }, "recorded reply receipt in the live stream, in view");
-    assert(recorded.receipts === 2 && recorded.inEcho && !recorded.inBubble && /已选：选项甲3|You chose: 选项甲3/.test(recorded.outcome ?? "") && !recorded.verbatimInBubble, `one receipt at the stream echo, none in the bubble: ${JSON.stringify(recorded)}`);
+    assert(recorded.receipts === 1 && recorded.inEcho && !recorded.inBubble && /已选：选项甲3|You chose: 选项甲3/.test(recorded.outcome ?? "") && !recorded.verbatimInBubble, `one receipt at the stream echo, none in the bubble: ${JSON.stringify(recorded)}`);
     assert(recorded.bubbleTop !== null && recorded.bubbleTop < 0, `discriminating geometry: the bubble (top ${recorded.bubbleTop}) is off-screen while the receipt is in view`);
     { const echo = await browser.evaluate(`(() => { const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]'); const row = document.querySelector('.turn-stream-tools .turn-work-item.user-supplement:has([data-choice-receipt][data-choice-id="choice-3"])'); const button = row?.querySelector('.user-message-delete'); const bubbleEntries = [...turn.querySelectorAll('.turn-user-frame .turn-user-entry')]; return { rows: document.querySelectorAll('.turn-stream-tools .turn-work-item.user-supplement').length, deleteButton: !!button, deleteDisabled: button?.disabled ?? null, anchors: turn.querySelectorAll('[data-user-message-anchor]').length, bubbleEntries: bubbleEntries.length, emptyBubbleEntries: bubbleEntries.filter((node) => node.textContent.trim() === "").length, bubbleDeleteButtons: turn.querySelectorAll('.turn-user-frame .user-message-delete').length, allDeleteButtons: turn.querySelectorAll('.user-message-delete').length }; })()`); assert(echo.rows === 1 && echo.deleteButton && echo.deleteDisabled === true && echo.anchors === 1, `one echo row with the receipt, its delete locked while the Turn works, one history anchor: ${JSON.stringify(echo)}`);
       // The bubble keeps only the task entry: no empty wrapper, no second delete control for the reply.
       assert(echo.bubbleEntries === 1 && echo.emptyBubbleEntries === 0 && echo.bubbleDeleteButtons === 1 && echo.allDeleteButtons === 2, `bubble shows only the task; exactly one delete per rendered user text: ${JSON.stringify(echo)}`); }
-    // Restore the stack the following steps expect: choice-3 waits again (its recorded
-    // entry then shows verbatim, as an entry whose card is not settled always does).
+    // Later work still belongs to the active Turn. A recorded reply stays at its
+    // own sequence; neither an old bare outcome nor an evicted reply is a footer.
+    const settled = [choiceN(1, { state: "answered", answer: { option_index: 1 } }), choiceN(2),
+      choiceN(3, { state: "answered", answer: { option_index: 0 } })];
+    const waitEvent = { ...toolEvent(3100), created_at_ms: now + 600, timeline_seq: 3100 };
+    waitEvent.payload.payload = { action: "wait_event", action_id: "wait-3100", status: "completed",
+      input: { expect_event: "等待下一步", timeout_secs: 60 } };
+    const reply = { kind: "supplement", text: recordedText, created_at_ms: now + 500,
+      command_id: `choice:${TURN_WORK}:choice-3`, timeline_seq: 3099 };
+    const later = { ...longTurn, user_entries: [...longTurn.user_entries, reply], events: [...longTurn.events, waitEvent] };
+    const update = () => host.send({ type: "turn_updated", session_id: SESSION, turn: later });
+    update();
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.wait-event-tool-icon')`), "later wait in the live Turn");
+    const position = await browser.evaluate(`(() => {
+      const receipts = [...document.querySelectorAll('[data-choice-receipt]')];
+      const wait = document.querySelector('.wait-event-tool-icon');
+      return receipts.map(row => [row.dataset.choiceId, !!(row.compareDocumentPosition(wait) & Node.DOCUMENT_POSITION_FOLLOWING)]);
+    })()`);
+    assert(JSON.stringify(position) === JSON.stringify([["choice-3", true]]), `only the recorded reply precedes wait_event: ${JSON.stringify(position)}`);
+    // Fill the 200-entry Host window, then slide one slot past the recorded reply.
+    const newer = Array.from({ length: 200 }, (_, i) => ({ kind: "supplement", text: `window-${i}`,
+      created_at_ms: now + 700 + i, timeline_seq: 3101 + i }));
+    later.user_entries = [reply, ...newer.slice(0, 199)];
+    update();
+    await waitFor(() => browser.evaluate(`document.body.innerText.includes('window-198')`), "full reply window");
+    assert((await browser.evaluate(state)).rows.length === 1, "recorded receipt retained at window boundary");
+    later.user_entries = newer;
+    update();
+    await waitFor(() => browser.evaluate(`document.body.innerText.includes('window-199')`), "reply evicted");
+    assert(!(await browser.evaluate(state)).rows.length, "evicted reply cannot become a trailing receipt");
+    const replay = makeSnapshot(settled);
+    replay.sessions[0].turns[1] = later;
+    host.setSnapshot(replay);
+    await host.reload(browser, `document.body.innerText.includes('window-199')`);
+    host.send({ type: "choice_updated", choice: settled[2] });
+    for (const n of [3301, 3302]) {
+      later.events.push({ ...progressEvent(n), created_at_ms: now + n, timeline_seq: n });
+      update();
+      await waitFor(() => browser.evaluate(`document.body.innerText.includes('进度 ${n}：')`), `later progress ${n}`);
+      const view = await browser.evaluate(state);
+      assert(!view.rows.length && view.openIds[0] === "choice-2", "no recap on replay; pending question stays actionable");
+    }
+    console.log("PASS active Choice: wait_event, 200-entry eviction, reload, replay and later work");
+    // Restore the stack the following steps expect: choice-3 waits again.
     host.send({ type: "choice_updated", choice: choiceN(3, { state: "pending" }) });
     await waitFor(async () => { const v = await browser.evaluate(state); return /2 \/ 3/.test(v.headText) && v.queue.length === 1 && v; }, "choice-3 waiting again");
 console.log("STEP ⑥ decision");
