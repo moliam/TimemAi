@@ -27,6 +27,7 @@ pub struct BrowserRouteHandlers<S> {
     pub file_preview: MethodRouter<S>,
     pub debug_reset_statistics: MethodRouter<S>,
     pub debug_stats_version: MethodRouter<S>,
+    pub codex_guide: MethodRouter<S>,
     pub upgrade_status: MethodRouter<S>,
     pub upgrade_check: MethodRouter<S>,
     pub upgrade_apply: MethodRouter<S>,
@@ -75,6 +76,10 @@ where
         .route("/api/file-preview/:ticket", handlers.file_preview)
         .route("/api/debug/reset", handlers.debug_reset_statistics)
         .route("/api/debug/stats-version", handlers.debug_stats_version)
+        .route(
+            "/api/codex-guide",
+            handlers.codex_guide.layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/api/upgrade/status", handlers.upgrade_status)
         .route("/api/upgrade/check", handlers.upgrade_check)
         .route("/api/upgrade/apply", handlers.upgrade_apply)
@@ -167,6 +172,7 @@ mod tests {
             file_preview: get(|| async { "file_preview" }),
             debug_reset_statistics: post(|| async { "debug_reset_statistics" }),
             debug_stats_version: get(|| async { "debug_stats_version" }),
+            codex_guide: post(|_: Bytes| async { "codex_guide" }),
             upgrade_status: get(|| async { "upgrade_status" }),
             upgrade_check: post(|| async { "upgrade_check" }),
             upgrade_apply: post(|| async { "upgrade_apply" }),
@@ -234,6 +240,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/codex-guide")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/codex-guide")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await, "codex_guide");
 
         // Preview tickets are GET-only; issuing a ticket is POST-only.
         let response = router

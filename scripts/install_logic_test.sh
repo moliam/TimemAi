@@ -100,7 +100,7 @@ fi
   install_proxy_guide
   cmp "$guide" "$ROOT_DIR/resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
   prompt="$(print_install_success)"
-  [[ "$prompt" == *"$(cd "$(dirname "$guide")" && pwd -P)/local-proxy-workflow.md"* ]]
+  grep -Fxq "请按「$(cd "$(dirname "$guide")" && pwd -P)/local-proxy-workflow.md」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。" <<< "$prompt"
   touch "$(dirname "$guide")/custom.md"
   bash "$ROOT_DIR/uninstall.sh" >/dev/null
   [[ ! -e "$guide" && -e "$(dirname "$guide")/custom.md" ]]

@@ -98,8 +98,8 @@ fi
 
 cp "$ROOT_DIR/install.sh" "$test_root/install.sh"
 for mode in file pipe; do
-  install_dir="$test_root/install-$mode/bin"
-  resource_dir="$test_root/install-$mode/share/timem/proxy resources"
+  install_dir="$test_root/install-$mode/程序 bin"
+  resource_dir="$test_root/install-$mode/share/timem/代理 resources"
   output="$test_root/output-$mode.txt"
   if [ "$mode" = file ]; then
     PATH="$test_root/fake-bin:$PATH" \
@@ -126,9 +126,10 @@ for mode in file pipe; do
   cmp "$fixture/resources/capabilities/$guide_rel" "$resource_dir/$guide_rel"
   [ ! -x "$resource_dir/$guide_rel" ]
   guide_path="$(cd "$(dirname "$resource_dir/$guide_rel")" && pwd -P)/local-proxy-workflow.md"
-  grep -Fq "「$guide_path」" "$output"
+  grep -Fxq "请按「$guide_path」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。" "$output"
   grep -Fq 'Version:   v9.8.7' "$output"
   grep -Fq 'Run Timem:  timem' "$output"
+  grep -Fxq "$(printf 'Without PATH: %q' "$install_dir/timem")" "$output"
   grep -Fq 'Update:    rerun the same one-line install command' "$output"
   if grep -Fq 'Update later from this git clone' "$output" || grep -Fq "$fixture" "$output"; then
     echo 'online success output leaked stale checkout guidance or temporary paths' >&2

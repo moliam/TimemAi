@@ -1,3 +1,5 @@
+mod codex_guide;
+pub use codex_guide::print as print_codex_guide;
 mod debug_session;
 mod feishu_cli;
 pub use feishu_cli::run as run_feishu;
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
+    CodexGuide,
     Web(Vec<String>),
     Shell(Vec<String>),
     Attach(Vec<String>),
@@ -28,6 +31,13 @@ pub enum LaunchMode {
 
 pub fn dispatch_mode(args: Vec<String>) -> Result<LaunchMode, String> {
     match args.first().map(String::as_str) {
+        Some("--codex-guide") => {
+            return if args.len() == 1 {
+                Ok(LaunchMode::CodexGuide)
+            } else {
+                Err("unexpected_argument:--codex-guide".into())
+            };
+        }
         Some("attach") => return Ok(LaunchMode::Attach(args.into_iter().skip(1).collect())),
         Some("feishu") => return Ok(LaunchMode::Feishu(args.into_iter().skip(1).collect())),
         Some("self") => return Ok(LaunchMode::TimemAboutme(args.into_iter().skip(1).collect())),

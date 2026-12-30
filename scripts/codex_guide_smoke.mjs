@@ -1,0 +1,151 @@
+// Source-free binary smoke. Run in a loopback-only namespace on Linux.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+assert(process.argv[2], 'usage: node scripts/codex_guide_smoke.mjs <timem-binary>');
+const binary = resolve(process.argv[2]);
+const root = mkdtempSync(join(realpathSync(tmpdir()), 'timem-guide-'));
+const cwd = join(root, '离线 路径');
+const home = join(cwd, 'fresh home');
+mkdirSync(home, { recursive: true });
+const env = { HOME: home, USERPROFILE: home, TMPDIR: root, PATH: '', LANG: 'C.UTF-8' };
+const port = 18701;
+const base = `http://127.0.0.1:${port}`;
+const guideName = 'timem-codex-guide.md';
+const endpointName = 'model_endpoints.json';
+const hint = (path) => `请按「${path}」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。`;
+
+async function runHost(mem, inspect, fails = false) {
+  const args = ['--no-open', '--port', String(port), ...(mem ? ['--space', mem] : [])];
+  const child = spawn(binary, args, { cwd, env });
+  const closed = new Promise((done, reject) => { child.on('error', reject); child.on('close', done); });
+  let stdout = '', stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (s) => { stdout += s; });
+  child.stderr.setEncoding('utf8').on('data', (s) => { stderr += s; });
+  try {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && child.exitCode === null && !stdout.includes('Timem Web is ready at')) await delay(30);
+    if (fails) {
+      assert.notEqual(child.exitCode, null, stdout);
+      assert.notEqual(child.exitCode, 0, stderr);
+      await closed;
+    } else assert(stdout.includes('Timem Web is ready at'), stderr || stdout);
+    await inspect(stdout, stderr);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    const kill = setTimeout(() => child.kill('SIGKILL'), 4000);
+    try { await closed; } finally { clearTimeout(kill); }
+  }
+}
+
+const endpoint = { id: 'local-keyless', name: 'Local keyless', model: 'fixture', api_protocol: 'openai-compatible', response_protocol: 'json', base_url: 'http://127.0.0.1:1/v1', api_key: '' };
+const noHint = (stdout, stderr) => {
+  assert(!`${stdout}${stderr}`.includes('里的指引，帮我'));
+  assert(!stderr.includes('[codex_guide_unavailable]'));
+};
+const prepare = (space, origin = base) => fetch(`${base}/api/codex-guide`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) },
+  body: JSON.stringify({ space_dir: space }), signal: AbortSignal.timeout(5000),
+});
+
+try {
+  const guideSource = readFileSync(new URL('../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md', import.meta.url), 'utf8');
+  const embedded = execFileSync(binary, ['--codex-guide'], { cwd, env, encoding: 'utf8', timeout: 5000 });
+  assert.equal(embedded, `请按下面的指南，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。\n\n${guideSource}`);
+  assert.match(execFileSync(binary, ['--help'], { cwd, env, encoding: 'utf8', timeout: 5000 }), /--codex-guide/);
+  assert.throws(() => execFileSync(binary, ['--codex-guide', '--space', join(cwd, 'no write')], { cwd, env, stdio: 'pipe', timeout: 5000 }), (error) => typeof error.status === 'number' && error.status !== 0);
+  assert.deepEqual(statSync(home).isDirectory(), true);
+  assert.equal(existsSync(join(home, '.timem')), false);
+  assert.equal(existsSync(join(cwd, 'no write')), false);
+
+  await runHost(null, async (out, err) => {
+    const res = await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) });
+    const { server: { mem } } = await res.json();
+    const path = join(mem.memory_dir, guideName);
+    assert(err.includes(hint(path)), err);
+    assert(!out.includes(hint(path)));
+    assert.equal(readFileSync(path, 'utf8'), guideSource);
+  });
+  const mem = join(cwd, '现有 MEM');
+  mkdirSync(mem);
+  const path = join(mem, guideName);
+  const store = join(mem, endpointName);
+  const orphan = join(mem, '.timem-codex-guide.stage-0');
+  writeFileSync(orphan, 'interrupted');
+  writeFileSync(store, '[]');
+  await runHost(mem, (out, err) => {
+    assert.equal(err.split(hint(path)).length, 2, err);
+    assert(!out.includes(hint(path)));
+    assert.equal(readFileSync(path, 'utf8'), guideSource);
+    assert.equal(readFileSync(orphan, 'utf8'), 'interrupted');
+  });
+  const file = statSync(path, { bigint: true });
+  await runHost(mem, (_, err) => {
+    assert.equal(err.split(hint(path)).length, 2, err);
+    const unchanged = statSync(path, { bigint: true });
+    assert.equal(unchanged.ino, file.ino);
+    assert.equal(unchanged.mtimeNs, file.mtimeNs);
+  });
+  unlinkSync(path);
+  writeFileSync(store, JSON.stringify([{ ...endpoint, base_url: 'not a URL' }]));
+  await runHost(mem, (_, err) => assert(err.includes(hint(path)), err));
+  unlinkSync(path);
+  writeFileSync(store, JSON.stringify([endpoint]));
+  await runHost(mem, async (out, err) => {
+    noHint(out, err);
+    assert.equal(existsSync(path), false);
+    assert.equal((await prepare(mem, null)).status, 401);
+    assert.equal((await prepare(mem, 'http://unrelated.invalid')).status, 401);
+    // Loopback-only Host must reject non-loopback authority even when Origin matches.
+    const rebound = await new Promise((done, reject) => {
+      const req = request(`${base}/api/codex-guide`, { method: 'POST', headers: { Host: 'unrelated.invalid', Origin: 'http://unrelated.invalid', 'Content-Type': 'application/json' } }, (response) => { response.resume(); done(response.statusCode); });
+      req.setTimeout(5000, () => req.destroy(new Error('request timed out')));
+      req.on('error', reject).end(JSON.stringify({ space_dir: mem }));
+    });
+    assert.equal(rebound, 401);
+    assert.equal((await prepare(home)).status, 409);
+    assert.equal(existsSync(path), false);
+    writeFileSync(path, 'user content');
+    assert.equal((await prepare(mem)).status, 503);
+    assert.equal(readFileSync(path, 'utf8'), 'user content');
+    unlinkSync(path);
+    const response = await prepare(mem);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), { path });
+    assert.equal(readFileSync(path, 'utf8'), guideSource);
+  });
+  unlinkSync(path);
+  writeFileSync(store, '[]');
+  const outside = join(cwd, '保留.txt');
+  writeFileSync(outside, 'untouched');
+  symlinkSync(outside, path);
+  await runHost(mem, (_, err) => assert(err.includes('[codex_guide_unavailable]') && err.includes('--codex-guide'), err));
+  assert.equal(readFileSync(outside, 'utf8'), 'untouched');
+  unlinkSync(path);
+  mkdirSync(path);
+  await runHost(mem, (_, err) => assert(err.includes('[codex_guide_unavailable]'), err));
+  assert(statSync(path).isDirectory());
+  rmSync(path, { recursive: true });
+  writeFileSync(store, 'corrupt');
+  await runHost(mem, (out, err) => {
+    assert(err.includes('model_endpoint_corruption_quarantined'), err);
+    noHint(out, err);
+    assert.equal(existsSync(path), false);
+  });
+  unlinkSync(store);
+  symlinkSync(join(cwd, 'missing endpoint file'), store);
+  await runHost(mem, (out, err) => {
+    assert(err.includes('model_endpoint_store_read_failed'), err);
+    noHint(out, err);
+    assert.equal(existsSync(path), false);
+  }, true);
+  console.log('codex_guide_smoke: offline CLI, first launch, existing MEM, protected files, endpoint readiness and Host preparation OK');
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}

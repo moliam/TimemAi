@@ -1,6 +1,7 @@
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match timem::dispatch_mode(args) {
+        Ok(timem::LaunchMode::CodexGuide) => timem::print_codex_guide(),
         Ok(timem::LaunchMode::Diagram(args)) => {
             print_skill_result(agent_core::diagram_cli::run(&args))
         }

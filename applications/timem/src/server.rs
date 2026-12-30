@@ -799,8 +799,10 @@ fn load_model_endpoints_resilient(
     diagnostics: &mut Vec<MemDiagnostic>,
 ) -> Result<Vec<ModelEndpointConfig>, String> {
     let path = model_endpoints_path(memory_dir);
-    if !path.exists() {
-        return Ok(Vec::new());
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("model_endpoint_store_read_failed:{error}")),
+        Ok(_) => {}
     }
     let raw = std::fs::read_to_string(&path)
         .map_err(|error| format!("model_endpoint_store_read_failed:{error}"))?;
@@ -4146,6 +4148,17 @@ pub async fn run(
         template_settings.include_reasoning_in_context =
             initial_mem.settings.include_reasoning_in_context;
     }
+    let codex_guide_mem = (!restarted_by_upgrade
+        && initial_mem.unavailable.is_none()
+        && !initial_mem
+            .diagnostics
+            .iter()
+            .any(|item| item.kind == "model_endpoints")
+        && !initial_mem
+            .model_endpoints
+            .iter()
+            .any(endpoint_is_locally_usable))
+    .then(|| initial_mem.layout.memory_dir());
     let mem = Arc::new(Mutex::new(initial_mem));
     let diagnostic_root = if launch.debug {
         Some(Arc::new(TemporaryDebugRoot::create()?))
@@ -4309,6 +4322,9 @@ pub async fn run(
         } else {
             println!("[INFO] No local graphical session detected; browser auto-open skipped.");
         }
+    }
+    if let Some(memory_dir) = codex_guide_mem {
+        crate::codex_guide::print_startup_hint(&memory_dir);
     }
     println!(
         "The server is bound to {}. Stop with Ctrl+C. Timem Web is ready at",
@@ -5099,6 +5115,69 @@ async fn debug_stats_version(
     Json(json!({ "version": debug.stats_version() })).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareCodexGuide {
+    space_dir: String,
+}
+
+async fn prepare_codex_guide(
+    State((state, _)): State<(AppState, u16)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<PrepareCodexGuide>,
+) -> Response {
+    let response = if headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .is_none()
+        || (!state.public_access && !(peer.ip().is_loopback() && host_is_loopback(&headers)))
+        || !authorized_api_request(&state, None, &headers, peer)
+    {
+        StatusCode::UNAUTHORIZED.into_response()
+    } else {
+        let result = tokio::task::spawn_blocking(move || {
+            let _commit = state
+                .command_global_barrier
+                .try_write()
+                .map_err(|_| StatusCode::CONFLICT)?;
+            if state
+                .mem_switch_in_progress
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            mem_ownership_refusal(&state).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let mem = state
+                .mem
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if absolute_path(mem.layout.space_dir()).to_str() != Some(request.space_dir.as_str()) {
+                return Err(StatusCode::CONFLICT);
+            }
+            if mem.unavailable.is_some() {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            crate::codex_guide::prepare(&mem.layout.memory_dir()).map_err(|error| {
+                eprintln!("[codex_guide_unavailable] {error}");
+                StatusCode::SERVICE_UNAVAILABLE
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(path)) => {
+                Json(json!({"path": windows_verbatim_path_for_user_display(&path)})).into_response()
+            }
+            Ok(Err(status)) => status.into_response(),
+            Err(error) => {
+                eprintln!("[codex_guide_prepare_failed] {error}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
 async fn upgrade_status(
     State((state, _)): State<(AppState, u16)>,
     Query(auth): Query<AuthQuery>,
@@ -5438,6 +5517,7 @@ fn build_router(state: AppState, port: u16) -> Router {
             file_preview: get(file_preview::serve_file_preview),
             debug_reset_statistics: post(debug_reset_statistics),
             debug_stats_version: get(debug_stats_version),
+            codex_guide: post(prepare_codex_guide),
             upgrade_status: get(upgrade_status),
             upgrade_check: post(upgrade_check),
             upgrade_apply: post(upgrade_apply),
@@ -11521,7 +11601,7 @@ pub(crate) fn path_for_user_display(path: &std::path::Path) -> String {
 /// Converts canonical Windows drive and UNC paths out of the Win32 verbatim
 /// namespace for presentation. Other namespace paths remain untouched because
 /// removing their prefix could change their meaning.
-fn windows_verbatim_path_for_user_display(path: &str) -> String {
+pub(crate) fn windows_verbatim_path_for_user_display(path: &str) -> String {
     if let Some(unc_path) = path.strip_prefix(r"\\?\UNC\") {
         if !unc_path.is_empty() {
             return format!(r"\\{}", unc_path);
@@ -20205,6 +20285,21 @@ fn switch_session_bash_approval(
     persist_web_session(state, session_id)
 }
 
+// Share the local authoring validation; do not check a default binding,
+// require a key for a keyless service, or make any request to the provider.
+fn endpoint_is_locally_usable(endpoint: &ModelEndpointConfig) -> bool {
+    if !reqwest::Url::parse(&endpoint.base_url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::to_value(endpoint) else {
+        return false;
+    };
+    serde_json::from_value::<ModelEndpointInput>(value)
+        .is_ok_and(|input| normalize_model_endpoint_input(None, input).is_ok())
+}
+
 fn normalize_model_endpoint_input(
     existing: Option<&ModelEndpointConfig>,
     mut input: ModelEndpointInput,
@@ -28516,6 +28611,7 @@ pub(crate) fn print_version() {
 
 pub(crate) fn print_help() {
     println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n       timem feishu --help        bundled Feishu gateway\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
+    println!("Offline diagnostic: timem --codex-guide");
 }
 
 fn public_access_url(configured_host: Option<&str>, port: u16, token: &str) -> Option<String> {

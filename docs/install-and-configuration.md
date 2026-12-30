@@ -211,9 +211,15 @@ On Windows, exit Timem before updating because the executable may be locked.
 Release users do not need Node.js or a separate assistant-ui checkout. Node/pnpm
 are only needed for frontend development.
 
-### Codex proxy handoff after `./install.sh`
+### Codex proxy handoff
 
 Copy the printed instruction into Codex or another local Agent. It references the installed `skills/timem-aboutme/guides/local-proxy-workflow.md` under the Timem resources directory, not the checkout. The installer does not start a proxy. The guide asks about existing services, model access and network scope. It requires a saved endpoint in the selected Timem space, a basic-only share code, and a settings table with the protected proxy token file location. Uninstall removes the guide, not the proxy or credentials.
+
+A standalone binary needs no installed resource tree. Run it by absolute path if it is not on PATH. When Web starts normally with no locally usable endpoint in its loaded MEM, it prints a short request referring to `timem-codex-guide.md` in that MEM. No network or model probe is performed to decide whether to show the suggestion. An unreadable or quarantined endpoint store is not treated as an empty configuration.
+
+In Web model endpoint settings, open **我要搭建 codex接入点** to prepare that same file even when endpoints are configured. Copy only the short request; its path refers to the Timem Host, not the device running the browser. The Host never overwrites a differing file or follows a symlink at the guide path. If preparation fails, make the MEM writable or move the conflicting file aside if it is yours, then retry. `timem --codex-guide` is an offline terminal diagnostic; use the installed binary’s absolute path if necessary. Reading the guide does not start a proxy or send a model request.
+
+Packaged regression: run `node scripts/codex_guide_smoke.mjs <absolute-path-to-timem>` from the development tree against an isolated release binary, with a loopback-only network namespace on Linux. The executable itself runs outside the tree with an empty PATH and a fresh HOME.
 
 ### Session endpoint binding and editor
 

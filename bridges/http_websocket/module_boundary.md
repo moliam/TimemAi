@@ -18,6 +18,7 @@ UI layer or a second owner of Agent, Session, or Turn semantics.
   (a Start echoes the approved scope of one binding, which may name up to 200 groups); the Host owns the one-time offer
   and activation. Group discovery and the app probe keep their 4 KiB bound.
   `POST /api/external-access/:session_id/feishu/groups` places the 4 KiB metadata request only; the Host owns authentication, CLI discovery and audience validation.
+  `POST /api/codex-guide` places a bounded preparation request only; the Host owns authentication, workspace ownership and file publication.
   `/api/agent/v1` likewise places fixed routes and the submission body bound;
   authentication and Session admission are injected by the product host.
 - `src/transport.rs`: Axum WebSocket frame splitting, bounded JSON text decoding/encoding,
