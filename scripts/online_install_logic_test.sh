@@ -23,6 +23,9 @@ echo 'the release archive installer must not be executed' >&2
 exit 97
 INSTALL
 chmod +x "$fixture/install.sh"
+guide_rel=skills/timem-aboutme/guides/local-proxy-workflow.md
+mkdir -p "$fixture/resources/capabilities/$(dirname "$guide_rel")"
+cp "$ROOT_DIR/resources/capabilities/$guide_rel" "$fixture/resources/capabilities/$guide_rel"
 tar -czf "$test_root/release.tar.gz" -C "$test_root/fixture" custom-fork-v9.8.7
 
 cat > "$test_root/fake-curl" <<'CURL'
@@ -96,7 +99,7 @@ fi
 cp "$ROOT_DIR/install.sh" "$test_root/install.sh"
 for mode in file pipe; do
   install_dir="$test_root/install-$mode/bin"
-  resource_dir="$test_root/install-$mode/share/timem/resources"
+  resource_dir="$test_root/install-$mode/share/timem/proxy resources"
   output="$test_root/output-$mode.txt"
   if [ "$mode" = file ]; then
     PATH="$test_root/fake-bin:$PATH" \
@@ -120,6 +123,10 @@ for mode in file pipe; do
   [ -f "$resource_dir/reminder_tips.json" ]
   cmp "$fixture/resources/capabilities/skills/timem_diagram/SKILL.md" "$resource_dir/skills/timem_diagram/SKILL.md"
   [ ! -x "$resource_dir/skills/timem_diagram/SKILL.md" ]
+  cmp "$fixture/resources/capabilities/$guide_rel" "$resource_dir/$guide_rel"
+  [ ! -x "$resource_dir/$guide_rel" ]
+  guide_path="$(cd "$(dirname "$resource_dir/$guide_rel")" && pwd -P)/local-proxy-workflow.md"
+  grep -Fq "「$guide_path」" "$output"
   grep -Fq 'Version:   v9.8.7' "$output"
   grep -Fq 'Run Timem:  timem' "$output"
   grep -Fq 'Update:    rerun the same one-line install command' "$output"

@@ -371,7 +371,7 @@ print_install_success() {
   printf 'Shell mode: %stimem --shell%s\n' "$cyan" "$reset"
   local guide="$RESOURCE_DIR/skills/timem-aboutme/guides/local-proxy-workflow.md"
   if [ -r "$guide" ]; then
-    printf '复制给 Codex 或其他 Agent：请按「%s/local-proxy-workflow.md」搭建 Codex 代理，写入 Timem 接入点，并交付分享码、配置表及令牌文件位置。\n' "$(cd -- "$(dirname "$guide")" && pwd -P)"
+    printf '请按「%s/local-proxy-workflow.md」里的指南，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。\n' "$(cd -- "$(dirname "$guide")" && pwd -P)"
   fi
   if [ "${TIMEM_INSTALL_SOURCE_KIND:-checkout}" = "online" ]; then
     echo "Update:    rerun the same one-line install command"
