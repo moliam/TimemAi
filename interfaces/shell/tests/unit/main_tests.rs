@@ -731,13 +731,27 @@ fn config_menu_renders_effective_values_and_can_apply_updates() {
 
     // menuconfig-style menu: grouped rows, enumerated selects, highlighted row.
     let rows = settings_menu_rows(&config, work, include_reasoning);
-    assert_eq!(rows.len(), 8);
-    for section in ["MODEL", "RUNTIME", "CONTEXT"] {
+    let mut sections_by_key = BTreeMap::new();
+    for row in &rows {
+        let key = row.field.label();
         assert!(
-            rows.iter().any(|row| row.section == section),
-            "missing section {section}"
+            sections_by_key.insert(key, row.section).is_none(),
+            "duplicate menu key {key}"
         );
     }
+    assert_eq!(
+        sections_by_key,
+        BTreeMap::from([
+            ("TIMEM_MODEL", "MODEL"),
+            ("TIMEM_API_PROTOCOL", "MODEL"),
+            ("TIMEM_RESPONSE_PROTOCOL", "MODEL"),
+            ("TIMEM_BASE_URL", "MODEL"),
+            ("TIMEM_MAX_LLM_INPUT", "RUNTIME"),
+            ("TIMEM_MAX_LLM_OUTPUT", "RUNTIME"),
+            ("TIMEM_WORK_INSTRUCTIONS", "RUNTIME"),
+            ("TIMEM_INCLUDE_REASONING_IN_CONTEXT", "CONTEXT"),
+        ])
+    );
     let context_row = rows
         .iter()
         .find(|row| row.field == ConfigField::IncludeReasoningInContext)

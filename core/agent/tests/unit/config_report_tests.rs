@@ -39,45 +39,57 @@ fn config_report_is_ui_neutral_and_groups_effective_values() {
             "core config report must stay UI-neutral and avoid terminal marker {forbidden:?}"
         );
     }
-    assert!(matches!(
-        report.items[0],
-        RuntimeConfigReportItem::Section(RuntimeConfigSection::Model)
-    ));
-    assert!(matches!(
-        report.items[5],
-        RuntimeConfigReportItem::Section(RuntimeConfigSection::Runtime)
-    ));
-    assert!(matches!(
-        report.items[10],
-        RuntimeConfigReportItem::Section(RuntimeConfigSection::Data)
-    ));
-    assert!(report.items.iter().any(|item| matches!(
-        item,
-        RuntimeConfigReportItem::Row(row)
-            if row.key == "TIMEM_MAX_LLM_INPUT" && row.value == "100000"
-    )));
-    assert!(!report.items.iter().any(|item| matches!(
-        item,
-        RuntimeConfigReportItem::Row(row)
-            if row.key == "TIMEM_BASH_APPROVAL"
-    )));
-    assert!(report.items.iter().any(|item| matches!(
-        item,
-        RuntimeConfigReportItem::Row(row)
-            if row.key == "TIMEM_WORK_INSTRUCTIONS" && row.value == "silent"
-    )));
-    assert!(report.items.iter().any(|item| matches!(
-        item,
-        RuntimeConfigReportItem::Row(row)
-            if row.kind == RuntimeConfigRowKind::ResponseProtocol
-                && row.key == "TIMEM_RESPONSE_PROTOCOL"
-                && row.value == "json"
-    )));
-    assert!(report.items.iter().any(|item| matches!(
-        item,
-        RuntimeConfigReportItem::Row(row)
-            if row.kind == RuntimeConfigRowKind::BaseUrl && row.key == "TIMEM_BASE_URL"
-    )));
+    use RuntimeConfigRowKind as Kind;
+    use RuntimeConfigSection as Section;
+    let mut sections = Vec::new();
+    let mut rows = std::collections::BTreeMap::new();
+    for item in &report.items {
+        match item {
+            RuntimeConfigReportItem::Section(section) => {
+                assert!(!sections.contains(section), "duplicate section {section:?}");
+                sections.push(*section);
+            }
+            RuntimeConfigReportItem::Row(row) => {
+                let section = *sections.last().expect("row must belong to a section");
+                assert!(
+                    rows.insert(row.key.as_str(), (section, row)).is_none(),
+                    "duplicate report key {:?}",
+                    row.key
+                );
+            }
+        }
+    }
+    let actual = rows
+        .iter()
+        .map(|(&key, &(section, row))| (key, (section, row.kind)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        actual,
+        std::collections::BTreeMap::from([
+            ("TIMEM_MODEL", (Section::Model, Kind::Model)),
+            ("TIMEM_API_PROTOCOL", (Section::Model, Kind::ApiProtocol)),
+            (
+                "TIMEM_RESPONSE_PROTOCOL",
+                (Section::Model, Kind::ResponseProtocol)
+            ),
+            ("TIMEM_BASE_URL", (Section::Model, Kind::BaseUrl)),
+            ("TIMEM_MAX_LLM_INPUT", (Section::Runtime, Kind::MaxLlmInput)),
+            (
+                "TIMEM_MAX_LLM_OUTPUT",
+                (Section::Runtime, Kind::MaxLlmOutput)
+            ),
+            (
+                "TIMEM_WORK_INSTRUCTIONS",
+                (Section::Runtime, Kind::WorkInstructions)
+            ),
+            ("TIMEM_SPACE", (Section::Data, Kind::Space)),
+            ("local_audit", (Section::Data, Kind::ApiAudit)),
+            ("", (Section::Data, Kind::ActionAudit)),
+        ])
+    );
+    assert_eq!(rows["TIMEM_MAX_LLM_INPUT"].1.value, "100000");
+    assert_eq!(rows["TIMEM_WORK_INSTRUCTIONS"].1.value, "silent");
+    assert_eq!(rows["TIMEM_RESPONSE_PROTOCOL"].1.value, "json");
 }
 
 #[test]

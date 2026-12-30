@@ -106,24 +106,27 @@ fn config_menu_report_is_ui_neutral_command_data() {
             "core config menu report must stay UI-neutral and avoid terminal marker {forbidden:?}"
         );
     }
-    assert_eq!(report.items.len(), RUNTIME_CONFIG_FIELDS.len());
-    assert_eq!(report.items[0].field, RuntimeConfigField::Model);
-    assert_eq!(report.items[0].key, "TIMEM_MODEL");
-    assert_eq!(report.items[0].value, "qwen-plus");
-    assert!(!report
-        .items
+    let mut by_key = std::collections::BTreeMap::new();
+    for item in &report.items {
+        assert!(
+            by_key.insert(item.key, item).is_none(),
+            "duplicate menu key {}",
+            item.key
+        );
+    }
+    let actual = by_key
         .iter()
-        .any(|item| item.key == "TIMEM_BASH_APPROVAL"));
-    assert!(report.items.iter().any(|item| {
-        item.field == RuntimeConfigField::MaxInput
-            && item.key == "TIMEM_MAX_LLM_INPUT"
-            && item.value == "100000"
-    }));
-    assert!(report.items.iter().any(|item| {
-        item.field == RuntimeConfigField::WorkInstructions
-            && item.key == "TIMEM_WORK_INSTRUCTIONS"
-            && item.value == "off"
-    }));
+        .map(|(&key, item)| (key, item.field))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let expected = RUNTIME_CONFIG_FIELDS
+        .into_iter()
+        .map(|field| (field.label(), field))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(actual, expected);
+    assert!(!by_key.contains_key("TIMEM_BASH_APPROVAL"));
+    assert_eq!(by_key["TIMEM_MODEL"].value, "qwen-plus");
+    assert_eq!(by_key["TIMEM_MAX_LLM_INPUT"].value, "100000");
+    assert_eq!(by_key["TIMEM_WORK_INSTRUCTIONS"].value, "off");
 }
 
 #[test]
@@ -366,5 +369,4 @@ fn config_menu_report_exposes_the_include_reasoning_option() {
         .expect("include reasoning option in menu");
     assert_eq!(item.key, "TIMEM_INCLUDE_REASONING_IN_CONTEXT");
     assert_eq!(item.value, "on");
-    assert_eq!(report.items.len(), 9);
 }
