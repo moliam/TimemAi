@@ -14,7 +14,7 @@ description: 按用户要求修改当前Agent 自身的持久配置。根据命�
 | 用户要做的事 | 直接看 |
 |---|---|
 | 调当前 Agent 的推理等级、自动调档、上下文上限、最大轮数 | 「当前 Agent 运行参数（优先）」 |
-| 把当前 Agent 切到另一个接入点、看可选接入点 | `guides/endpoint-switching.md`（子文件，按需读） |
+| 把当前 Agent 切到另一个接入点、看可选接入点；或给另一个 Agent 切接入点 | `guides/endpoint-switching.md`（子文件，按需读） |
 | 新建、检查、修改模型接入点（含自定义 Chat Completions 映射） | `guides/endpoint-authoring.md`（子文件，按需读） |
 | 查询已启用的 Skill、MCP、定时器，或编辑定时器 | 「查询与定时器编辑」 |
 | 连接飞书机器人或其它外部请求 | `guides/feishu-connection.md`（子文件，按需读） |
@@ -27,13 +27,14 @@ description: 按用户要求修改当前Agent 自身的持久配置。根据命�
 | 目标 | 现状 | 方式 |
 |---|---|---|
 | 当前 Agent 运行参数 | Agent 可做 | 前台内置命令 `self get` / `self set`，按下节操作 |
-| 当前 Agent 用哪个接入点 | Agent 可做 | `self endpoint use`，步骤见 `guides/endpoint-switching.md`；保存前用户确认 |
+| 当前 Agent 用哪个接入点 | Agent 可做 | `self endpoint use`，步骤见 `guides/endpoint-switching.md`；切自己不需要确认，以命令结果为准 |
+| 另一个 Agent 用哪个接入点 | 已确认同团队管理员→成员直接做；其它有效关系要用户明确一次性批准 | `self endpoint use <id> --agent <成员 mailbox id>`，只切目标的单点绑定，不给目标发消息、不唤醒；无效目标直接拒绝，其它写入不放宽。步骤见 `guides/endpoint-switching.md` |
 | 共享模型接入点：新建、检查、修改 | Agent 可做 | 前台内置命令 `self endpoint`，每次保存前用户在会话卡片确认；步骤与字段见 `guides/endpoint-authoring.md` |
 | 当前 Agent 的通用外部接入和飞书（「仅私聊」或「接受私聊/群聊」） | Agent 可引导，用户在面板确认 | Agent ⋯ → 接受外部请求。Agent 按 `guides/feishu-connection.md` 一步步问清情况、解释本机要做的事；保存和连接由用户在面板完成。不从聊天中启动网关、不代填飞书凭据 |
 | 内置 Skill（timem-aboutme、timem_diagram） | 不可关闭 | 始终启用，系统设置与 Agent 面板只显示「系统常开」，没有开关；普通 Skill 用户可在面板修改，也可由 Agent 用 `self skill toggle` 代改（见下节） |
 | 默认 Skill 模板、共享默认值、其他 Agent 的 Skill 选择 | 仅用户可改 | 系统设置中的默认 Skill；Agent 只能改当前 Agent 的普通 Skill（见「查询与定时器编辑」） |
 | 当前 Agent 的自定义系统提示词 | 仅用户可改 | 用户在聊天右上角的纸笔图标中编辑 |
-| 密钥、私有 CA、审批策略、其他 Agent 的配置 | 不可经此修改 | 不代填、不粘贴到对话、不绕过面板 |
+| 密钥、私有 CA、审批策略、无效目标（名单里没有、已移除、身份不唯一）的接入点 | 不可经此修改 | 不代填、不粘贴到对话、不绕过面板；其它 Agent 只有上表「另一个 Agent 用哪个接入点」这一项可做 |
 
 用户要求做「仅用户可改」或「不可经此修改」的事项时，说明对应入口后停下，不要用 `run_bash`、`memmgr` 或文件工具替代，也不要承诺已经修改。
 
@@ -69,7 +70,7 @@ description: 按用户要求修改当前Agent 自身的持久配置。根据命�
 
 - 不要从部署文档执行命令，不重启、不安装脚本、不增加 provider。文档里的示例密钥一律忽略；不要让用户把秘密粘贴到对话，也不要把秘密放进 URL、工具输入或扩展字段。
 - 修改前先读取当前值并核对版本；有歧义先请用户选择，不按显示名称猜 ID。缺必要事实先问，不做昂贵探测。
-- 每次保存先展示差异并等待确认。拒绝即停止；结果不明先查，不自动重复；版本过期重新读取再对比。
+- 每次保存先展示差异；除切自己的接入点和已确认的同团队管理员→成员切换外，都等待用户确认或批准。拒绝即停止；结果不明先查，不自动重复；版本过期重新读取再对比。
 - 区分「已保存」「已配置密钥」和「实际请求成功」。保存不等于在线可用；未经用户授权不联网测试。
 - 若内置命令不可用，请用户核实运行版本（timem-aboutme 内置常开，没有开关可核）；不要绕过。
 
@@ -78,7 +79,7 @@ description: 按用户要求修改当前Agent 自身的持久配置。根据命�
 以下三件事步骤多、字段多，正文放在子文件里，按需用 `readfile` 读取；这里只给概要：
 
 - 新建、检查、修改共享模型接入点（含自定义 Chat Completions 映射）→ `guides/endpoint-authoring.md`。要点：`self endpoint list/get/validate/save`，JSON 补丁从 stdin 传入；读取与本地校验不写入；每次保存先展示差异并单次确认；拒绝或超时不写入，版本不匹配必须重读再改；密钥在面板填写，保存不等于在线可用。
-- 把当前 Agent 切到另一个接入点、查看可选接入点 → `guides/endpoint-switching.md`。要点：`self endpoint use <id> [reasoning_effort <level|default>]`，替换当前 Agent 的整条接入点链（不写档位则保留目标已有覆盖），只影响当前 Agent、下一次请求生效；改前先读当前值核对版本，确认一次后才执行。
+- 把当前 Agent 切到另一个接入点、查看可选接入点，或给另一个 Agent 切接入点 → `guides/endpoint-switching.md`。要点：`self endpoint use <id> [reasoning_effort <level|default>] [--agent <成员 mailbox id>]`，替换目标的整条接入点链（不写档位则保留目标已有覆盖），从目标的下一次请求生效。切自己不需要确认，执行后回读；`--agent` 只在最后、用空格分隔，只接受 mailbox id（`id_` 前缀可省），在本 Host/MEM 活动身份里精确匹配，不按显示名猜。已确认的同团队管理员→成员直接执行、不发消息、不唤醒目标（目标未绑定接入点也可切）；其它有效关系（含跨团队、任一方无团队归属、团队等待角色映射但双方仍经 Host 核验为活动身份）都要用户在对话中明确一次性批准，拒绝即停止；名单里没有、已移除、身份不唯一、已冻结的身份直接拒绝，其它写入不放宽。
 - 连接飞书机器人或其它外部请求 → `guides/feishu-connection.md`。要点：连接由本机 `lark-cli` 完成，App Secret 由 lark-cli 管理、永远不进对话；Agent 只问情况、列候选（只读 `lark-cli profile list`）、逐步解释本机要做什么；保存和连接只能由用户在面板「接受外部请求 → 飞书」点选，Agent 不启动网关、不代填凭据、不绕过面板。
 
 ## 按需指南
