@@ -94,6 +94,7 @@ const makeSnapshot = (session, resourceCaps = DEFAULT_CAPS) => ({
     },
     runtime_options: [], session_env_defaults: {}, workspace_dirs: ["/work"],
     mcp_servers: [], model_endpoints: [],
+    model_providers: [{ id: 'fixture', allowed_protocols: ['openai-compatible', 'openai-responses'], requires_catalog: true }],
     model_catalog: [{ id: 'fixture/example', provider: 'fixture', model: 'example', label: 'Example',
       base_url: 'https://example.test/v1', efforts: ['none', 'medium', 'high'], default_effort: 'medium', middle_default: false,
       min_input: 3000, max_input: 100000, min_output: 512, max_output: 20000, context_window: 120000,
@@ -392,12 +393,19 @@ async function newReasoningFlow() {
     assert(await run(`daily.value==='none' && daily.disabled`), 'fixed none');
     await run(`fill('.endpoint-api-protocol select','openai-responses')`);
     assert(await run(`daily.value==='medium'`), 'restore official default');
+    await run(`window.providerField = '.endpoint-editor-grid select:has(option[value="fixture"])'; fill(providerField,'')`);
+    assert(await run(`!daily.value && !field('.endpoint-reasoning-chip input:checked') && field(model).value==='example'`), 'unbinding provider clears stale reasoning, not ID');
+    await run(`fill(providerField,'fixture')`);
+    assert(await run(`daily.value==='medium' && document.querySelectorAll('.endpoint-reasoning-chip input:checked').length===3`), 'restoring provider restores the documented range');
     await run(`fill(model,'other')`);
     assert(await run(`!daily.value && daily.required && !field('.endpoint-reasoning-chip input:checked') && field('#'+CSS.escape(daily.getAttribute('aria-describedby'))).innerText.includes('推理')`), 'unknown: immediate reason and no selected levels');
     await run(`fill(model,'example')`);
     assert(await run(`daily.value==='medium'`), 'typed ID resolves under the same provider');
     await run(`fill(model,'manual')`);
     await run(`fill('.endpoint-api-key input','placeholder')`);
+    assert(await run(`field('.endpoint-editor button.primary').disabled`), 'catalog-only provider blocks unknown model');
+    await run(`[...document.querySelectorAll('.endpoint-editor button')].find(button => button.textContent==='改用自定义接入点').click()`);
+    assert(await run(`!field(providerField).value && !daily.value`), 'explicit custom setup releases provider without guessing');
     await browser.call('Emulation.setDeviceMetricsOverride',{width:360,height:740,deviceScaleFactor:1,mobile:false});
     await run(`saveDraft()`);
     assert(await run(`document.activeElement===daily && field('.endpoint-reasoning-config').open && field(model).value==='manual' && field('.endpoint-api-key input').value==='placeholder' && daily.getBoundingClientRect().right<=innerWidth`), 'failed save reveals and focuses field, preserves input at 360px');

@@ -23403,7 +23403,11 @@ function ModelEndpointEditor({
     const next = editEndpoint(current, patch);
     return creation && next.model !== current.model ? resetCreationReasoning(next, catalog) : next;
   });
-  const editRequirements = (patch: Parameters<typeof editEndpointRequirements>[1]) => setDraft(current => editEndpointRequirements(current, patch));
+  const editRequirements = (patch: Parameters<typeof editEndpointRequirements>[1]) => setDraft(current => {
+    const next = editEndpointRequirements(current, patch);
+    return creation && next.requirements?.provider !== current.requirements?.provider
+      ? resetCreationReasoning(next, catalog) : next;
+  });
   const allowed = draft.requirements?.allowed_reasoning;
   const daily = draft.reasoning_effort === "disabled" ? "none" : draft.reasoning_effort ?? defaultDaily;
   const displayedAllowed = effectiveAllowedReasoning(allowed, efforts, daily);
