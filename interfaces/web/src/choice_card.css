@@ -38,12 +38,17 @@
 .choice-card.in-dock .choice-options { max-height: calc(min(44dvh, 360px) - 32px - 2.25rem - 7.5rem); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 @media (max-width: 720px) { .choice-card.in-dock .choice-options { max-height: calc(min(40dvh, 300px) - 32px - 2.25rem - 7.5rem); } }
 
-/* A settled choice is one line of the work timeline: no frame, no fill. */
-.choice-settled-row { display: flex; align-items: center; gap: 6px; box-sizing: border-box; min-height: 24px; margin: 0; padding: 2px 0; color: var(--management-muted); font-size: 12px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.choice-settled-row svg { flex: none; }
-.choice-settled-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.choice-settled-row.answered { color: var(--management-text); }
-.choice-settled-row.timed_out, .choice-settled-row.cancelled { font-style: italic; }
-/* Narrow screens may wrap the outcome, but to two lines at most; the question
-   and the full copy stay in `title`. */
-@media (max-width: 720px) { .choice-settled-row { white-space: normal; overflow-wrap: anywhere; max-height: 48px; } .choice-settled-row > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; } }
+/* The receipt of a settled question: the question as text, the outcome as one
+   marked line under it. No frame, no fill and no header of its own — it sits
+   where the user's reply was recorded, inside the bubble or the work stream,
+   and takes its surface from that place. */
+.choice-reply-receipt { display: grid; gap: 4px; min-width: 0; max-width: 100%; box-sizing: border-box; padding-right: 26px; overflow-wrap: anywhere; }
+.choice-reply-question { min-width: 0; white-space: pre-wrap; }
+.choice-reply-outcome { display: flex; align-items: flex-start; gap: 6px; min-width: 0; color: var(--management-muted); font-size: 12px; line-height: 20px; }
+.choice-reply-outcome svg { flex: none; margin-top: 4px; }
+.choice-reply-outcome > span { min-width: 0; }
+.choice-reply-receipt.answered .choice-reply-outcome { color: var(--management-accent); }
+.choice-reply-receipt.timed_out .choice-reply-outcome, .choice-reply-receipt.cancelled .choice-reply-outcome { font-style: italic; }
+/* In the work stream the row keeps the supplement's user font and size; the
+   outcome line is smaller and muted so question and answer read apart. */
+.turn-work-item.user-supplement .choice-reply-outcome { font-family: var(--ui-font); font-weight: 500; }

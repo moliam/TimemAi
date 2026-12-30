@@ -2,7 +2,8 @@
 // rendered by the dock above the composer (the turn frame would be pushed
 // tens of thousands of pixels above the viewport by the streamed work), stays
 // clickable, sends exactly one `choice_confirm`, leaves the dock when answered
-// or when the turn ends (only still-open questions follow the answer), and
+// (one bare receipt in the asking turn, no work header) or when the turn ends
+// (only still-open questions follow the answer), and
 // is restored from the hello snapshot after a reload.
 // Env: DOCK_LANG zh|en, DOCK_WIDTH px, DOCK_THEME dark|light, DOCK_ACTIONS,
 // TIMEM_WEB_DIST, TIMEM_WEB_SHOTS. Runs the built dist through a scripted host.
@@ -234,7 +235,7 @@ async function startBrowser(url, language, width, theme) {
 
 
 const geometry = `(() => {
-  const all = [...document.querySelectorAll('.choice-card[data-choice-id="choice-1"], .choice-settled-row[data-choice-id="choice-1"]')];
+  const all = [...document.querySelectorAll('.choice-card[data-choice-id="choice-1"], .choice-reply-receipt[data-choice-id="choice-1"]')];
   const cards = all.map((card) => { const r = card.getBoundingClientRect(); const inDock = !!card.closest('.pending-interaction-dock'); const inFrame = !!card.closest('.turn-assistant-frame'); return { inDock, inFrame, top: Math.round(r.top), bottom: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height), inViewport: r.top >= 0 && r.bottom <= window.innerHeight }; });
   const dock = document.querySelector('.pending-interaction-dock');
   const composer = document.querySelector('.composer textarea');
@@ -244,14 +245,14 @@ const geometry = `(() => {
   return { cards, dockCount: document.querySelectorAll('.pending-interaction-dock').length, dock: dr ? { top: Math.round(dr.top), bottom: Math.round(dr.bottom), h: Math.round(dr.height), maxH: getComputedStyle(dock).maxHeight } : null, dockScroll: dscroll ? { scrollH: dscroll.scrollHeight, clientH: dscroll.clientHeight, overflowY: getComputedStyle(dscroll).overflowY } : null, composer: { top: Math.round(cr.top), bottom: Math.round(cr.bottom) }, frameTop: frame ? Math.round(frame.getBoundingClientRect().top) : null, vh: window.innerHeight, overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 };
 })()`;
 const cardState = `(() => {
-  const card = document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"]') || document.querySelector('.choice-card[data-choice-id="choice-1"], .choice-settled-row[data-choice-id="choice-1"]');
+  const card = document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"]') || document.querySelector('.choice-card[data-choice-id="choice-1"], .choice-reply-receipt[data-choice-id="choice-1"]');
   if (!card) return null;
   const r = card.getBoundingClientRect();
   const turnEl = card.closest('[data-turn-id]'); const answer = turnEl?.querySelector('.turn-final-delivery, .turn-answer');
   return { inDock: !!card.closest('.pending-interaction-dock'), inFrame: !!card.closest('.turn-assistant-frame'), afterAnswer: !!answer && !!(answer.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING), visible: r.width > 0 && r.height > 0,
     text: card.textContent, options: [...card.querySelectorAll('.choice-option')].map((label) => ({ text: label.textContent.trim(), checked: label.querySelector('input').checked, disabled: label.querySelector('input').disabled })),
     confirm: (() => { const b = card.querySelector('.choice-actions .primary'); return b ? { disabled: b.disabled } : null; })(),
-    result: card.querySelector('.choice-card-result')?.textContent ?? (card.classList.contains('choice-settled-row') ? card.textContent.trim() : null) };
+    result: card.querySelector('.choice-card-result')?.textContent ?? (card.querySelector('.choice-reply-outcome')?.textContent.trim() ?? null) };
 })()`;
 
 async function main() {
@@ -291,7 +292,8 @@ async function main() {
     assert(confirms.length === 1 && confirms[0].choice_id === "choice-1" && confirms[0].option_index === 1, `one choice_confirm: ${JSON.stringify(confirms)}`);
     await browser.evaluate(`document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"] .choice-actions .primary').click()`);
     assert(host.commands.filter((command) => command.type === "choice_confirm").length === 1, "pending card sends no duplicate");
-    // 3. Host publishes the pick; the dock drops the card and the turn shows it read-only exactly once.
+    // 3. Host publishes the pick; the dock drops the card and the turn shows it read-only exactly once
+    //    (this fixture records no reply entry, so the receipt stands where the question was asked).
     host.send({ type: "choice_updated", choice: choice({ state: "answered", answer: { option_index: 1 } }) });
     let settled; let lastSettle;
     for (let i = 0; i < 100 && !settled; i += 1) {
@@ -301,8 +303,9 @@ async function main() {
     }
     assert(settled, `answered card leaves the dock: ${JSON.stringify(lastSettle)}`);
     const answeredResult = (await browser.evaluate(cardState)).result;
-    assert((language === "zh" ? /已选：先改实现/ : /You chose: 先改实现/).test(answeredResult ?? "") && settled.cards.length === 1 && !settled.cards[0].inDock, `one read-only row in the asking turn: ${JSON.stringify({ answeredResult, settled })}`);
-    { const row = await browser.evaluate(`(() => { const row = document.querySelector('.choice-settled-row[data-choice-id="choice-1"]'); return row ? { h: Math.round(row.getBoundingClientRect().height), heading: !!row.querySelector('h2') } : null; })()`); assert(row && row.h <= 48 && !row.heading, `settled choice renders as a row, not a card: ${JSON.stringify(row)}`); }
+    assert((language === "zh" ? /已选：先改实现/ : /You chose: 先改实现/).test(answeredResult ?? "") && settled.cards.length === 1 && !settled.cards[0].inDock, `one read-only receipt in the asking turn: ${JSON.stringify({ answeredResult, settled })}`);
+    { const row = await browser.evaluate(`(() => { const row = document.querySelector('.choice-reply-receipt[data-choice-id="choice-1"]'); return row ? { h: Math.round(row.getBoundingClientRect().height), heading: !!row.querySelector('h2'), options: !!row.querySelector('.choice-option'), question: row.querySelector('.choice-reply-question')?.textContent } : null; })()`); assert(row && row.h <= 72 && !row.heading && !row.options && row.question === "先做哪一步？", `settled choice renders as a bare receipt, not a card: ${JSON.stringify(row)}`);
+      { const header = await browser.evaluate(`(() => { const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]'); return { frame: !!turn?.querySelector('.turn-assistant-frame'), chip: !!turn?.querySelector('.working-chip') }; })()`); assert(!header.frame && !header.chip, `the receipt alone opens no work frame or header: ${JSON.stringify(header)}`); } }
     // 4. The turn ends with a pending card still open: it moves after the answer, still pending and actionable, not duplicated.
     host.send({ type: "choice_updated", choice: choice({ id: "choice-2", question: "还要继续吗？", options: ["继续", "到此为止"] }) });
     const g2 = await waitFor(async () => { const g = await browser.evaluate(geometry.replace(/choice-1/g, "choice-2")); return g.cards.length > 0 && g; }, "second question rendered");
@@ -311,7 +314,7 @@ async function main() {
     host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN_WORK, outcome: { message_id: `msg-${TURN_WORK}`, text: "这是最终答复。", completion: { stop_reason: "EndTurn" } } });
     const finalView = `(() => {
       const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]');
-      const cards = [...turn?.querySelectorAll('.choice-card, .choice-settled-row') ?? []];
+      const cards = [...turn?.querySelectorAll('.choice-card, .choice-reply-receipt') ?? []];
       return {
         dock: document.querySelectorAll('.pending-interaction-dock').length,
         ids: cards.map((card) => card.dataset.choiceId),

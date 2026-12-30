@@ -1,8 +1,38 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, Check, Circle, Clock, LoaderCircle } from "lucide-react";
 import { useT } from "./i18n";
-import type { Choice } from "./protocol";
+import type { Choice, WebTurnUserEntry } from "./protocol";
+import { sessionTurnKey } from "./view_model";
 import "./choice_card.css";
+
+/** The Host stamps the reply of a settled Agent question onto the user entry
+ * it records (`applications/timem/src/server/choice.rs`: `choice:{turn}:{card}`).
+ * That id is the only correlation: nothing is parsed out of the text. */
+const CHOICE_COMMAND_ID = /^choice:([^:\s]+):([^\s]+)$/;
+
+export type ChoiceCommandRef = { turnId: string; cardId: string };
+
+export function choiceCommandRef(entry: Pick<WebTurnUserEntry, "command_id">): ChoiceCommandRef | null {
+  const match = entry.command_id?.match(CHOICE_COMMAND_ID);
+  return match ? { turnId: match[1], cardId: match[2] } : null;
+}
+
+/** The typed question a user entry answers, or null when the entry is not a
+ * recorded Choice reply or the projection no longer carries that question
+ * (older history: the entry then renders exactly as before). The card's own
+ * `turn_id` decides the lookup, so a reply recorded after its Turn ended (a
+ * new Turn's task entry) still finds the asking Turn's card. */
+export function choiceSettledForEntry(
+  entry: Pick<WebTurnUserEntry, "command_id">,
+  choicesByTurn: ReadonlyMap<string, Choice[]>,
+  sessionId: string,
+): Choice | null {
+  const ref = choiceCommandRef(entry);
+  if (!ref) return null;
+  const choice = (choicesByTurn.get(sessionTurnKey(sessionId, ref.turnId)) ?? [])
+    .find((candidate) => candidate.id === ref.cardId);
+  return choice && choice.state !== "pending" ? choice : null;
+}
 
 // The user's pick is a command; the card stays pending until the Host publishes the
 // terminal state (answered / timed_out / cancelled). Nothing here decides the outcome.
@@ -101,15 +131,21 @@ export function choiceOutcomeLabel(choice: Choice, t: typeof import("./i18n").t)
   return null;
 }
 
-/// A settled choice is one line of the work timeline, not a card: no frame,
-/// no question text (kept in `title`), the outcome copy reused verbatim.
-export function ChoiceSettledRow({ choice }: { choice: Choice }) {
+/// The receipt of a settled (answered / timed out / cancelled) question: the
+/// question stays readable as text and the outcome follows it in the same
+/// block, so the user sees what was asked and what was sent without a card.
+/// Rendered in place of the user entry that carries the reply, so it is never
+/// a second copy and never needs its own frame or header.
+export function ChoiceReplyReceipt({ choice }: { choice: Choice }) {
   const t = useT();
   const label = choiceOutcomeLabel(choice, t);
   if (!label) return null;
   const Icon = choice.state === "answered" ? Check : choice.state === "timed_out" ? Clock : choice.answer ? AlertTriangle : Circle;
-  return <p className={`choice-settled-row ${choice.state}`} data-choice-id={choice.id} title={choice.question} role="status">
-    <Icon size={11} aria-hidden="true" />
-    <span>{label}</span>
-  </p>;
+  return <div className={`choice-reply-receipt ${choice.state}`} data-choice-id={choice.id} data-choice-receipt role="status">
+    <div className="choice-reply-question">{choice.question}</div>
+    <div className="choice-reply-outcome">
+      <Icon size={12} aria-hidden="true" />
+      <span>{label}</span>
+    </div>
+  </div>;
 }

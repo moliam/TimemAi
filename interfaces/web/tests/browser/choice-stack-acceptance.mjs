@@ -2,7 +2,7 @@
 // composer shows one card at a time, counts the rest in Host order, folds once
 // when work is queued while a question waits, remembers the fold per Agent
 // across a reload, caps its height at two breakpoints, and renders a settled
-// choice as one line of the work timeline. The next card appears only when
+// choice (no reply entry recorded) as one bare receipt in the asking turn. The next card appears only when
 // the Host publishes the current one's terminal state, never on the click.
 // Decisions are untouched: a runtime request keeps its card and its reply.
 // Env: STACK_LANG zh|en, STACK_WIDTH px, STACK_THEME dark|light, TIMEM_WEB_DIST.
@@ -273,7 +273,7 @@ const state = `(() => {
     msgQueue: document.querySelectorAll('.queued-message-items > *').length,
     composerTop: Math.round(cr.top), dockBottom: dr ? Math.round(dr.bottom) : null,
     focused: document.activeElement ? (document.activeElement.tagName + ':' + (document.activeElement.className || document.activeElement.textContent || '').slice(0, 30)) : null,
-    rows: [...document.querySelectorAll('.choice-settled-row')].map((row) => ({ id: row.getAttribute('data-choice-id'), text: row.textContent.trim(), h: Math.round(row.getBoundingClientRect().height), title: row.getAttribute('title'), inFrame: !!row.closest('.turn-assistant-frame'), inDock: !!row.closest('.pending-interaction-dock') })),
+    rows: [...document.querySelectorAll('.choice-reply-receipt')].map((row) => ({ id: row.getAttribute('data-choice-id'), text: row.textContent.trim(), outcome: row.querySelector('.choice-reply-outcome')?.textContent.trim() ?? row.textContent.trim(), question: row.querySelector('.choice-reply-question')?.textContent ?? row.getAttribute('title'), h: Math.round(row.getBoundingClientRect().height), top: Math.round(row.getBoundingClientRect().top), bottom: Math.round(row.getBoundingClientRect().bottom), inViewport: row.getBoundingClientRect().top >= 0 && row.getBoundingClientRect().bottom <= window.innerHeight, vh: window.innerHeight, afterBubble: (() => { const bubble = row.closest('article')?.querySelector('.turn-user-frame'); return !!bubble && !!(bubble.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING); })(), inFrame: !!row.closest('.turn-assistant-frame'), inDock: !!row.closest('.pending-interaction-dock'), inBubble: !!row.closest('.turn-user-frame'), card: row.classList.contains('choice-card') })),
     overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
   };
 })()`;
@@ -323,7 +323,7 @@ console.log("STEP ② answer");
 console.log("STEP ② host-answered");
     host.send({ type: "choice_updated", choice: choiceN(1, { state: "answered", answer: { option_index: 1 } }) });
     s = await waitFor(async () => { const v = await browser.evaluate(state); return v.openIds[0] === "choice-2" && v; }, "next card after the Host terminal state");
-    assert(s.queue.length === 1 && s.queue[0].startsWith("3") && /2 \/ 3/.test(s.headText) && s.rows.filter((row) => row.id === "choice-1").length === 1 && s.rows[0].inFrame && !s.rows[0].inDock, `Host-published answer: progress counts the answered one, next opens, one settled row in the frame: ${JSON.stringify(s)}`);
+    assert(s.queue.length === 1 && s.queue[0].startsWith("3") && /2 \/ 3/.test(s.headText) && s.rows.filter((row) => row.id === "choice-1").length === 1 && s.rows[0].afterBubble && !s.rows[0].inDock && !s.rows[0].inBubble && !s.rows[0].card && s.rows[0].inViewport, `Host-published answer: progress counts the answered one, next opens, one bare receipt in the asking turn, in view, no reply entry in this fixture: ${JSON.stringify(s.rows)}`);
     assert(await focusAfterFrames() === "BODY", "rendering the next question does not assign focus");
     // Starting from the dock toggle, use real Tab and Space to operate the
     // next card, and real Tab to reach its confirm control without submitting.
@@ -336,17 +336,17 @@ console.log("STEP ② host-answered");
     assert(await browser.evaluate(`document.activeElement.matches('.pending-interaction-dock [data-choice-id="choice-2"] .primary:not(:disabled)')`), "Tab reaches the enabled next-question confirm button");
     assert(!host.commands.some((command) => command.type === "choice_confirm" && command.choice_id === "choice-2"), "the next card sends nothing by itself");
 
-console.log("STEP ⑤ settled-row");
-    // ⑤ The settled row: one line, no frame, bilingual copy, question only in the title.
+console.log("STEP ⑤ receipt");
+    // ⑤ The receipt: the question as text, the outcome under it, no card frame, bilingual copy.
     const row = s.rows[0];
     const expectText = language === "zh" ? "已选：选项乙1" : "You chose: 选项乙1";
-    assert(row.text === expectText && row.title === "第 1 个问题：要用哪个目录？" && row.h <= (narrow ? 48 : 24), `settled row copy/title/height: ${JSON.stringify(row)}`);
+    assert(row.outcome === expectText && row.question === "第 1 个问题：要用哪个目录？" && row.h <= (narrow ? 72 : 56), `receipt copy/question/height: ${JSON.stringify(row)}`);
     // A long outcome wraps to at most two lines on narrow screens; the full copy stays in the title.
     host.send({ type: "choice_updated", choice: choiceN(3, { state: "cancelled", answer: { option_index: 0 }, question: "第 3 个问题" }) });
-    const longRow = await waitFor(async () => { const v = await browser.evaluate(`(() => { const row = document.querySelector('.choice-settled-row[data-choice-id="choice-3"]'); return row ? { h: Math.round(row.getBoundingClientRect().height), text: row.textContent.trim(), title: row.getAttribute('title') } : null; })()`); return v && v; }, "long undelivered row", 15000);
-    assert(longRow.h <= (narrow ? 48 : 24) && (language === "zh" ? /未能送达/ : /could not be delivered/).test(longRow.text) && longRow.title === "第 3 个问题", `a long outcome stays within two lines: ${JSON.stringify(longRow)}`);
+    const longRow = await waitFor(async () => { const v = await browser.evaluate(`(() => { const row = document.querySelector('.choice-reply-receipt[data-choice-id="choice-3"]'); return row ? { h: Math.round(row.getBoundingClientRect().height), outcome: row.querySelector('.choice-reply-outcome')?.textContent.trim(), question: row.querySelector('.choice-reply-question')?.textContent } : null; })()`); return v && v; }, "long undelivered receipt", 15000);
+    assert(longRow.h <= (narrow ? 96 : 72) && (language === "zh" ? /未能送达/ : /could not be delivered/).test(longRow.outcome) && longRow.question === "第 3 个问题", `a long outcome stays compact: ${JSON.stringify(longRow)}`);
     host.send({ type: "choice_updated", choice: choiceN(3, { state: "pending" }) });
-    { const cs = await browser.evaluate(`(() => { const row = document.querySelector('.choice-settled-row[data-choice-id="choice-1"]'); const cs = getComputedStyle(row); return { border: cs.borderStyle, bg: cs.backgroundColor, heading: !!row.querySelector('h2'), options: !!row.querySelector('.choice-option') }; })()`); assert(cs.border === "none" && cs.bg === "rgba(0, 0, 0, 0)" && !cs.heading && !cs.options, `settled row has no frame: ${JSON.stringify(cs)}`); }
+    { const cs = await browser.evaluate(`(() => { const row = document.querySelector('.choice-reply-receipt[data-choice-id="choice-1"]'); const cs = getComputedStyle(row); return { border: cs.borderStyle, bg: cs.backgroundColor, heading: !!row.querySelector('h2'), options: !!row.querySelector('.choice-option') }; })()`); assert(cs.border === "none" && cs.bg === "rgba(0, 0, 0, 0)" && !cs.heading && !cs.options, `receipt has no frame: ${JSON.stringify(cs)}`); }
 
 console.log("STEP ⑥ decision");
     // ⑥ Decisions untouched: a runtime request keeps its card and reply path in the same dock.

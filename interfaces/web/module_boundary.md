@@ -539,13 +539,31 @@ It must not contain:
   keyboard-operable; a terminal projection does not pull focus from the
   composer. The dock
   is height-capped (lower cap on narrow screens) so
-  it never covers the composer. While the Host projects a working Turn, a
-  settled (answered / timed out / cancelled) question is one read-only line,
-  folding with the work frame in working layout. Cancelling layout alone does
-  not suppress it. Once the Host projects the Turn as ended, only pending
-  questions remain actionable in their usual position after the answer or
-  completion; settled rows do not render, including after history restore or
-  reconnect.
+  it never covers the composer.
+- A settled (answered / timed out / cancelled) question has no card and no
+  header. The Host records the user's reply as a user entry stamped with
+  `command_id = choice:{asking turn}:{card}` (`server/choice.rs`: a
+  supplement inside the asking Turn, or the task entry of a new Turn when the
+  reply arrives after that Turn ended). That id is the only correlation
+  (`choiceSettledForEntry` in `choice_card.tsx`; the card is looked up under
+  the id's Turn, never the entry's, and nothing is parsed out of the text):
+  the entry renders once, in place, as `ChoiceReplyReceipt` — the question as
+  text plus the outcome line (`choiceOutcomeLabel`, bilingual, undelivered
+  picks named as such) — in the user bubble at the entry's own position, in
+  every Turn state, before the answer, with the bubble's delete affordance and
+  history row unchanged. Its work-stream echo is dropped, so there is one
+  copy. A settled card alone never opens the work frame or its "working"
+  header/timer (the frame visibility condition no longer reads settled
+  choices). A reply entry whose card the projection no longer carries (older
+  history) renders exactly as before (`[Supplement]` + verbatim text); a
+  settled card with no entry shows one bare receipt without header while the
+  Host projects the Turn as working — inside the work frame when it renders,
+  otherwise after the live answer area where the thread stays pinned; never
+  as a trailing summary once the Turn has ended (also after reconnect or
+  reload), and cancelling layout alone does not suppress it. Pending
+  questions are unaffected: while the Turn works the dock owns them, after
+  the answer they stay actionable in their usual position.
+  `user_message_history.ts` is untouched; anchors stay 1:1 with bubbles.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a

@@ -9,7 +9,7 @@ import { GlobeCheck } from "./globe_check_icon";
 import { externalInputMark, type ExternalInputMark } from "./view_model";
 import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
-import { ChoiceCard, ChoiceSettledRow, type ChoiceReply } from "./choice_card";
+import { ChoiceCard, ChoiceReplyReceipt, choiceSettledForEntry, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon, WaitEventIcon, WaitEventInvocation } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
@@ -15304,6 +15304,9 @@ const TurnInteraction = memo(function TurnInteraction({
           ({ entry }) =>
             entry.kind === "supplement" || isStreamMailEntry(entry),
         )
+        // A settled Agent question is receipted by its own user entry in the
+        // bubble: the stream echo would be a second copy.
+        .filter(({ entry }) => !choiceSettledForEntry(entry, choicesByTurn, sessionId))
         .map(({ entry, roleIndex }) => ({
           type: "supplement" as const,
           key: `user-supplement-${entry.created_at_ms}-${roleIndex}`,
@@ -15321,7 +15324,7 @@ const TurnInteraction = memo(function TurnInteraction({
             timelineSeq: entry.timeline_seq,
           },
         })),
-    [sessionId, turn.turn_id, turn.user_entries],
+    [sessionId, turn.turn_id, turn.user_entries, choicesByTurn],
   );
   const timelineItems = useMemo(
     () =>
@@ -15438,11 +15441,20 @@ const TurnInteraction = memo(function TurnInteraction({
     0,
   );
   const projectedChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
-  // Keep receipts until the Host ends the turn, even if cancelling has already
-  // moved rendering to the final slot. Only pending follow-ups belong to ended turns.
-  const turnChoices = turn.state === "working"
-    ? projectedChoices
-    : projectedChoices.filter((choice) => choice.state === "pending");
+  // Only pending follow-ups belong to the card slots. A settled question is
+  // receipted by the user entry that carries its `command_id` (see
+  // `choiceSettledForEntry`): in the bubble at the entry's own position, in
+  // every Turn state. When the projection carries no such entry (older
+  // history), the outcome keeps one line in this Turn while the Host still
+  // projects it as working — cancelling layout included, as before — and
+  // nothing is shown once the Turn has ended.
+  const turnChoices = projectedChoices.filter((choice) => choice.state === "pending");
+  const settledChoiceIdsWithEntry = new Set(
+    turn.user_entries.map((entry) => choiceSettledForEntry(entry, choicesByTurn, sessionId)?.id),
+  );
+  const unreceiptedSettledChoices = turn.state === "working"
+    ? projectedChoices.filter((choice) => choice.state !== "pending" && !settledChoiceIdsWithEntry.has(choice.id))
+    : [];
   const hasVisibleProcess =
     scrollItems.some((item) => item.activity !== null) || decisions.length > 0 || turnChoices.length > 0;
   const runningStreamTools = useMemo(() => streamRetention
@@ -15609,23 +15621,26 @@ const TurnInteraction = memo(function TurnInteraction({
   // cards (see pendingInteractionDockItems): the frame would otherwise carry
   // them tens of thousands of pixels above the viewport in a long turn.
   const cardsDocked = useContext(PendingCardsDockedContext) && isWorking;
-  // While docked the frame keeps the settled (answered / timed out / cancelled)
-  // choices as one-line rows where the question was asked; the pending ones
-  // live in the dock. Keep the existing slots for cancelling and ended turns.
+  // Pending cards keep their slots: the dock while it owns them, otherwise the
+  // work frame while the Turn works and after the answer once it has ended.
   const choiceCards = (slot: "working" | "final") =>
-    (isWorking ? slot === "working" : slot === "final")
-      ? turnChoices
-          .filter((choice) => !cardsDocked || choice.state !== "pending")
-          .map((choice) => choice.state === "pending"
-            ? <ChoiceCard
-                key={choice.id}
-                choice={choice}
-                pending={pendingChoiceIds.has(choice.id)}
-                locked={sessionInteractionLocked}
-                onReply={(reply) => onChoiceReply(choice, reply)}
-              />
-            : <ChoiceSettledRow key={choice.id} choice={choice} />)
+    (isWorking ? slot === "working" : slot === "final") && !cardsDocked
+      ? turnChoices.map((choice) => (
+          <ChoiceCard
+            key={choice.id}
+            choice={choice}
+            pending={pendingChoiceIds.has(choice.id)}
+            locked={sessionInteractionLocked}
+            onReply={(reply) => onChoiceReply(choice, reply)}
+          />
+        ))
       : [];
+  // A settled question whose entry the projection no longer carries (older
+  // history) still needs visible feedback where the question was asked: one
+  // line without a frame or header, outside the work stream, never after the end.
+  const unreceiptedReceipts = unreceiptedSettledChoices.map((choice) => (
+    <ChoiceReplyReceipt key={`unreceipted-${choice.id}`} choice={choice} />
+  ));
   const decisionCards = (cardsDocked ? EMPTY_DECISIONS : decisions)
     .filter((item) => item.event.topic.name !== SVG_REVIEW)
     .map((decision, index) => (
@@ -15642,6 +15657,14 @@ const TurnInteraction = memo(function TurnInteraction({
   // Anything that needs the user's answer keeps the work frame open, whether it is a
   // runtime request or an Agent question; collapsed frames render them outside.
   const pendingCards = [...decisionCards, ...choiceCards("working")];
+  // A settled question without its reply entry keeps visible feedback without
+  // a header: inside the work frame when the frame renders (archive layout),
+  // otherwise once after the live answer area (stream layout, where the frame
+  // is archived). The two slots are mutually exclusive, never two copies, and
+  // neither renders once the Turn has ended.
+  const workFrameShown = showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0);
+  const settledReceiptsInFrame = workFrameShown ? unreceiptedReceipts : [];
+  const settledReceiptsOutsideFrame = workFrameShown ? [] : unreceiptedReceipts;
   return (
     <ArtifactScope value={scope}>
     <article
@@ -15674,7 +15697,11 @@ const TurnInteraction = memo(function TurnInteraction({
                 >
                   <Trash2 size={13} />
                 </button>
-                <UserEntryContent entry={entry} />
+                {choiceSettledForEntry(entry, choicesByTurn, sessionId) ? (
+                  <ChoiceReplyReceipt choice={choiceSettledForEntry(entry, choicesByTurn, sessionId)!} />
+                ) : (
+                  <UserEntryContent entry={entry} />
+                )}
                 {systemKind === "mailbox" ? null : <time
                   className="turn-entry-time"
                   dateTime={new Date(entry.created_at_ms).toISOString()}
@@ -15686,7 +15713,7 @@ const TurnInteraction = memo(function TurnInteraction({
           </div>
         </section>
       )}
-      {showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0 || turnChoices.some((choice) => choice.state !== "pending")) && (
+      {workFrameShown && (
         <section
           className={`turn-assistant-frame ${isWorking ? "working" : interrupted ? "interrupted" : turn.state} ${workStreamVisible ? "" : "collapsed-work"}${!workStreamVisible && pendingCards.length > 0 ? " decision-open" : ""}`}
         >
@@ -15836,6 +15863,7 @@ const TurnInteraction = memo(function TurnInteraction({
                   )}
                   {decisionCards}
                   {choiceCards("working")}
+                  {settledReceiptsInFrame}
                 </div>
               </div>
               {hasLiveUsage && <LiveTurnUsage turn={turn} />}
@@ -15942,6 +15970,10 @@ const TurnInteraction = memo(function TurnInteraction({
             />
           </section>
         )}
+      {/* In stream layout the frame is archived, so a settled question's
+          receipt follows the live answer area: the thread stays pinned there,
+          while the top of a long turn can be thousands of pixels away. */}
+      {settledReceiptsOutsideFrame}
       {choiceCards("final")}
     </article>
     </ArtifactScope>
