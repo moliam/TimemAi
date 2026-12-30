@@ -168,9 +168,16 @@ export type FeishuProbeResult =
 
 type ProbeWire = { status?: string; reason?: string; hint?: string; profile?: { name: string; app_id: string; ready: boolean } };
 
+// Under the document's no-referrer policy WebKit can serialize a same-origin
+// mutation's Origin as null. Send at most the origin, never a page path or
+// query, and refuse cross-origin requests and redirects. GET stays unchanged.
+export const externalAccessWrite = {
+  mode: "same-origin", redirect: "error", cache: "no-store", referrerPolicy: "strict-origin",
+} as const;
+
 export async function probeFeishuAppId(sessionId: string, appId: string): Promise<FeishuProbeResult> {
   const response = await fetch(`/api/external-access/${encodeURIComponent(sessionId)}/feishu/probe`, {
-    method: "POST", cache: "no-store", mode: "same-origin", redirect: "error",
+    method: "POST", ...externalAccessWrite,
     headers: { "Content-Type": "application/json" }, body: JSON.stringify({ app_id: appId.trim() }),
   });
   let body: ProbeWire = {};
@@ -216,7 +223,7 @@ export async function listFeishuGroups(sessionId: string, profile: string, pageT
   let response: Response;
   try {
     response = await fetch(`/api/external-access/${encodeURIComponent(sessionId)}/feishu/groups`, {
-      method: "POST", cache: "no-store", mode: "same-origin", redirect: "error", signal,
+      method: "POST", ...externalAccessWrite, signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(pageToken ? { profile, page_token: pageToken } : { profile }),
     });

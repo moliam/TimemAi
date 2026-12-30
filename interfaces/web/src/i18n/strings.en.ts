@@ -30,6 +30,9 @@ export const en: Strings = {
     notDeliveredCustom: "You replied \"{text}\", but it could not be delivered to the Agent. Please ask again.",
   },
   externalAccess: {
+    recoveryLoading: "Checking connection status…",
+    recoveryMissing: "This bot is not on the list. Close and refresh settings to check its status.",
+    recoveryLoadFailed: "Could not load the connection list. Try again.",
     recoveryEyebrow: "FEISHU CONNECTION",
     recoveryTitle: "Connect Feishu",
     recoveryBody: "Starting a connection is your approval of the signed-in Feishu user shown on each row. Select the bindings to connect; closing this list starts nothing and the general API is unaffected.",

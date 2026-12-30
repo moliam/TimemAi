@@ -137,11 +137,18 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
+      if (pathname.startsWith("/api/external-access") && ["POST", "PUT"].includes(request.method)) {
+        const origin = `http://${request.headers.host}`;
+        if (request.headers.origin !== origin || request.headers.referer !== origin + "/") {
+          return json(response, 403, { error: "unexpected_request_origin" });
+        }
+      }
       if (pathname === "/api/external-access-recovery" && request.method === "POST") {
         const body = JSON.parse(await readBody(request));
         if (!body.session_id) {
           state.claims++;
           state.lastPurpose = body.purpose;
+          if (state.failClaim) return json(response, 503, { error: "private-claim-detail" });
           const items = body.purpose === "auto" ? recovery.filter(row => row.feishu && !row.manualOnly) : (state.claimItems ?? recovery);
           return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items });
         }
@@ -186,10 +193,10 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
         }
       }
       if (match) return json(response, 404, { error: "session_not_found" });
-      const file = resolve(dist, pathname === "/" ? "index.html" : pathname.slice(1));
+      const file = resolve(dist, pathname === "/" || pathname === "/settings-test" ? "index.html" : pathname.slice(1));
       assert(file.startsWith(dist + "/"), "unsafe asset path");
       const body = await readFile(file);
-      response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
+      response.writeHead(200, { "referrer-policy": "no-referrer", "content-type": mime[extname(file)] ?? "application/octet-stream" });
       response.end(body);
     } catch { response.writeHead(404); response.end("not found"); }
   });
@@ -358,6 +365,14 @@ async function main() {
           await waitFor(() => browser.evaluate(`!${dialog}`), "closed before next connection");
         } else assert(await browser.evaluate(`!${dialog}`), `${phase} silent ${scenario[0].session_id}`);
         assert(!host.state.recoveryStarts.length, "no automatic start");
+      }
+      if (mixed) {
+        host.state.failClaim = true;
+        await browser.evaluate(`window.claimWarnings = []; console.warn = (...args) => window.claimWarnings.push(args)`);
+        host.state.disconnect();
+        await waitFor(() => browser.evaluate(`window.claimWarnings.some(([msg]) => /external access recovery/i.test(msg))`), "failed auto claim warns");
+        assert(await browser.evaluate(`!${dialog} && !JSON.stringify(window.claimWarnings).includes('private-claim-detail')`), "no dialog or private diagnostics on failed auto claim");
+        assert(!host.state.recoveryStarts.length, "no start on failed auto claim");
       }
       console.log("PASS initial/reload/WS reconnect", mixed ? "mixed" : scenario[0].session_id);
     } finally { await browser.close(); await host.close(); }

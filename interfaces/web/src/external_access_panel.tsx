@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { ArrowLeft, ChevronRight, LoaderCircle, MessageSquareText, RefreshCw, X } from "lucide-react";
 import { useT, type StringKey, type TParams } from "./i18n";
 import { copyTextToClipboard, useTimedClipboardCopy } from "./clipboard_copy";
-import { generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, FEISHU_GROUP_LIMIT, planAccessSave, rebaseAccessDraft, sameScope, addsScopeIds, scopeFromSelection, scopeIds, scopeGroupName, groupSaveMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope } from "./external_access";
+import { externalAccessWrite, generalConnection, canSubmit, draftFrom, feishuState, runningSplit, isAppIdShape, notReadyMessageKey, probeFeishuAppId, probeMessageKey, projectedBindings, resolveAppId, toggleProfile, bindingScope, FEISHU_GROUP_LIMIT, planAccessSave, rebaseAccessDraft, sameScope, addsScopeIds, scopeFromSelection, scopeIds, scopeGroupName, groupSaveMessageKey, type ExternalAccessError, type ExternalAccessProfile, type ExternalAccessProjection, type ExternalAccessSettings, type ExternalAccessBinding, type FeishuProbeResult, type FeishuScope } from "./external_access";
 import { FeishuGroupsView } from "./feishu_groups_view";
 import "./external_access_panel.css";
 export type { ExternalAccessProfile, ExternalAccessProjection, ExternalAccessSettings } from "./external_access";
@@ -149,7 +149,7 @@ export function ExternalAccessPanel(props: Props) {
     setError(undefined);
     setNotice(undefined);
     try {
-      const { status, body } = await requestProjection(props.sessionId, { method: "PUT", body: JSON.stringify(payload) });
+      const { status, body } = await requestProjection(props.sessionId, { ...externalAccessWrite, method: "PUT", body: JSON.stringify(payload) });
       if (!alive.current) return;
       if (status === 200 && hasProjection(body, !!payload.save_and_connect)) {
         if (payload.save_and_connect && !targets.every(name => body.feishu_bindings?.some(row =>
@@ -365,7 +365,7 @@ function GeneralConnection({ details }: { details: NonNullable<ReturnType<typeof
     let token: string;
     let base: string;
     try {
-      const response = await fetch(`/api/external-access/${encodeURIComponent(details.agent_id)}`, { method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000) });
+      const response = await fetch(`/api/external-access/${encodeURIComponent(details.agent_id)}`, { method: "POST", ...externalAccessWrite, signal: AbortSignal.timeout(10000) });
       if (!response.ok) { setExportStatus("unavailable"); return; }
       const data = await response.json() as { token?: string; advertised_origin?: string | null };
       if (!data.token || !/^[A-Za-z0-9_-]+$/.test(data.token)) { setExportStatus("unavailable"); return; }

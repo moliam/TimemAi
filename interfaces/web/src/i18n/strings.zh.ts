@@ -27,6 +27,9 @@ export const zh = {
     notDeliveredCustom: "你回复了「{text}」，但未能送达 Agent，请重新提问。",
   },
   externalAccess: {
+    recoveryLoading: "正在检查连接状态…",
+    recoveryMissing: "当前列表中没有这个机器人。请关闭后刷新设置，查看最新连接状态。",
+    recoveryLoadFailed: "无法读取连接列表，请重试。",
     recoveryEyebrow: "飞书连接",
     recoveryTitle: "连接飞书",
     recoveryBody: "启动连接即表示你授权每行显示的当前登录飞书用户。勾选要连接的绑定；关闭此列表不会启动任何连接，通用 API 不受影响。",

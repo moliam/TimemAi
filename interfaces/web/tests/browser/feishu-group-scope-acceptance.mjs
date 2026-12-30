@@ -145,11 +145,21 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
+      if (pathname.startsWith("/api/external-access") && ["POST", "PUT"].includes(request.method)) {
+        const origin = `http://${request.headers.host}`;
+        if (request.headers.origin !== origin || request.headers.referer !== origin + "/") {
+          return json(response, 403, { error: "unexpected_request_origin" });
+        }
+      }
       if (pathname === "/api/external-access-recovery" && request.method === "POST") {
         const body = JSON.parse(await readBody(request));
         if (!body.session_id) {
           state.claims++;
           state.lastPurpose = body.purpose;
+          if (body.purpose === "manual") {
+            if (state.claimWait) await state.claimWait;
+            if (state.claimError) return json(response, 503, { error: "external_access_unavailable" });
+          }
           const items = body.purpose === "auto" ? recovery.filter(row => row.feishu && !row.manualOnly) : (state.claimItems ?? recovery);
           return json(response, 200, { mem_epoch: 7, ticket: "startup", limit: 16, items });
         }
@@ -238,10 +248,10 @@ async function startHost({ recovery = [], supportsExternalAccess = true, setting
         }
       }
       if (match) return json(response, 404, { error: "session_not_found" });
-      const file = resolve(dist, pathname === "/" ? "index.html" : pathname.slice(1));
+      const file = resolve(dist, pathname === "/" || pathname === "/settings-test" ? "index.html" : pathname.slice(1));
       assert(file.startsWith(dist + "/"), "unsafe asset path");
       const body = await readFile(file);
-      response.writeHead(200, { "content-type": mime[extname(file)] ?? "application/octet-stream" });
+      response.writeHead(200, { "referrer-policy": "no-referrer", "content-type": mime[extname(file)] ?? "application/octet-stream" });
       response.end(body);
     } catch { response.writeHead(404); response.end("not found"); }
   });
@@ -410,7 +420,7 @@ const assertEqual = (actual, expected, note) => assert(s(actual) === s(expected)
 
 async function main() {
   const host = await startHost({ settings: { general_enabled: null, feishu_profiles: ["team-a", "team-b"], scopes: { "team-b": { mode: "private_and_group", chat_id: "oc_saved", group_name: "Old group" } } } });
-  const browser = await startBrowser(host.url, LANG, WIDTH, THEME);
+  const browser = await startBrowser(host.url + "settings-test?sample=must-not-leak", LANG, WIDTH, THEME);
   const e = browser.evaluate;
   const open = async (profile) => {
     await e(`${scopeOf(profile)}.querySelector('.external-access-group-entry').click()`);
@@ -554,9 +564,38 @@ async function main() {
     const putsBeforeRetry = host.state.puts.length;
     const offeredScope = { ...host.state.settings.scopes["team-a"], group_names: { ...host.state.settings.scopes["team-a"].group_names, oc_Alpha: "Same name", oc_Beta: "Same name" } };
     delete offeredScope.group_names.oc_zeta;
-    host.state.claimItems = [{ session_id: SESSION, display_name: "External access", profile: "team-a", app_id: "cli_aaaa", general: false, feishu: true, owner: "Alice", scope: offeredScope }];
-    await e(`${scopeOf("team-a")}.querySelector('.external-access-connect').click()`);
+    const target = { session_id: SESSION, display_name: "External access", profile: "team-a", app_id: "cli_aaaa", general: false, feishu: true, owner: "Alice", scope: offeredScope };
+    const sibling = { ...target, profile: "team-b", app_id: "cli_shared", scope: { mode: "private_only" } };
+    const other = { ...target, session_id: SESSION_2, display_name: "Other Agent", app_id: "cli_eeee" };
+    const recovery = ".external-access-recovery-dialog[open]";
+    const connect = () => e(`${scopeOf("team-a")}.querySelector('.external-access-connect').click()`);
+    const dismiss = async () => {
+      await click(browser, `${recovery} .decision-actions .secondary`);
+      await waitFor(async () => !(await visible(browser, recovery)), "offer dismissed");
+    };
+    let releaseClaim;
+    host.state.claimWait = new Promise(resolve => { releaseClaim = resolve; });
+    host.state.claimError = true;
+    await connect();
+    await waitFor(() => visible(browser, `${recovery} [role=status]`), "pending manual claim visible");
+    releaseClaim();
+    await waitFor(() => visible(browser, `${recovery} [role=alert]`), "failed manual claim visible");
+    host.state.claimError = false;
+    host.state.claimItems = [];
+    await click(browser, `${recovery} .decision-actions .primary`);
+    await waitFor(() => e(`document.querySelector('${recovery} [role=alert]')?.innerText.match(/列表中没有|not on the list/) != null`), "empty retry is not silent");
+    await dismiss();
+    host.state.claimItems = [sibling, other];
+    await connect();
+    await waitFor(() => visible(browser, `${recovery} [role=alert]`), "missing target explained");
+    assert(await e(`!document.querySelector('${recovery} input:checked') && document.querySelector('${recovery} .decision-actions .primary').disabled`), "no sibling selected instead");
+    await dismiss();
+    host.state.claimItems = [target, sibling, other];
+    await connect();
     await waitFor(() => visible(browser, '.external-access-recovery-dialog[open] .external-access-recovery-scope'), "Connect summarizes saved scope");
+    assert(await e(`document.querySelectorAll('${recovery} input:checked').length===1 && document.querySelector('${recovery} [data-session-id="${SESSION}"][data-profile="team-a"] input').checked`), "only exact Agent + profile preselected on retry");
+    assert(host.state.claims===claims+4 && !host.state.recoveryStarts.length,"manual retry claims only; no start before consent");
+    console.log("PASS manual recovery: pending → 503 → retry empty → same-row missing → same-row 3 candidates, exact target only, zero starts");
     assert((await e(`document.querySelector('.external-access-recovery-dialog [data-testid="recovery-scope"]').textContent`)).includes(String(ids.length)), "recovery shows the current group count");
     await click(browser, ".external-access-recovery-groups summary");
     const disclosed = await e(`Array.from(document.querySelectorAll('.external-access-recovery-groups[open] li'), el => {
@@ -567,6 +606,7 @@ async function main() {
     assert(disclosed.some(row => row.length === 1 && row[0] === "oc_zeta"), "unknown names use ID only");
     await click(browser, ".external-access-recovery-dialog .decision-actions .primary");
     await waitFor(() => host.state.recoveryStarts.length === 1, "explicit Connect issued one Start");
+    assert(host.state.recoveryStarts[0].session_id === SESSION && host.state.recoveryStarts[0].profile === "team-a", "only target starts");
     assertEqual(host.state.recoveryStarts[0].feishu_scope, { mode: "private_and_groups", chat_ids: ids }, "Start echoes same explicit IDs, no names");
     assert(host.state.puts.length === putsBeforeRetry, "retry does not repeat PUT");
     await esc(browser);
@@ -657,7 +697,7 @@ async function main() {
     assertEqual(added.expected_app_ids,{"team-e":"cli_eeee"},"parent pins new identity");
     assertEqual(host.state.starts,["team-a","team-b","team-b","team-e","team-e"],"no sibling starts");
     assert(await e(`document.querySelector('${DIALOG}').scrollWidth<=document.querySelector('${DIALOG}').clientWidth && document.querySelectorAll('dialog[open]').length===1`),"single settings dialog fits after direct add");
-    assert(host.state.recoveryStarts.length===1 && host.state.claims===claims+1,"only the user-driven retry claimed recovery");
+    assert(host.state.recoveryStarts.length===1 && host.state.claims===claims+4,"only the user-driven retry claimed recovery");
     console.log('DIRECT',s({put,added,starts:host.state.starts,retry:host.state.recoveryStarts.length}));
     // The Host committed but the PUT result is unknown. The only in-place
     // action must fetch the projection, even when the first GET fails.
@@ -682,7 +722,7 @@ async function main() {
       await waitForSave();
       const row = scopeOf("team-e");
       assert(await e(`!!${row}.querySelector('${loss === "disconnect" ? ".external-access-dot.listening" : ".external-access-warning"}')`), "fresh row reflects actual connection");
-      assert(host.state.gets===reads+2 && host.state.puts.length===writes+1 && host.state.claims===claims+1, "GET reconciliation never replays PUT or recovery");
+      assert(host.state.gets===reads+2 && host.state.puts.length===writes+1 && host.state.claims===claims+4, "GET reconciliation never replays PUT or recovery");
       console.log(`RECONCILED ${loss} 1 PUT, 1 failed GET, 1 successful GET, running=${host.state.connectRunning}`);
     }
     const priorWrites = host.state.puts.length;
@@ -702,7 +742,7 @@ async function main() {
 async function classic() {
   // Older Host: no capability flag → no scope control, private label only, PUT unchanged (no scope fields).
   const host = await startHost({ settings: { general_enabled: null, feishu_profiles: ["team-a"] }, scopesSupported: false });
-  const browser = await startBrowser(host.url, LANG, WIDTH, THEME);
+  const browser = await startBrowser(host.url + "settings-test?sample=must-not-leak", LANG, WIDTH, THEME);
   const e = (x) => browser.evaluate(x);
   try {
     await waitFor(() => browser.evaluate(`!!(${rowFor("External access")})`), "session list rendered");

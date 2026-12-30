@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { CheckCircle2, LoaderCircle, X, XCircle } from "lucide-react";
 import { useT } from "./i18n";
-import { bindingScope, scopeIds, scopeGroupName, wireScope, type ExternalAccessBinding, type FeishuScope } from "./external_access";
+import { externalAccessWrite, bindingScope, scopeIds, scopeGroupName, wireScope, type ExternalAccessBinding, type FeishuScope } from "./external_access";
 import "./external_access_panel.css";
 
 type ExternalAccessRecoveryItem = {
@@ -41,7 +41,7 @@ type Offer = { overflow?: boolean; limit: number; items: ExternalAccessRecoveryI
 async function post(body: object) {
   const response = await fetch("/api/external-access-recovery", {
     method: "POST", headers: { "content-type": "application/json" },
-    mode: "same-origin", redirect: "error", cache: "no-store",
+    ...externalAccessWrite,
     signal: AbortSignal.timeout(45000), body: JSON.stringify(body),
   });
   const data = await response.json();
@@ -62,6 +62,8 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
   const descriptionId = useId();
   const statusId = useId();
   const modal = useRef<HTMLDialogElement>(null);
+  const [manualState, setManualState] = useState<"loading" | "failed" | "empty" | null>(null);
+  const [retry, setRetry] = useState(0);
   const [offer, setOffer] = useState<Offer | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [results, setResults] = useState<Record<string, ExternalAccessRecoveryResult>>({});
@@ -72,48 +74,62 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
   // The request itself is deferred until StrictMode's trial mount has
   // cleaned up. With a panel `request`, the named row is preselected when it
   // is startable (verified and offered without `unavailable`).
-  const claim = (): (() => void) => {
+  const requestKey = request ? `${request.sessionId}\u0000${request.profile}` : null;
+  const requested = useRef(false);
+  useEffect(() => {
+    // Closing a manual request does not trigger a second startup offer.
+    if (!requestKey && requested.current) return;
+    if (requestKey) requested.current = true;
+    let cancelled = false;
     live.current = true;
+    setOffer(null);
+    setManualState(requestKey ? "loading" : null);
+    setResults({}); setPending(false); submitted.current = false;
+    setSelected(new Set());
     const timer = window.setTimeout(async () => {
       try {
-        const { ok, data } = await post({ purpose: request ? "manual" : "auto" });
-        if (!ok) throw new Error("claim unavailable");
-        if (live.current && (request || !requested.current) && (data.overflow || (data.items?.length && data.ticket && Number.isSafeInteger(data.mem_epoch)))) {
-          setOffer(data);
-          if (request) {
-            const key = `${request.sessionId}\u0000${request.profile}`;
-            const startable = (data.items as ExternalAccessRecoveryItem[]).some(item => rowKey(item) === key && item.feishu && !item.unavailable);
-            setSelected(startable ? new Set([key]) : new Set());
-          }
+        const { ok, data } = await post({ purpose: requestKey ? "manual" : "auto" });
+        if (cancelled || !live.current) return;
+        if (!ok || !Array.isArray(data?.items) || (!data.overflow && data.items.length &&
+          (!data.ticket || !Number.isSafeInteger(data.mem_epoch)))) throw new Error("claim unavailable");
+        if (!data.overflow && !data.items.length) {
+          if (requestKey) setManualState("empty");
+          return;
         }
+        if (requestKey && data.items.some((item: ExternalAccessRecoveryItem) =>
+          rowKey(item) === requestKey && item.feishu && !item.unavailable)) setSelected(new Set([requestKey]));
+        setManualState(null);
+        setOffer(data);
       } catch {
-        console.warn("External access recovery unavailable; use the Agent settings to reconnect.");
+        if (cancelled || !live.current) return;
+        if (requestKey) setManualState("failed");
+        else console.warn("External access recovery unavailable; use the Agent settings to reconnect.");
       }
     }, 0);
-    return () => { live.current = false; window.clearTimeout(timer); };
-  };
-  // The startup offer claims once on mount; a panel request opens the list
-  // for that row instead (and again each time the user asks for it).
-  const requestKey = request ? `${request.sessionId}\u0000${request.profile}` : null;
-  const requested = useRef(requestKey !== null);
+    return () => { cancelled = true; live.current = false; window.clearTimeout(timer); };
+  }, [requestKey, retry]);
+  const visible = !!offer || !!manualState;
   useEffect(() => {
-    if (requested.current) return;
-    return claim();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  useEffect(() => {
-    if (!requestKey) return;
-    requested.current = true;
-    setResults({}); setPending(false); submitted.current = false;
-    setSelected(new Set([requestKey]));
-    return claim();
-  }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (offer) modal.current?.showModal();
-  }, [offer]);
+    if (visible && !modal.current?.open) modal.current?.showModal();
+  }, [visible]);
+  const close = () => { live.current = false; setOffer(null); setManualState(null); setSelected(new Set()); onClose?.(); };
+  if (manualState && request) return (
+    <dialog ref={modal} className="decision-modal external-access-recovery-dialog" aria-labelledby={headingId}
+      onCancel={event => { event.preventDefault(); close(); }}>
+      <h2 id={headingId}>{t("externalAccess.recoveryTitle")} · <bdi>{request.profile}</bdi></h2>
+      <p className="external-access-recovery-body" role={manualState === "loading" ? "status" : "alert"}>
+        {t(manualState === "loading" ? "externalAccess.recoveryLoading" : manualState === "empty"
+          ? "externalAccess.recoveryMissing" : "externalAccess.recoveryLoadFailed")}
+      </p>
+      <div className="decision-actions">
+        <button type="button" className="secondary" onClick={close}>{t("common.close")}</button>
+        {manualState !== "loading" && <button type="button" className="primary" onClick={() => setRetry(n => n + 1)}>{t("common.retry")}</button>}
+      </div>
+    </dialog>
+  );
   if (!offer) return null;
   const { items, ticket, mem_epoch } = offer;
-  const close = () => { live.current = false; setOffer(null); setSelected(new Set()); onClose?.(); };
+  const missing = requestKey && !offer.overflow && !items.some(item => item.feishu && rowKey(item) === requestKey);
   const informational = !items.some(item => item.feishu);
   const chosen = items.filter(item => item.feishu && !item.unavailable && selected.has(rowKey(item)));
   const decidedCount = Object.values(results).filter(r => r.status !== "sending" && r.status !== "skipped").length;
@@ -177,6 +193,7 @@ export default function ExternalAccessRecoveryDialog({ request, onClose }: {
         <p id={descriptionId} className="external-access-recovery-body">
           {offer.overflow ? t("externalAccess.recoveryOverflow") : t(informational ? "externalAccess.recoveryInfoBody" : "externalAccess.recoveryBody")}
         </p>
+        {missing && <p role="alert">{t("externalAccess.recoveryMissing")}</p>}
         {!offer.overflow && <ul className="external-access-recovery-list">
           {items.map((item) => {
             const key = rowKey(item);
