@@ -12,8 +12,13 @@ export const ChoiceReceiptContext = createContext<{
   choicesByTurn: ReadonlyMap<string, Choice[]>;
   sessionId: string;
   /** Deletes the recorded reply entry where the stream echo shows it (the
-   * bubble's own per-message delete is absent there). */
-  deleteEntry?: (entry: WebTurnUserEntry) => void;
+   * bubble's own per-message delete is absent there); `disabled` follows the
+   * same lock as the bubble's control. */
+  deleteEntry?: (entry: WebTurnUserEntry) => { run: () => void; disabled: boolean };
+  /** The one owner of a rendered receipt for the entry at this role index:
+   * "echo" when the work-stream echo shows it, "bubble" when the user bubble
+   * does, null when the entry is not a settled reply. */
+  ownerFor: (roleIndex: number) => "echo" | "bubble" | null;
 } | null>(null);
 
 /** The Host stamps the reply of a settled Agent question onto the user entry
@@ -147,7 +152,7 @@ export function choiceOutcomeLabel(choice: Choice, t: typeof import("./i18n").t)
 /// block, so the user sees what was asked and what was sent without a card.
 /// Rendered in place of the user entry that carries the reply, so it is never
 /// a second copy and never needs its own frame or header.
-export function ChoiceReplyReceipt({ choice, onDelete }: { choice: Choice; onDelete?: () => void }) {
+export function ChoiceReplyReceipt({ choice, onDelete }: { choice: Choice; onDelete?: { run: () => void; disabled: boolean } | undefined }) {
   const t = useT();
   const label = choiceOutcomeLabel(choice, t);
   if (!label) return null;
@@ -159,7 +164,7 @@ export function ChoiceReplyReceipt({ choice, onDelete }: { choice: Choice; onDel
       <span>{label}</span>
       {/* In the work-stream echo the bubble's delete affordance is absent;
           keep the recorded reply deletable where it is shown. */}
-      {onDelete && <button type="button" className="chat-message-delete user-message-delete" title="Delete this message from the conversation and raw chat log" aria-label="Delete user message" onClick={onDelete}><Trash2 size={13} /></button>}
+      {onDelete && <button type="button" className="chat-message-delete user-message-delete" title="Delete this message from the conversation and raw chat log" aria-label="Delete user message" disabled={onDelete.disabled} onClick={onDelete.run}><Trash2 size={13} /></button>}
     </div>
   </div>;
 }

@@ -652,6 +652,9 @@ export type Activity = {
   /** For `user_supplement`: the full user entry (text, attachments, roles)
    * so the work stream renders the same header/body as the user frame. */
   userEntry?: WebTurnUserEntry;
+  /** Its position among the Turn's user entries, so the echo and the bubble
+   * agree on which of the two owns a rendered receipt. */
+  userEntryRoleIndex?: number;
   tone: "thinking" | "action" | "notice" | "warning" | "error";
   title: string;
   detail?: string;

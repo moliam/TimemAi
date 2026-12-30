@@ -15296,17 +15296,18 @@ const TurnInteraction = memo(function TurnInteraction({
     () => turnFileChangesSummary(turn.file_changes) ?? EMPTY_TURN_EDITS_SUMMARY,
     [turn.file_changes],
   );
+  const streamEchoRoleIndexes = useMemo(
+    () => new Set(turn.user_entries.flatMap((entry, roleIndex) =>
+      entry.kind === "supplement" || isStreamMailEntry(entry) ? [roleIndex] : [])),
+    [turn.user_entries],
+  );
   const supplementItems = useMemo(
     () =>
       turn.user_entries
         .map((entry, roleIndex) => ({ entry, roleIndex }))
         .filter(
-          ({ entry }) =>
-            entry.kind === "supplement" || isStreamMailEntry(entry),
+          ({ roleIndex }) => streamEchoRoleIndexes.has(roleIndex),
         )
-        // A settled Agent question's reply stays in the stream: in stream
-        // layout the echo is where its receipt renders (chronological, next
-        // to the live answer), and the bubble omits the entry — one copy.
         .map(({ entry, roleIndex }) => ({
           type: "supplement" as const,
           key: `user-supplement-${entry.created_at_ms}-${roleIndex}`,
@@ -15320,6 +15321,7 @@ const TurnInteraction = memo(function TurnInteraction({
             title: "",
             detail: entry.text,
             userEntry: entry,
+            userEntryRoleIndex: roleIndex,
             createdAt: entry.created_at_ms,
             timelineSeq: entry.timeline_seq,
           },
@@ -15667,27 +15669,36 @@ const TurnInteraction = memo(function TurnInteraction({
   const workFrameShown = showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0);
   const settledReceiptsInFrame = workFrameShown && workStreamVisible ? unreceiptedReceipts : [];
   const settledReceiptsOutsideFrame = settledReceiptsInFrame.length > 0 ? [] : unreceiptedReceipts;
-  // A recorded reply renders exactly once: in stream layout the work-stream
-  // echo owns it (chronological, beside the live answer the thread follows);
-  // in frame layout the user bubble owns it, at the entry's own position.
-  const receiptInStream = streamRetentionActive;
+  // A recorded reply renders exactly once, under one owner. The work-stream
+  // echo owns it only when that very entry has a retained echo and the stream
+  // layout is live (chronological, beside the answer the thread follows);
+  // otherwise the user bubble owns it at the entry's own position. A post-end
+  // reply is a new Turn's `task` entry — it has no echo, so it stays in the
+  // bubble like any task, never hidden.
+  const receiptOwnerFor = (roleIndex: number): "echo" | "bubble" | null => {
+    const entry = turn.user_entries[roleIndex];
+    if (!entry || !choiceSettledForEntry(entry, choicesByTurn, sessionId)) return null;
+    return streamRetentionActive && streamEchoRoleIndexes.has(roleIndex) ? "echo" : "bubble";
+  };
   const receiptScope = useMemo(
     () => ({
       choicesByTurn,
       sessionId,
-      // The stream echo has no bubble hover control: the receipt carries the
-      // same per-message delete the bubble offers for the recorded entry.
-      deleteEntry: receiptInStream
-        ? (entry: WebTurnUserEntry) => onRequestMessageDelete({
-            sessionId,
-            turnId: turn.turn_id,
-            role: "user",
-            roleIndex: turn.user_entries.indexOf(entry),
-            preview: entry.text,
-          })
-        : undefined,
+      // The stream echo has no bubble hover control: a receipt it owns
+      // carries the same per-message delete, under the same lock as the bubble.
+      deleteEntry: (entry: WebTurnUserEntry) => ({
+        run: () => onRequestMessageDelete({
+          sessionId,
+          turnId: turn.turn_id,
+          role: "user",
+          roleIndex: turn.user_entries.indexOf(entry),
+          preview: entry.text,
+        }),
+        disabled: !canDeleteConversationContent,
+      }),
+      ownerFor: receiptOwnerFor,
     }),
-    [choicesByTurn, sessionId, receiptInStream, onRequestMessageDelete, turn.turn_id, turn.user_entries],
+    [choicesByTurn, sessionId, canDeleteConversationContent, onRequestMessageDelete, turn.turn_id, turn.user_entries, streamRetentionActive, streamEchoRoleIndexes],
   );
   return (
     <ArtifactScope value={scope}>
@@ -15700,6 +15711,9 @@ const TurnInteraction = memo(function TurnInteraction({
         <section className="turn-user-frame" data-user-message-anchor>
           <div className={`turn-user-content${systemOnlyFrame ? " system-only" : ""}`}>
             {visibleUserEntries.map(({ entry, roleIndex, systemKind }) => (
+              // When the work-stream echo owns the receipt, the bubble has
+              // nothing of this entry to show: no wrapper, time or control.
+              receiptOwnerFor(roleIndex) === "echo" ? null :
               <div
                 className={`turn-user-entry ${systemKind ?? entry.kind}${systemKind ? " system-triggered" : ""}`}
                 key={`${entry.created_at_ms}-${roleIndex}`}
@@ -15722,12 +15736,10 @@ const TurnInteraction = memo(function TurnInteraction({
                 >
                   <Trash2 size={13} />
                 </button>
-                {receiptInStream && choiceSettledForEntry(entry, choicesByTurn, sessionId) ? null : (
-                  choiceSettledForEntry(entry, choicesByTurn, sessionId) ? (
-                    <ChoiceReplyReceipt choice={choiceSettledForEntry(entry, choicesByTurn, sessionId)!} />
-                  ) : (
-                    <UserEntryContent entry={entry} />
-                  )
+                {receiptOwnerFor(roleIndex) === "bubble" ? (
+                  <ChoiceReplyReceipt choice={choiceSettledForEntry(entry, choicesByTurn, sessionId)!} />
+                ) : (
+                  <UserEntryContent entry={entry} />
                 )}
                 {systemKind === "mailbox" ? null : <time
                   className="turn-entry-time"
@@ -18446,6 +18458,8 @@ function LiveTurnUsage({ turn }: { turn: WebTurn }) {
 function ActivityView({ activity, enterPulse = false }: { activity: Activity; enterPulse?: boolean }) {
   const receiptScope = useContext(ChoiceReceiptContext);
   const receiptChoice = activity.kind === "user_supplement" && activity.userEntry && receiptScope
+    && activity.userEntryRoleIndex !== undefined
+    && receiptScope.ownerFor(activity.userEntryRoleIndex) === "echo"
     ? choiceSettledForEntry(activity.userEntry, receiptScope.choicesByTurn, receiptScope.sessionId)
     : null;
   if (activity.kind === "published_diagram" && activity.artifactId)
@@ -18489,7 +18503,7 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
             receiptChoice ? (
               <ChoiceReplyReceipt
                 choice={receiptChoice}
-                onDelete={receiptScope?.deleteEntry && receiptEntry ? () => receiptScope.deleteEntry!(receiptEntry) : undefined}
+                onDelete={receiptScope?.deleteEntry && receiptEntry ? receiptScope.deleteEntry(receiptEntry) : undefined}
               />
             ) : (
               <UserEntryContent entry={activity.userEntry} />

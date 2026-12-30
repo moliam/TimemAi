@@ -550,21 +550,28 @@ It must not contain:
   the entry renders once, in place, as `ChoiceReplyReceipt` — the question as
   text plus the outcome line (`choiceOutcomeLabel`, bilingual, undelivered
   picks named as such) — in the user bubble at the entry's own position, in
-  every Turn state, exactly once: while the stream layout owns the timeline
-  (stream mode, not archived) the work-stream echo renders it at the entry's
-  chronological place beside the live answer the thread follows — in a long
-  Turn the bubble at the top can be thousands of pixels away — and the bubble
-  omits the entry, keeping one history anchor and the echo's own delete
-  control for that entry; in frame layout the bubble renders it at the
-  entry's position and the echo is dropped. The history row text and
-  `user_message_history.ts` are unchanged (anchors stay 1:1). A settled card
-  alone never opens the work frame or its "working" header/timer (the frame
-  visibility condition no longer reads settled choices). A reply entry whose
-  card the projection no longer carries, or that is pending again, renders
-  exactly as before (`[Supplement]` + verbatim text) — and a Turn rerenders
-  when a referenced card changes or is evicted, even when that card belongs
-  to another Turn (`areTurnInteractionPropsEqual` compares the resolved
-  receipt of every entry that carries a `choice:` command id). A settled
+  every Turn state, exactly once, under one owner (`receiptOwnerFor`, shared
+  with the echo through `ChoiceReceiptContext.ownerFor`): the work-stream
+  echo owns it only when that very entry has a retained echo (a `supplement`
+  or stream-mail entry) AND the stream layout is live — rendered at the
+  entry's chronological place beside the answer the thread follows, which in
+  a long Turn keeps it in the viewport while the bubble at the top is
+  thousands of pixels away; the bubble then renders nothing of that entry
+  (no wrapper, time or control), the history anchor count is unchanged and
+  the echo carries the entry's own delete, disabled under the same
+  working/interaction lock as the bubble's. Otherwise the bubble owns it at
+  the entry's position and the echo (if any) stays the verbatim supplement —
+  a post-end reply is a new Turn's `task` entry, which has no echo and so is
+  never hidden. The history row text and `user_message_history.ts` are
+  unchanged (anchors stay 1:1). A settled card alone never opens the work
+  frame or its "working" header/timer (the frame visibility condition no
+  longer reads settled choices). A reply entry whose card the projection no
+  longer carries, or that is pending again, renders exactly as before
+  (verbatim text, with the supplement tag only for `supplement` entries) —
+  and a Turn rerenders when a referenced card changes or is evicted, even
+  when that card belongs to another Turn (`areTurnInteractionPropsEqual`
+  compares the resolved receipt of every entry that carries a `choice:`
+  command id). A settled
   card with no entry shows one bare receipt without header while the Host
   projects the Turn as working — inside the work frame only while its stream
   panel is expanded (a user-collapsed frame's folded panel carries pending
