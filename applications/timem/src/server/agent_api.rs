@@ -542,7 +542,6 @@ fn submit_scoped_after_stage(
                         .as_deref()
                         .is_some_and(|id| id.starts_with(COMMAND_PREFIX))
             }) || session.cancelling_turn_id.as_deref() == Some(id)
-                || session.pending_work_instruction_turn.is_some()
             {
                 return Err("session_busy".into());
             }

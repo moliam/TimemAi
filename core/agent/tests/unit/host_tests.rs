@@ -7,38 +7,16 @@ fn noop_turn_ui_defaults_are_noninteractive() {
     assert!(!ui.take_cancel_request());
     assert!(ui.drain_user_supplements().is_empty());
     assert!(ui.request_round_limit_continue(RoundLimitDecisionRequest::new(50)));
-    assert!(ui.can_request_output_expansion());
-    assert!(ui.request_expand_output_tokens(OutputExpansionRequest::new(10_000)));
 }
 
 #[test]
 fn turn_ui_default_callbacks_follow_host_decision_policy() {
     let mut ui = NoopTurnUi;
-    let approval = ApprovalRequest {
-        approval_id: "approval_1".to_string(),
-        action: "run_bash".to_string(),
-        command: "printf ok".to_string(),
-        reason: "requires_approval".to_string(),
-        risk: "local_command".to_string(),
-    };
     let round = RoundLimitDecisionRequest::new(20);
-    let expansion = OutputExpansionRequest::new(10_000);
 
-    assert_eq!(
-        ui.request_user_approval(&approval),
-        HostDecisionRequest::UserApproval(approval)
-            .safe_default()
-            .as_bool()
-    );
     assert_eq!(
         ui.request_round_limit_continue(round),
         HostDecisionRequest::RoundLimitContinue(round)
-            .safe_default()
-            .as_bool()
-    );
-    assert_eq!(
-        ui.request_expand_output_tokens(expansion),
-        HostDecisionRequest::OutputExpansion(expansion)
             .safe_default()
             .as_bool()
     );
@@ -59,21 +37,9 @@ fn turn_ui_specific_requests_delegate_to_generic_host_decision() {
     }
 
     let mut ui = DeclineAll::default();
-    let approval = ApprovalRequest {
-        approval_id: "approval_1".to_string(),
-        action: "run_bash".to_string(),
-        command: "printf ok".to_string(),
-        reason: "requires_approval".to_string(),
-        risk: "local_command".to_string(),
-    };
 
-    assert!(!ui.request_user_approval(&approval));
     assert!(!ui.request_round_limit_continue(RoundLimitDecisionRequest::new(20)));
-    assert!(!ui.request_expand_output_tokens(OutputExpansionRequest::new(10_000)));
-    assert_eq!(
-        ui.seen,
-        vec!["user_approval", "round_limit_continue", "output_expansion"]
-    );
+    assert_eq!(ui.seen, vec!["round_limit_continue"]);
 }
 
 #[test]
@@ -210,13 +176,7 @@ fn turn_ui_decision_requests_are_structured_and_ui_neutral() {
     assert_eq!(round.recharge_rounds, 20);
     assert!(round.keep_task_context);
 
-    let output = OutputExpansionRequest::new(10_000);
-    assert_eq!(output.current_tokens, 10_000);
-    assert_eq!(output.increment_tokens, 10_000);
-    assert_eq!(output.expanded_tokens(), 20_000);
-    assert!(output.retry_same_turn);
-
-    let debug = format!("{round:?} {output:?}");
+    let debug = format!("{round:?}");
     for forbidden in ["继续", "停止", "增加", "重试", "[", "\x1b"] {
         assert!(
             !debug.contains(forbidden),
@@ -228,44 +188,20 @@ fn turn_ui_decision_requests_are_structured_and_ui_neutral() {
 #[test]
 fn host_decision_request_exposes_ui_neutral_policy_metadata() {
     let requests = [
-        HostDecisionRequest::UserApproval(ApprovalRequest {
-            approval_id: "approval_1".to_string(),
-            action: "run_bash".to_string(),
-            command: "printf ok".to_string(),
-            reason: "requires_approval".to_string(),
-            risk: "local_command".to_string(),
-        }),
         HostDecisionRequest::RoundLimitContinue(RoundLimitDecisionRequest::new(20)),
-        HostDecisionRequest::OutputExpansion(OutputExpansionRequest::new(10_000)),
         HostDecisionRequest::StaleContextContinue(StaleContextDecisionRequest {
             idle: Duration::from_secs(3 * 60 * 60),
             dynamic_context_tokens: 10_001,
             continue_keeps_dynamic_context: true,
             decline_clears_dynamic_context: true,
         }),
-        HostDecisionRequest::WorkInstructionLoad(WorkInstructionLoadRequest {
-            directory: "/tmp/project".into(),
-            file_names: vec!["AGENTS.md".to_string()],
-        }),
     ];
 
-    assert_eq!(requests[0].kind(), "user_approval");
-    assert_eq!(requests[1].kind(), "round_limit_continue");
-    assert_eq!(requests[2].kind(), "output_expansion");
-    assert_eq!(requests[3].kind(), "stale_context_continue");
-    assert_eq!(requests[4].kind(), "work_instruction_load");
-    assert!(requests[..4]
-        .iter()
-        .all(|request| request.timeout().is_none()));
-    assert_eq!(
-        requests[4].timeout(),
-        Some(DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT)
-    );
+    assert_eq!(requests[0].kind(), "round_limit_continue");
+    assert_eq!(requests[1].kind(), "stale_context_continue");
+    assert!(requests.iter().all(|request| request.timeout().is_none()));
     assert_eq!(requests[0].safe_default(), HostDecisionDefault::Accept);
-    assert_eq!(requests[1].safe_default(), HostDecisionDefault::Accept);
-    assert_eq!(requests[2].safe_default(), HostDecisionDefault::Accept);
-    assert_eq!(requests[3].safe_default(), HostDecisionDefault::Decline);
-    assert_eq!(requests[4].safe_default(), HostDecisionDefault::Decline);
+    assert_eq!(requests[1].safe_default(), HostDecisionDefault::Decline);
 
     let debug = format!("{requests:?}");
     for forbidden in ["继续", "停止", "加载", "\x1b"] {
@@ -274,83 +210,6 @@ fn host_decision_request_exposes_ui_neutral_policy_metadata() {
             "core host request metadata leaked UI text {forbidden:?}: {debug}"
         );
     }
-}
-
-#[test]
-fn host_decision_requests_can_be_published_as_topic_events() {
-    let request = HostDecisionRequest::WorkInstructionLoad(WorkInstructionLoadRequest {
-        directory: "/tmp/project".into(),
-        file_names: vec!["AGENTS.md".to_string(), "CLAUDE.md".to_string()],
-    });
-
-    let event = request.topic_event_with_request_id("session_a", "request_1");
-    assert_eq!(event.session_id, "session_a");
-    assert_eq!(event.topic.name, "core.work_instruction_load");
-    assert_eq!(event.topic.attributes["name"], event.topic.name);
-    assert_eq!(event.topic.attributes["expects_reply"], true);
-    assert_eq!(event.request_id(), Some("request_1"));
-    assert!(event.expects_reply());
-    assert!(event.is_blocking_request());
-    assert_eq!(event.state.name(), "waiting_user_with_timeout");
-    assert_eq!(
-        event.state.timeout_ms(),
-        Some(DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT.as_millis())
-    );
-    assert_eq!(event.state_payload()["name"], "waiting_user_with_timeout");
-    assert_eq!(
-        event.state_payload()["timeout_ms"].as_u64(),
-        Some(DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT.as_millis() as u64)
-    );
-    assert_eq!(event.payload["kind"], "work_instruction_load");
-    assert_eq!(event.payload["request_id"], "request_1");
-    assert_eq!(event.payload["safe_default"], "decline");
-    assert_eq!(
-        event.payload["timeout_ms"].as_u64(),
-        Some(DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT.as_millis() as u64)
-    );
-    assert_eq!(event.payload["request"]["directory"], "/tmp/project");
-    assert_eq!(event.payload["request"]["file_names"][0], "AGENTS.md");
-    assert_eq!(
-        event.wire_payload(),
-        json!({
-            "session_id": "session_a",
-            "topic": {
-                "name": CORE_TOPIC_WORK_INSTRUCTION_LOAD,
-                "attributes": {
-                    "name": CORE_TOPIC_WORK_INSTRUCTION_LOAD,
-                    "kind": "work_instruction_load",
-                    "expects_reply": true,
-                },
-            },
-            "state": {
-                "name": "waiting_user_with_timeout",
-                "timeout_ms": DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT.as_millis(),
-            },
-            "payload": {
-                "kind": "work_instruction_load",
-                "request_id": "request_1",
-                "safe_default": "decline",
-                "timeout_ms": DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT.as_millis(),
-                "request": {
-                    "directory": "/tmp/project",
-                    "file_names": ["AGENTS.md", "CLAUDE.md"],
-                },
-            },
-        })
-    );
-    assert_eq!(
-        event.as_host_decision_request(),
-        Some(CoreHostDecisionRequestTopic {
-            session_id: "session_a".to_string(),
-            kind: "work_instruction_load",
-            state: CoreSessionState::WaitingUserWithTimeout {
-                timeout: DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT,
-            },
-            safe_default: HostDecisionDefault::Decline,
-            timeout: Some(DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT),
-            request,
-        })
-    );
 }
 
 #[test]
@@ -403,31 +262,13 @@ fn work_instruction_load_status_can_be_published_as_topic_event() {
 #[test]
 fn host_decision_request_topic_accessor_round_trips_all_request_kinds() {
     let requests = [
-        HostDecisionRequest::UserApproval(ApprovalRequest {
-            approval_id: "approval_1".to_string(),
-            action: "run_bash".to_string(),
-            command: "printf ok".to_string(),
-            reason: "requires_approval".to_string(),
-            risk: "local_command".to_string(),
-        }),
         HostDecisionRequest::RoundLimitContinue(RoundLimitDecisionRequest::new(20)),
-        HostDecisionRequest::OutputExpansion(OutputExpansionRequest::new(10_000)),
         HostDecisionRequest::StaleContextContinue(StaleContextDecisionRequest {
             idle: Duration::from_secs(3 * 60 * 60),
             dynamic_context_tokens: 10_001,
             continue_keeps_dynamic_context: true,
             decline_clears_dynamic_context: true,
         }),
-        HostDecisionRequest::WorkInstructionLoad(WorkInstructionLoadRequest {
-            directory: "/tmp/project".into(),
-            file_names: vec!["AGENTS.md".to_string(), "CLAUDE.md".to_string()],
-        }),
-        HostDecisionRequest::LongRunningCommandContinue(LongRunningCommandContinueRequest::new(
-            "run_bash",
-            "sleep 120",
-            Duration::from_secs(65),
-            None,
-        )),
     ];
 
     for request in requests {
@@ -457,24 +298,21 @@ fn host_decision_request_topic_accessor_round_trips_all_request_kinds() {
 
 #[test]
 fn topic_reply_correlates_to_blocking_request_topic() {
-    let request = HostDecisionRequest::WorkInstructionLoad(WorkInstructionLoadRequest {
-        directory: "/tmp/project".into(),
-        file_names: vec!["AGENTS.md".to_string()],
-    });
+    let request = HostDecisionRequest::RoundLimitContinue(RoundLimitDecisionRequest::new(20));
     let event = request.topic_event_with_request_id("session_a", "request_1");
 
     let reply = TopicReply::for_decision_request(&event, HostDecision::Accept)
         .expect("blocking request should accept a topic reply");
 
     assert_eq!(reply.session_id, "session_a");
-    assert_eq!(reply.topic_name, CORE_TOPIC_WORK_INSTRUCTION_LOAD);
+    assert_eq!(reply.topic_name, CORE_TOPIC_ROUND_LIMIT_REQUEST);
     assert_eq!(reply.request_id.as_deref(), Some("request_1"));
     assert_eq!(reply.decision, HostDecision::Accept);
     assert_eq!(
         reply.wire_payload(),
         json!({
             "session_id": "session_a",
-            "topic_name": CORE_TOPIC_WORK_INSTRUCTION_LOAD,
+            "topic_name": CORE_TOPIC_ROUND_LIMIT_REQUEST,
             "request_id": "request_1",
             "decision": "accept",
             "payload": {

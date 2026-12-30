@@ -2,10 +2,8 @@ use crate::{
     context_policy::StaleContextDecisionRequest,
     notification::{CoreActionKind, CoreMemoryActivity, CoreNotification},
     redaction::redact_value,
-    work_instructions::{
-        WorkInstructionLoadReport, WorkInstructionLoadRequest, WorkInstructionLoadStatus,
-    },
-    ApprovalRequest, CoreProfile, UsageStats,
+    work_instructions::{WorkInstructionLoadReport, WorkInstructionLoadStatus},
+    CoreProfile, UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,8 +15,6 @@ pub use timem_ui_contract::projections::{
     session_worker_default_display_name, CoreGlobalWorkerStatus, CoreSessionWorkerIdentity,
     CoreSessionWorkerWorkspace,
 };
-
-pub const DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Host receipt for one external reply submission. It confirms only that the
 /// reply was bound to the named pending request; whether it is actually sent
@@ -348,57 +344,6 @@ pub enum RoundLimitResolution {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutputExpansionRequest {
-    pub current_tokens: u32,
-    pub increment_tokens: u32,
-    pub retry_same_turn: bool,
-}
-
-impl OutputExpansionRequest {
-    pub fn new(current_tokens: u32) -> Self {
-        Self {
-            current_tokens,
-            increment_tokens: 10_000,
-            retry_same_turn: true,
-        }
-    }
-
-    pub fn expanded_tokens(self) -> u32 {
-        self.current_tokens.saturating_add(self.increment_tokens)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum OutputExpansionResolution {
-    RetryWithExpandedLimit { max_llm_output_tokens: u32 },
-    Stop(TurnStopSummary),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LongRunningCommandContinueRequest {
-    pub action: String,
-    pub command: String,
-    pub elapsed: Duration,
-    pub timeout_ms: Option<i64>,
-}
-
-impl LongRunningCommandContinueRequest {
-    pub fn new(
-        action: impl Into<String>,
-        command: impl Into<String>,
-        elapsed: Duration,
-        timeout_ms: Option<i64>,
-    ) -> Self {
-        Self {
-            action: action.into(),
-            command: command.into(),
-            elapsed,
-            timeout_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreSessionState {
     Running,
     WaitingModel,
@@ -491,12 +436,9 @@ pub const EXTERNAL_REPLY_MAX_BYTES: usize = 8 * 1024;
 /// recipient's inbox and awaiting a read receipt on the sender side.
 pub const MAILBOX_DEFAULT_QUEUE_TIMEOUT_SECS: i64 = 300;
 pub const MAILBOX_DEFAULT_RESP_TIMEOUT_SECS: i64 = 600;
-pub const CORE_TOPIC_USER_APPROVAL_REQUEST: &str = "core.user.approval.request";
 pub const CORE_TOPIC_ROUND_LIMIT_REQUEST: &str = "core.user.round_limit.request";
-pub const CORE_TOPIC_OUTPUT_EXPAND_REQUEST: &str = "core.user.output_expand.request";
 pub const CORE_TOPIC_STALE_CONTEXT_REQUEST: &str = "core.user.stale_context.request";
 pub const CORE_TOPIC_WORK_INSTRUCTION_LOAD: &str = "core.work_instruction_load";
-pub const CORE_TOPIC_LONG_RUNNING_COMMAND_REQUEST: &str = "core.user.long_running_command.request";
 static TOPIC_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1509,7 +1451,6 @@ fn path_string(path: impl AsRef<Path>) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicReply {
-    pub always_allow: bool,
     pub session_id: String,
     pub topic_name: String,
     pub request_id: Option<String>,
@@ -1533,7 +1474,6 @@ impl TopicReply {
         payload: Value,
     ) -> Self {
         Self {
-            always_allow: false,
             session_id: session_id.into(),
             topic_name: topic_name.into(),
             request_id: None,
@@ -1544,11 +1484,6 @@ impl TopicReply {
 
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request_id = Some(request_id.into());
-        self
-    }
-
-    pub fn with_always_allow(mut self) -> Self {
-        self.always_allow = true;
         self
     }
 
@@ -1645,57 +1580,33 @@ impl From<HostDecisionDefault> for HostDecision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostDecisionRequest {
-    UserApproval(ApprovalRequest),
     RoundLimitContinue(RoundLimitDecisionRequest),
-    OutputExpansion(OutputExpansionRequest),
     StaleContextContinue(StaleContextDecisionRequest),
-    WorkInstructionLoad(WorkInstructionLoadRequest),
-    LongRunningCommandContinue(LongRunningCommandContinueRequest),
 }
 
 impl HostDecisionRequest {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::UserApproval(_) => "user_approval",
             Self::RoundLimitContinue(_) => "round_limit_continue",
-            Self::OutputExpansion(_) => "output_expansion",
             Self::StaleContextContinue(_) => "stale_context_continue",
-            Self::WorkInstructionLoad(_) => "work_instruction_load",
-            Self::LongRunningCommandContinue(_) => "long_running_command_continue",
         }
     }
 
     pub fn safe_default(&self) -> HostDecisionDefault {
         match self {
-            Self::UserApproval(_)
-            | Self::RoundLimitContinue(_)
-            | Self::OutputExpansion(_)
-            | Self::LongRunningCommandContinue(_) => HostDecisionDefault::Accept,
-            Self::StaleContextContinue(_) | Self::WorkInstructionLoad(_) => {
-                HostDecisionDefault::Decline
-            }
+            Self::RoundLimitContinue(_) => HostDecisionDefault::Accept,
+            Self::StaleContextContinue(_) => HostDecisionDefault::Decline,
         }
     }
 
     pub fn timeout(&self) -> Option<Duration> {
-        match self {
-            Self::WorkInstructionLoad(_) => Some(DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT),
-            Self::UserApproval(_)
-            | Self::RoundLimitContinue(_)
-            | Self::OutputExpansion(_)
-            | Self::StaleContextContinue(_)
-            | Self::LongRunningCommandContinue(_) => None,
-        }
+        None
     }
 
     pub fn topic_name(&self) -> &'static str {
         match self {
-            Self::UserApproval(_) => CORE_TOPIC_USER_APPROVAL_REQUEST,
             Self::RoundLimitContinue(_) => CORE_TOPIC_ROUND_LIMIT_REQUEST,
-            Self::OutputExpansion(_) => CORE_TOPIC_OUTPUT_EXPAND_REQUEST,
             Self::StaleContextContinue(_) => CORE_TOPIC_STALE_CONTEXT_REQUEST,
-            Self::WorkInstructionLoad(_) => CORE_TOPIC_WORK_INSTRUCTION_LOAD,
-            Self::LongRunningCommandContinue(_) => CORE_TOPIC_LONG_RUNNING_COMMAND_REQUEST,
         }
     }
 
@@ -2043,39 +1954,16 @@ where
 
 fn decision_request_payload(request: &HostDecisionRequest) -> Value {
     match request {
-        HostDecisionRequest::UserApproval(approval) => json!({
-            "approval_id": approval.approval_id,
-            "action": approval.action,
-            "command": approval.command,
-            "reason": approval.reason,
-            "risk": approval.risk,
-        }),
         HostDecisionRequest::RoundLimitContinue(round) => json!({
             "max_rounds": round.max_rounds,
             "recharge_rounds": round.recharge_rounds,
             "keep_task_context": round.keep_task_context,
-        }),
-        HostDecisionRequest::OutputExpansion(expansion) => json!({
-            "current_tokens": expansion.current_tokens,
-            "increment_tokens": expansion.increment_tokens,
-            "expanded_tokens": expansion.expanded_tokens(),
-            "retry_same_turn": expansion.retry_same_turn,
         }),
         HostDecisionRequest::StaleContextContinue(stale) => json!({
             "idle_ms": stale.idle.as_millis(),
             "dynamic_context_tokens": stale.dynamic_context_tokens,
             "continue_keeps_dynamic_context": stale.continue_keeps_dynamic_context,
             "decline_clears_dynamic_context": stale.decline_clears_dynamic_context,
-        }),
-        HostDecisionRequest::WorkInstructionLoad(work) => json!({
-            "directory": work.directory.display().to_string(),
-            "file_names": work.file_names,
-        }),
-        HostDecisionRequest::LongRunningCommandContinue(command) => json!({
-            "action": command.action,
-            "command": command.command,
-            "elapsed_ms": command.elapsed.as_millis(),
-            "timeout_ms": command.timeout_ms,
         }),
     }
 }
@@ -2090,25 +1978,11 @@ fn host_decision_default_from_name(value: &str) -> Option<HostDecisionDefault> {
 
 fn host_decision_request_from_payload(kind: &str, payload: &Value) -> Option<HostDecisionRequest> {
     match kind {
-        "user_approval" => Some(HostDecisionRequest::UserApproval(ApprovalRequest {
-            approval_id: payload["approval_id"].as_str()?.to_string(),
-            action: payload["action"].as_str()?.to_string(),
-            command: payload["command"].as_str()?.to_string(),
-            reason: payload["reason"].as_str()?.to_string(),
-            risk: payload["risk"].as_str()?.to_string(),
-        })),
         "round_limit_continue" => Some(HostDecisionRequest::RoundLimitContinue(
             RoundLimitDecisionRequest {
                 max_rounds: payload["max_rounds"].as_u64()? as u32,
                 recharge_rounds: payload["recharge_rounds"].as_u64()? as u32,
                 keep_task_context: payload["keep_task_context"].as_bool()?,
-            },
-        )),
-        "output_expansion" => Some(HostDecisionRequest::OutputExpansion(
-            OutputExpansionRequest {
-                current_tokens: payload["current_tokens"].as_u64()? as u32,
-                increment_tokens: payload["increment_tokens"].as_u64()? as u32,
-                retry_same_turn: payload["retry_same_turn"].as_bool()?,
             },
         )),
         "stale_context_continue" => Some(HostDecisionRequest::StaleContextContinue(
@@ -2119,24 +1993,6 @@ fn host_decision_request_from_payload(kind: &str, payload: &Value) -> Option<Hos
                     .as_bool()?,
                 decline_clears_dynamic_context: payload["decline_clears_dynamic_context"]
                     .as_bool()?,
-            },
-        )),
-        "work_instruction_load" => Some(HostDecisionRequest::WorkInstructionLoad(
-            WorkInstructionLoadRequest {
-                directory: payload["directory"].as_str()?.into(),
-                file_names: payload["file_names"]
-                    .as_array()?
-                    .iter()
-                    .map(|item| item.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()?,
-            },
-        )),
-        "long_running_command_continue" => Some(HostDecisionRequest::LongRunningCommandContinue(
-            LongRunningCommandContinueRequest {
-                action: payload["action"].as_str()?.to_string(),
-                command: payload["command"].as_str()?.to_string(),
-                elapsed: Duration::from_millis(payload["elapsed_ms"].as_u64()?),
-                timeout_ms: payload.get("timeout_ms").and_then(Value::as_i64),
             },
         )),
         _ => None,
@@ -2496,29 +2352,9 @@ pub trait TurnUi {
         })
     }
 
-    fn request_user_approval(&mut self, request: &ApprovalRequest) -> bool {
-        self.request_host_decision(HostDecisionRequest::UserApproval(request.clone()))
-            .as_bool()
-    }
-
     fn request_round_limit_continue(&mut self, request: RoundLimitDecisionRequest) -> bool {
         self.request_host_decision(HostDecisionRequest::RoundLimitContinue(request))
             .as_bool()
-    }
-
-    fn can_request_output_expansion(&mut self) -> bool {
-        HostDecisionDefault::Accept.as_bool()
-    }
-
-    fn request_expand_output_tokens(&mut self, request: OutputExpansionRequest) -> bool {
-        self.request_host_decision(HostDecisionRequest::OutputExpansion(request))
-            .as_bool()
-    }
-
-    /// Returns true if the host signaled "always allow bash" during the last
-    /// approval decision. The flag is consumed (reset) on each call.
-    fn take_bash_always_allow(&mut self) -> bool {
-        false
     }
 }
 

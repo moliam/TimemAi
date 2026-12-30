@@ -1,5 +1,5 @@
 use super::*;
-use crate::{host::*, ActionStatus, BashApprovalMode, CoreProfile};
+use crate::{host::*, ActionStatus, CoreProfile};
 use serde_json::json;
 use std::fs;
 
@@ -78,9 +78,7 @@ fn run(core: &mut AgentCore, sink: &mut Sink, raw_input: Value) -> ActionOutcome
         call_id: "test".into(),
         raw_input,
     };
-    let ActionExecution::Completed(out) = core.execute_action(action, sink) else {
-        panic!("unexpected approval")
-    };
+    let ActionExecution::Completed(out) = core.execute_action(action, sink);
     out
 }
 #[test]
@@ -190,12 +188,6 @@ fn shell_stdin_is_literal_bounded_and_preflighted() {
     let path = root.join("input");
     let payload = format!("{}\n$(echo NOT_A_COMMAND)\n", "a".repeat(48000));
     let plan = json!({"parts":[{"text":payload}],"run_bash":{"cmd":format!("cat > {}",path.display()),"edit":[path]}});
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    assert_eq!(
-        run(&mut core, &mut sink, plan.clone()).status,
-        ActionStatus::Failed
-    );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let bad = json!({"parts":[{"run_bash":{"cmd":format!("touch {}",path.display()),"edit":[path]}},{"readfile":{"path":path,"starter":{"line_nr":0}}}]});
     assert_eq!(run(&mut core, &mut sink, bad).status, ActionStatus::Failed);
     assert!(!path.exists());
@@ -404,7 +396,6 @@ fn confirmed_transfer_only_finishes_once_with_safe_label() {
 #[test]
 fn final_guard_blocks_side_effects_before_sources_and_allows_retry() {
     let (mut core, mut sink, root) = fixture("guard");
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let path = root.join("touched");
     let mut args = json!({"parts":[{"run_bash":{"cmd":format!("touch {}; printf data",path.display()),"edit":[path]}}],"mailbox":{"to":"id_abc123"},"as_final_answer":true});
     core.set_active_memo("still working".into());

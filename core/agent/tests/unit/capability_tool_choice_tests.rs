@@ -44,7 +44,6 @@ fn action(input: Value) -> ParsedAction {
 fn text_of(execution: ActionExecution) -> String {
     match execution {
         ActionExecution::Completed(ActionOutcome { text, .. }) => text,
-        other => panic!("unexpected execution: {other:?}"),
     }
 }
 
@@ -427,7 +426,6 @@ fn cancellation_never_posts() {
             assert_eq!(outcome.status, crate::ActionStatus::Cancelled);
             assert!(outcome.text.contains("status: cancelled"));
         }
-        other => panic!("unexpected execution: {other:?}"),
     }
     assert!(runtime.topics.borrow().is_empty());
     std::fs::remove_dir_all(dir).ok();

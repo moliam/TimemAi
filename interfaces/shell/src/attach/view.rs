@@ -214,79 +214,25 @@ pub(super) fn decision_request_prompt(payload: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let request = payload.get("payload")?.get("request")?;
-    let (detail, allow_always) = match topic_name {
-        "core.user.approval.request" => {
-            let action = request
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("run");
-            let command = request.get("command").and_then(Value::as_str).unwrap_or("");
-            let risk = request
-                .get("risk")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            (format!("Approve {action}: {command}\nRisk: {risk}"), true)
-        }
+    let detail = match topic_name {
+        "core.user.approval.request"
+        | "core.user.output_expand.request"
+        | "core.user.long_running_command.request" => return None,
         "core.user.round_limit.request" => {
             let rounds = request
                 .get("recharge_rounds")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            (format!("Continue for {rounds} more rounds?"), false)
-        }
-        "core.user.output_expand.request" => {
-            let tokens = request
-                .get("increment_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            (format!("Expand output by {tokens} tokens?"), false)
+            format!("Continue for {rounds} more rounds?")
         }
         "core.user.stale_context.request" => {
             let idle_ms = request.get("idle_ms").and_then(Value::as_u64).unwrap_or(0);
-            (
-                format!("Continue with context idle for {idle_ms} ms?"),
-                false,
-            )
+            format!("Continue with context idle for {idle_ms} ms?")
         }
-        "core.work_instruction_load" => {
-            let directory = request
-                .get("directory")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown directory");
-            (format!("Load work instructions from {directory}?"), false)
-        }
-        "core.user.long_running_command.request" => {
-            let action = request
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("command");
-            let command = request.get("command").and_then(Value::as_str).unwrap_or("");
-            let elapsed_ms = request
-                .get("elapsed_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            (
-                format!("{action} is still running after {elapsed_ms} ms: {command}"),
-                false,
-            )
-        }
-        _ => (
-            "The Host needs a decision before work can continue.".to_string(),
-            false,
-        ),
-    };
-    let third = if allow_always {
-        "\n  3  Always allow"
-    } else {
-        ""
-    };
-    let aliases = if allow_always {
-        "!y / !n / !a"
-    } else {
-        "!y / !n"
+        _ => "The Host needs a decision before work can continue.".to_string(),
     };
     Some(format!(
-        "\n{ANSI_WARN}{ANSI_BOLD}Action required{ANSI_RESET}\n  {}\n\n  {ANSI_BOLD}1{ANSI_RESET}  Accept\n  {ANSI_BOLD}2{ANSI_RESET}  Decline{third}\n  {ANSI_DIM}Aliases: {aliases}{ANSI_RESET}",
+        "\n{ANSI_WARN}{ANSI_BOLD}Action required{ANSI_RESET}\n  {}\n\n  {ANSI_BOLD}1{ANSI_RESET}  Accept\n  {ANSI_BOLD}2{ANSI_RESET}  Decline\n  {ANSI_DIM}Aliases: !y / !n{ANSI_RESET}",
         detail.replace('\n', "\n  "),
     ))
 }
@@ -790,21 +736,19 @@ mod tests {
 
     #[test]
     fn decision_and_restart_cards_put_numbered_choices_first() {
-        let approval = json!({
+        let decision = json!({
             "topic": {
-                "name": "core.user.approval.request",
+                "name": "core.user.round_limit.request",
                 "attributes": {"expects_reply": true},
             },
             "payload": {"request": {
-                "action": "run",
-                "command": "cargo test",
-                "risk": "medium",
+                "recharge_rounds": 20,
             }},
         });
-        let plain = strip_ansi(&decision_request_prompt(&approval).expect("approval prompt"));
+        let plain = strip_ansi(&decision_request_prompt(&decision).expect("round limit prompt"));
         assert!(plain.contains("Action required"));
-        assert!(plain.contains("1  Accept\n  2  Decline\n  3  Always allow"));
-        assert!(plain.contains("Aliases: !y / !n / !a"));
+        assert!(plain.contains("1  Accept\n  2  Decline"));
+        assert!(plain.contains("Aliases: !y / !n"));
 
         let restart = strip_ansi(
             &restart_cwd_prompt(&json!({

@@ -398,9 +398,6 @@ enum CoreSessionWorkerCommand {
         display_name: String,
         assistant_speaker_name: Option<String>,
     },
-    UpdateBashApproval {
-        mode: agent_core::BashApprovalMode,
-    },
     ChangeCwd {
         current_dir: PathBuf,
         result_tx: Sender<Result<PathBuf, String>>,
@@ -1917,15 +1914,6 @@ impl CoreSessionWorkerHandle {
             .map_err(|_| "core_session_worker_stopped".to_string())
     }
 
-    pub fn update_bash_approval(&self, mode: agent_core::BashApprovalMode) -> Result<(), String> {
-        if self.shutdown_requested.load(Ordering::SeqCst) {
-            return Err("core_session_worker_stopped".to_string());
-        }
-        self.command_tx
-            .send(CoreSessionWorkerCommand::UpdateBashApproval { mode })
-            .map_err(|_| "core_session_worker_stopped".to_string())
-    }
-
     /// Queues a prompt/workspace cwd change before any subsequently queued turn.
     pub fn change_cwd(&self, current_dir: PathBuf) -> Result<(), String> {
         if self.shutdown_requested.load(Ordering::SeqCst) {
@@ -2895,7 +2883,6 @@ impl CoreSessionWorker {
                     .user_supplement_model_dispatch_timeout,
                 supplement_dispatch_timeout: None,
                 continue_supplements_after_final_answer,
-                pending_bash_always_allow: false,
                 pending_runtime_updates,
                 model_route_slot,
                 interaction_profile: None,
@@ -2960,7 +2947,6 @@ impl CoreSessionWorker {
                     CoreSessionWorkerCommand::RunTurn { .. }
                     | CoreSessionWorkerCommand::RunToolGen { .. }
                     | CoreSessionWorkerCommand::Rename { .. }
-                    | CoreSessionWorkerCommand::UpdateBashApproval { .. }
                     | CoreSessionWorkerCommand::ChangeCwd { .. }
                     | CoreSessionWorkerCommand::RuntimeConfigUpdated
                     | CoreSessionWorkerCommand::MaxRoundsUpdated
@@ -3279,14 +3265,6 @@ impl CoreSessionWorker {
                         }
                         let _ = result_tx.send(result);
                     }
-                    CoreSessionWorkerCommand::UpdateBashApproval { mode } => {
-                        core.set_bash_approval_mode(mode);
-                        core.set_self_tool_runtime_param(
-                            "TIMEM_BASH_APPROVAL",
-                            agent_core::bash_approval_mode_label(mode),
-                        );
-                        core.notify_runtime_config_changed();
-                    }
                     CoreSessionWorkerCommand::RuntimeConfigUpdated
                     | CoreSessionWorkerCommand::MaxRoundsUpdated => {
                         ui.apply_pending_runtime_updates(&mut core, &mut config);
@@ -3520,7 +3498,6 @@ struct WorkerTurnUi {
     user_supplement_model_dispatch_timeout: Duration,
     supplement_dispatch_timeout: Option<Duration>,
     continue_supplements_after_final_answer: bool,
-    pending_bash_always_allow: bool,
     pending_runtime_updates: Arc<Mutex<Vec<PendingRuntimeUpdate>>>,
     model_route_slot: Arc<Mutex<ModelRouteSlot>>,
     interaction_profile: Option<agent_core::InteractionProfile>,
@@ -3831,20 +3808,6 @@ fn apply_worker_runtime_update(
                     core.set_self_tool_runtime_param(
                         field.label(),
                         config.max_llm_output_tokens.to_string(),
-                    );
-                }
-            }
-            RuntimeConfigField::BashApproval => {
-                let mode = match value.trim().to_lowercase().as_str() {
-                    "approve" => Some(agent_core::BashApprovalMode::Approve),
-                    "ask" => Some(agent_core::BashApprovalMode::Ask),
-                    _ => None,
-                };
-                if let Some(mode) = mode {
-                    core.set_bash_approval_mode(mode);
-                    core.set_self_tool_runtime_param(
-                        field.label(),
-                        agent_core::bash_approval_mode_label(mode),
                     );
                 }
             }
@@ -4409,12 +4372,7 @@ impl TurnUi for WorkerTurnUi {
             event.payload["runtime_phase"] = serde_json::json!(phase);
         }
         self.wait_for_topic_reply(event, request.timeout())
-            .map(|reply| {
-                if reply.always_allow {
-                    self.pending_bash_always_allow = true;
-                }
-                reply.decision
-            })
+            .map(|reply| reply.decision)
             .unwrap_or_else(|| request.safe_default().into())
     }
 
@@ -4473,7 +4431,6 @@ impl TurnUi for WorkerTurnUi {
             .with_worker_scope(&self.context_id, &self.worker_id);
         event.session_id = self.session_id.clone();
         self.wait_for_topic_reply(event, Some(agent_core::endpoint::CONFIRM_TIMEOUT))
-            .filter(|reply| !reply.always_allow)
             .map_or(HostDecision::Decline, |reply| reply.decision)
     }
 
@@ -4630,12 +4587,6 @@ impl TurnUi for WorkerTurnUi {
             }
         }
     }
-
-    fn take_bash_always_allow(&mut self) -> bool {
-        let flag = self.pending_bash_always_allow;
-        self.pending_bash_always_allow = false;
-        flag
-    }
 }
 
 impl agent_core::ActionRuntime for WorkerTurnUi {
@@ -4645,12 +4596,6 @@ impl agent_core::ActionRuntime for WorkerTurnUi {
 
     fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
         TurnUi::on_core_topic_events(self, events);
-    }
-
-    fn take_bash_always_allow(&mut self) -> bool {
-        let flag = self.pending_bash_always_allow;
-        self.pending_bash_always_allow = false;
-        flag
     }
 }
 

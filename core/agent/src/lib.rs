@@ -16,15 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use timem_ui_contract::preferences::{AssistantResponseFormat, InterfacePreferences};
 
 type ParallelActionResult = (usize, ParsedAction, ActionOutcome, Option<Duration>);
-type ApprovedParallelBashResult = (
-    usize,
-    ParsedAction,
-    PendingApproval,
-    ActionOutcome,
-    Option<Duration>,
-);
 type ParallelActionHandle = thread::JoinHandle<ParallelActionResult>;
-type ApprovedParallelBashHandle = thread::JoinHandle<ApprovedParallelBashResult>;
 
 pub mod audit;
 pub mod capability;
@@ -143,24 +135,22 @@ pub mod workspace;
 pub use audit::{
     api_audit_maintenance_hint_path, api_audit_stream_path, append_audit_event,
     append_repair_output_event, audit_request_bodies_enabled, configure_audit_storage,
-    host_start_audit_event, max_llm_output_increased_audit_event,
-    model_input_overflow_recovery_audit_event, model_repair_output_event,
+    host_start_audit_event, model_input_overflow_recovery_audit_event, model_repair_output_event,
     model_repair_request_audit_event, model_retry_audit_event, prune_api_audit_before,
     read_api_audit_doc, round_limit_audit_event, stale_context_choice_audit_event,
     turn_error_audit_event, turn_final_audit_event, turn_start_audit_event,
-    user_approval_audit_event, user_supplement_audit_event,
+    user_supplement_audit_event,
 };
 pub use config_edit::{
-    apply_runtime_config_value, bash_approval_mode_from_sources, capabilities_dir_from_sources,
-    parse_token_count, runtime_config_apply_report, runtime_config_field_value,
-    runtime_config_menu_report, work_instruction_mode_label, RuntimeConfigApplyError,
-    RuntimeConfigApplyMessage, RuntimeConfigApplyMessageKind, RuntimeConfigApplyReport,
-    RuntimeConfigEffect, RuntimeConfigField, RuntimeConfigMenuItem, RuntimeConfigMenuReport,
-    RUNTIME_CONFIG_FIELDS,
+    apply_runtime_config_value, capabilities_dir_from_sources, parse_token_count,
+    runtime_config_apply_report, runtime_config_field_value, runtime_config_menu_report,
+    work_instruction_mode_label, RuntimeConfigApplyError, RuntimeConfigApplyMessage,
+    RuntimeConfigApplyMessageKind, RuntimeConfigApplyReport, RuntimeConfigEffect,
+    RuntimeConfigField, RuntimeConfigMenuItem, RuntimeConfigMenuReport, RUNTIME_CONFIG_FIELDS,
 };
 pub use config_report::{
-    bash_approval_mode_label, runtime_config_report, RuntimeConfigReport, RuntimeConfigReportInput,
-    RuntimeConfigReportItem, RuntimeConfigReportRow, RuntimeConfigRowKind, RuntimeConfigSection,
+    runtime_config_report, RuntimeConfigReport, RuntimeConfigReportInput, RuntimeConfigReportItem,
+    RuntimeConfigReportRow, RuntimeConfigRowKind, RuntimeConfigSection,
 };
 pub use context::estimate_prompt_context_tokens;
 pub use context_policy::{
@@ -194,19 +184,16 @@ pub use host::{
     CoreModelResponseTopic, CoreSessionState, CoreSessionWorkerIdentity,
     CoreSessionWorkerWorkspace, CoreTopic, CoreTopicEvent, CoreTopicEventSink, CoreTopicStatusHint,
     CoreWorkInstructionLoadTopic, ExternalReplyReceipt, ExternalRequestRevocation, HostDecision,
-    HostDecisionDefault, HostDecisionRequest, LongRunningCommandContinueRequest, MailSendReply,
-    NoopTurnUi, OutputExpansionRequest, OutputExpansionResolution, RoundLimitDecisionRequest,
+    HostDecisionDefault, HostDecisionRequest, MailSendReply, NoopTurnUi, RoundLimitDecisionRequest,
     RoundLimitResolution, StoppedTurn, TopicReply, TopicReplyError, TurnInput, TurnOutcome,
     TurnStopDetail, TurnStopReason, TurnStopSummary, TurnUi, UserSupplement, WaitEventContext,
     WaitEventRequest, WaitEventResult, CORE_TOPIC_ACTION, CORE_TOPIC_CHOICE,
     CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_EXTERNAL_REPLY, CORE_TOPIC_LIFECYCLE,
-    CORE_TOPIC_LONG_RUNNING_COMMAND_REQUEST, CORE_TOPIC_MAILBOX, CORE_TOPIC_MEMO,
-    CORE_TOPIC_MODEL_CAPABILITY_NEGOTIATION, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
-    CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE, CORE_TOPIC_OUTPUT_EXPAND_REQUEST,
+    CORE_TOPIC_MAILBOX, CORE_TOPIC_MEMO, CORE_TOPIC_MODEL_CAPABILITY_NEGOTIATION,
+    CORE_TOPIC_MODEL_ENDPOINT_FAILOVER, CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE,
     CORE_TOPIC_ROUND_LIMIT_REQUEST, CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP,
     CORE_TOPIC_STALE_CONTEXT_REQUEST, CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN,
-    CORE_TOPIC_USER_APPROVAL_REQUEST, CORE_TOPIC_WORK_INSTRUCTION_LOAD,
-    DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT, EXTERNAL_REPLY_MAX_BYTES,
+    CORE_TOPIC_WORK_INSTRUCTION_LOAD, EXTERNAL_REPLY_MAX_BYTES,
     USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT, WAIT_EVENT_EXPECT_MAX_CHARS,
 };
 pub use interaction::{
@@ -319,12 +306,11 @@ pub use work_instructions::{
     load_work_instruction_context_selected, parse_work_instruction_mode,
     validate_work_instruction_selection, work_instruction_home_from_env,
     work_instruction_load_report, work_instruction_load_report_selected,
-    work_instruction_load_request, work_instruction_load_request_selected,
     work_instruction_mode_from_sources, work_instructions_unavailable_note,
     WorkInstructionCandidate, WorkInstructionContext, WorkInstructionFile,
     WorkInstructionLoadMessage, WorkInstructionLoadMessageKind, WorkInstructionLoadMode,
-    WorkInstructionLoadReport, WorkInstructionLoadRequest, WorkInstructionLoadStatus,
-    WorkInstructionSource, WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX, WORK_INSTRUCTION_FILENAMES,
+    WorkInstructionLoadReport, WorkInstructionLoadStatus, WorkInstructionSource,
+    WORK_INSTRUCTIONS_UNAVAILABLE_PREFIX, WORK_INSTRUCTION_FILENAMES,
     WORK_INSTRUCTION_FILE_CONTENT_LIMIT,
 };
 pub use workspace::{
@@ -536,26 +522,10 @@ fn bounded_mcp_server_instructions(instructions: &str) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApprovalRequest {
-    pub approval_id: String,
-    pub action: String,
-    pub command: String,
-    pub reason: String,
-    pub risk: String,
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum BashApprovalMode {
-    Ask,
-    Approve,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CoreStep {
     NeedModel {
         prompt: String,
         rounds_remaining: u32,
-    },
-    NeedsUserApproval {
-        request: ApprovalRequest,
     },
     RoundLimitReached {
         max_rounds: u32,
@@ -778,95 +748,6 @@ pub(crate) struct RawChatHistoryRecord {
     started_at_ms: i64,
     user_input: String,
     assistant_output: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingApproval {
-    request: ApprovalRequest,
-    approved_action: PendingApprovedAction,
-    action_name: Option<String>,
-    action_call_id: String,
-    continuation: Option<PendingApprovalContinuation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PendingApprovalContinuation {
-    ParallelGroup {
-        actions: Vec<ParsedAction>,
-        current_index: usize,
-        approved: Vec<(usize, PendingApproval)>,
-        denied_results: Vec<(usize, String)>,
-        completed_results: Vec<(usize, String)>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PendingApprovedAction {
-    RunBash {
-        command: String,
-        background: bool,
-        timeout_ms: i64,
-        session_id: String,
-        turn_id: String,
-        tool_call_id: String,
-        cwd: PathBuf,
-        tail_out: bool,
-        edited_files: Vec<String>,
-    },
-    ToolgenPublish {
-        repo: SessionToolRepo,
-        draft_path: PathBuf,
-    },
-}
-
-impl PendingApprovedAction {
-    fn command(&self) -> &str {
-        match self {
-            PendingApprovedAction::RunBash { command, .. } => command,
-            PendingApprovedAction::ToolgenPublish { draft_path, .. } => {
-                draft_path.to_str().unwrap_or("<invalid-path>")
-            }
-        }
-    }
-
-    fn tail_out(&self) -> bool {
-        matches!(self, PendingApprovedAction::RunBash { tail_out: true, .. })
-    }
-
-    fn audit_input(&self, approval_id: &str, risk: &str, reason: &str) -> Value {
-        match self {
-            PendingApprovedAction::RunBash {
-                command,
-                background,
-                timeout_ms,
-                session_id,
-                turn_id,
-                tool_call_id,
-                cwd,
-                tail_out,
-                edited_files,
-            } => json!({
-                "cmd": command,
-                "background": background,
-                "timeout_ms": timeout_ms,
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "tool_call_id": tool_call_id,
-                "cwd": cwd,
-                "tail_out": tail_out,
-                "edit": edited_files,
-                "approval_id": approval_id,
-                "risk": risk,
-                "reason": reason,
-            }),
-            PendingApprovedAction::ToolgenPublish { draft_path, .. } => json!({
-                "draft_path": draft_path,
-                "approval_id": approval_id,
-                "risk": risk,
-                "reason": reason,
-            }),
-        }
-    }
 }
 
 const PROMPT_SLICE_TEXT_LIMIT: usize = 12_000;
@@ -1445,7 +1326,6 @@ pub(crate) fn format_time_elapsed_hms(ms: u64) -> String {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ActionExecution {
     Completed(ActionOutcome),
-    NeedsApproval(PendingApproval),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1621,12 +1501,6 @@ pub trait ActionRuntime {
         LongRunningCommandDecision::Continue
     }
 
-    /// Returns true if the host signaled "always allow" during the last approval.
-    /// The flag is consumed (reset to false) on each call.
-    fn take_bash_always_allow(&mut self) -> bool {
-        false
-    }
-
     /// Returns the newest pending model-visible tool-result budget, if any.
     /// Called immediately before action-result envelope formatting.
     fn take_model_tool_result_bytes_update(&mut self) -> Option<usize> {
@@ -1797,10 +1671,6 @@ impl ActionRuntime for RunningOutputBridge<'_> {
         status: &LongRunningCommandStatus,
     ) -> LongRunningCommandDecision {
         self.inner.on_long_running_command(status)
-    }
-
-    fn take_bash_always_allow(&mut self) -> bool {
-        self.inner.take_bash_always_allow()
     }
 
     fn take_model_tool_result_bytes_update(&mut self) -> Option<usize> {
@@ -2721,8 +2591,6 @@ pub struct AgentCore {
     repair_attempted: bool,
     repair_attempts: u32,
     last_repair_issue: Option<String>,
-    pending_approval: Option<PendingApproval>,
-    pub(crate) bash_approval_mode: BashApprovalMode,
     current_action_turn_id: Option<String>,
     current_session_id: Option<String>,
     /// Session whose current Runtime/Session aggregate process scopes have
@@ -2827,7 +2695,6 @@ pub struct AgentCore {
     /// victory without genuinely re-checking the goal).
     memo_deleted_this_turn: Option<String>,
     memo_deleted_trailer_shown: bool,
-    pending_native_exchange: Option<(String, String, Vec<NativeToolCall>, Vec<String>)>,
     rendered_native_mcp_section: Option<String>,
 }
 impl AgentCore {
@@ -2948,8 +2815,6 @@ impl AgentCore {
             repair_attempted: false,
             repair_attempts: 0,
             last_repair_issue: None,
-            pending_approval: None,
-            bash_approval_mode: BashApprovalMode::Approve,
             current_action_turn_id: None,
             current_session_id: None,
             process_scope_prompted_session: None,
@@ -2994,7 +2859,6 @@ impl AgentCore {
             pending_interrupted_memo_note: None,
             memo_deleted_this_turn: None,
             memo_deleted_trailer_shown: false,
-            pending_native_exchange: None,
             rendered_native_mcp_section: None,
         };
         // Runtime startup: seed the disk pressure baseline from the real
@@ -3457,7 +3321,6 @@ impl AgentCore {
         fork.context_compress_threshold_percent = self.context_compress_threshold_percent;
         fork.configured_round_budget = self.configured_round_budget;
         fork.round_budget = self.configured_round_budget;
-        fork.bash_approval_mode = self.bash_approval_mode;
         fork.assistant_speaker_name = self.assistant_speaker_name.clone();
         fork.runtime_system_context = self.runtime_system_context.clone();
         fork.external_reply_guidance = self.external_reply_guidance;
@@ -3678,10 +3541,6 @@ impl AgentCore {
         } else {
             Some((reasoning.to_string(), truncated))
         };
-    }
-
-    pub fn set_bash_approval_mode(&mut self, mode: BashApprovalMode) {
-        self.bash_approval_mode = mode;
     }
 
     pub(crate) fn current_session_id(&self) -> String {
@@ -4189,17 +4048,14 @@ impl AgentCore {
     pub fn configure_runtime_from_host(
         &mut self,
         config: &ModelServiceConfig,
-        bash_approval_mode: BashApprovalMode,
         include_reasoning_in_context: bool,
     ) {
         self.set_max_llm_input_tokens(config.max_llm_input_tokens);
-        self.set_bash_approval_mode(bash_approval_mode);
         self.set_include_reasoning_in_context(include_reasoning_in_context);
     }
     pub fn apply_runtime_config_update(
         &mut self,
         config: &mut ModelServiceConfig,
-        bash_approval_mode: &mut BashApprovalMode,
         work_instruction_mode: &mut WorkInstructionLoadMode,
         include_reasoning_in_context: &mut bool,
         field: RuntimeConfigField,
@@ -4207,7 +4063,6 @@ impl AgentCore {
     ) -> Result<RuntimeConfigApplyReport, RuntimeConfigApplyError> {
         let effect = apply_runtime_config_value(
             config,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             field,
@@ -4216,7 +4071,6 @@ impl AgentCore {
         match effect {
             RuntimeConfigEffect::None => {}
             RuntimeConfigEffect::MaxInputChanged(tokens) => self.set_max_llm_input_tokens(tokens),
-            RuntimeConfigEffect::BashApprovalChanged(mode) => self.set_bash_approval_mode(mode),
             RuntimeConfigEffect::WorkInstructionsChanged(_) => {}
             RuntimeConfigEffect::IncludeReasoningInContextChanged(on) => {
                 self.set_include_reasoning_in_context(on);
@@ -4224,7 +4078,6 @@ impl AgentCore {
         }
         let report = runtime_config_apply_report(
             config,
-            *bash_approval_mode,
             *work_instruction_mode,
             *include_reasoning_in_context,
             field,
@@ -5036,7 +4889,6 @@ impl AgentCore {
         self.deltas.clear();
         self.observed_resource_caps = None;
         self.native_exchanges.clear();
-        self.pending_native_exchange = None;
         self.pending_prompt_components.clear();
         self.pending_user_interruption_note = false;
         self.pending_forcible_memo_note = None;
@@ -5060,7 +4912,6 @@ impl AgentCore {
         self.diagram_budget = Arc::default();
         self.repair_attempts = 0;
         self.last_repair_issue = None;
-        self.pending_approval = None;
         self.current_action_turn_id = None;
         self.current_session_id = None;
         self.process_scope_prompted_session = None;
@@ -5716,7 +5567,6 @@ impl AgentCore {
         self.diagram_budget = Arc::default();
         self.repair_attempts = 0;
         self.last_repair_issue = None;
-        self.pending_approval = None;
         self.last_notifications.clear();
         self.turn_finished_summary = None;
         self.turn_finished_receipt = None;
@@ -6613,30 +6463,7 @@ impl AgentCore {
 
         if !parsed.action_groups.is_empty() {
             let parsed_action_groups = parsed.action_groups.clone();
-            let result_lines = match self.execute_action_groups(parsed_action_groups, runtime) {
-                Ok(result_lines) => result_lines,
-                Err((result_lines, pending)) => {
-                    if !native_calls.is_empty() {
-                        let delta_id = self.append_native_interaction_delta(slices);
-                        self.pending_native_exchange = Some((
-                            delta_id,
-                            response.content.clone(),
-                            native_calls,
-                            result_lines,
-                        ));
-                    } else {
-                        slices.extend(
-                            result_lines
-                                .into_iter()
-                                .map(|result| ("result_of_llm_action".to_string(), result)),
-                        );
-                        self.append_delta_with_action_output_budget(slices);
-                    }
-                    let request = pending.request.clone();
-                    self.pending_approval = Some(pending);
-                    return CoreStep::NeedsUserApproval { request };
-                }
-            };
+            let result_lines = self.execute_action_groups(parsed_action_groups, runtime);
             if native_calls.is_empty() {
                 slices.extend(
                     result_lines
@@ -6980,40 +6807,6 @@ impl AgentCore {
         }
     }
 
-    fn complete_pending_native_exchange(&mut self, new_results: Vec<String>) -> bool {
-        let Some((delta_id, assistant_text, calls, mut results)) =
-            self.pending_native_exchange.take()
-        else {
-            return false;
-        };
-        results.extend(new_results);
-        let tool_results = calls
-            .iter()
-            .enumerate()
-            .map(|(index, call)| {
-                let content = results.get(index).cloned().unwrap_or_else(|| {
-                    format!(
-                        "Action result: {}\nerror: not_executed_after_approval_boundary",
-                        call.name
-                    )
-                });
-                NativeToolResult {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    is_error: Self::action_result_is_error(&content),
-                    content,
-                }
-            })
-            .collect();
-        self.register_native_exchange(NativeExchange {
-            delta_id,
-            assistant_text,
-            calls,
-            results: tool_results,
-        });
-        true
-    }
-
     fn normalize_intrinsic_actions(&self, parsed: &mut ParsedEnvelope) {
         if parsed.repair_issue.is_some() {
             return;
@@ -7243,386 +7036,6 @@ impl AgentCore {
         );
     }
 
-    pub fn resolve_user_approval(&mut self, approval_id: &str, approved: bool) -> CoreStep {
-        self.resolve_user_approval_with_cancel(approval_id, approved, &mut || false)
-    }
-
-    pub fn resolve_user_approval_with_cancel(
-        &mut self,
-        approval_id: &str,
-        approved: bool,
-        should_cancel: &mut dyn FnMut() -> bool,
-    ) -> CoreStep {
-        let mut runtime = CancelOnlyActionRuntime::new(should_cancel);
-        self.resolve_user_approval_with_runtime(approval_id, approved, &mut runtime)
-    }
-
-    pub fn resolve_user_approval_with_runtime(
-        &mut self,
-        approval_id: &str,
-        approved: bool,
-        runtime: &mut dyn ActionRuntime,
-    ) -> CoreStep {
-        let Some(pending) = self.pending_approval.take() else {
-            self.append_delta_with_action_output_budget(vec![(
-                "result_of_llm_action".to_string(),
-                format!(
-                    "Action result: user_approval\napproval_id: {}\nerror: no_pending_approval",
-                    approval_id
-                ),
-            )]);
-            return CoreStep::NeedModel {
-                prompt: self.render_request_prompt(),
-                rounds_remaining: self.remaining_rounds(),
-            };
-        };
-        if pending.request.approval_id != approval_id {
-            let request = pending.request.clone();
-            self.pending_approval = Some(pending);
-            return CoreStep::NeedsUserApproval { request };
-        }
-        if let Some(continuation) = pending.continuation.clone() {
-            return self.resolve_parallel_group_approval_with_runtime(
-                pending,
-                approved,
-                continuation,
-                runtime,
-            );
-        }
-        let action_cpu_start = thread_cpu_time();
-        let approved_action = ParsedAction {
-            action: pending.request.action.clone(),
-            name: pending.action_name.clone(),
-            call_id: pending.action_call_id.clone(),
-            raw_input: pending.approved_action.audit_input(
-                &pending.request.approval_id,
-                &pending.request.risk,
-                &pending.request.reason,
-            ),
-        };
-        if approved
-            && matches!(
-                pending.approved_action,
-                PendingApprovedAction::RunBash { .. }
-            )
-        {
-            self.emit_action_execution_start_topic(&approved_action, runtime);
-        }
-        let outcome = if approved {
-            match &pending.approved_action {
-                PendingApprovedAction::RunBash {
-                    command,
-                    background,
-                    timeout_ms,
-                    session_id,
-                    turn_id,
-                    tool_call_id,
-                    cwd,
-                    tail_out,
-                    edited_files,
-                } => shell_exec::execute_approved_bash_with_tail(
-                    command,
-                    cwd,
-                    *background,
-                    *timeout_ms,
-                    session_id,
-                    turn_id,
-                    tool_call_id,
-                    *tail_out,
-                    edited_files,
-                    &pending.request,
-                    &ShellJobManager::for_action(self, false),
-                    runtime,
-                ),
-                PendingApprovedAction::ToolgenPublish { repo, draft_path } => {
-                    toolgen::execute_approved_publish_outcome(repo, draft_path, &pending.request)
-                }
-            }
-        } else {
-            self.denied_approval_outcome(&pending)
-        };
-        self.record_pending_approval_audit(&pending, approved, &outcome.text);
-        self.emit_action_finish_topic(
-            &approved_action,
-            &outcome,
-            match &pending.approved_action {
-                PendingApprovedAction::RunBash { .. } => None,
-                PendingApprovedAction::ToolgenPublish { .. } => {
-                    elapsed_thread_cpu(action_cpu_start)
-                }
-            },
-            runtime,
-        );
-        let prompt_result = self.format_pending_action_result(&pending, &outcome, runtime);
-        if !self.complete_pending_native_exchange(vec![prompt_result.clone()]) {
-            self.append_delta_with_action_output_budget(vec![(
-                "result_of_llm_action".to_string(),
-                prompt_result,
-            )]);
-        }
-        self.append_in_turn_shrink_review_if_needed();
-        if self.remaining_rounds() == 0 {
-            return CoreStep::RoundLimitReached {
-                max_rounds: self.round_budget,
-            };
-        }
-        CoreStep::NeedModel {
-            prompt: self.render_request_prompt(),
-            rounds_remaining: self.remaining_rounds(),
-        }
-    }
-
-    fn denied_approval_outcome(&self, pending: &PendingApproval) -> ActionOutcome {
-        ActionOutcome::failed("approval denied by user")
-            .with_runtime_metadata("approval_status", "denied_by_user")
-            .with_runtime_metadata("approval_id", pending.request.approval_id.clone())
-            .with_runtime_metadata("approval_reason", pending.request.reason.clone())
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn finish_parallel_group_after_approvals(
-        &mut self,
-        actions: Vec<ParsedAction>,
-        approved: Vec<(usize, PendingApproval)>,
-        denied_results: Vec<(usize, String)>,
-        completed_results: Vec<(usize, String)>,
-        runtime: &mut dyn ActionRuntime,
-    ) -> Result<Vec<String>, (Vec<String>, PendingApproval)> {
-        let mut results = vec![None; actions.len()];
-        let cancel_requested = Arc::new(AtomicBool::new(false));
-        for (idx, result) in denied_results.into_iter().chain(completed_results) {
-            if let Some(slot) = results.get_mut(idx) {
-                *slot = Some(result);
-            }
-        }
-
-        let mut approved_bash_handles = Vec::new();
-        for (idx, pending) in approved {
-            let action = ParsedAction {
-                action: pending.request.action.clone(),
-                name: pending.action_name.clone(),
-                call_id: pending.action_call_id.clone(),
-                raw_input: pending.approved_action.audit_input(
-                    &pending.request.approval_id,
-                    &pending.request.risk,
-                    &pending.request.reason,
-                ),
-            };
-            self.emit_action_execution_start_topic(&action, runtime);
-            approved_bash_handles.push(self.spawn_approved_parallel_bash_action(
-                idx,
-                pending,
-                Arc::clone(&cancel_requested),
-            ));
-        }
-
-        let mut action_handles = Vec::new();
-        for (idx, action) in actions.iter().cloned().enumerate() {
-            if results.get(idx).is_some_and(Option::is_some)
-                || shell_exec::is_local_shell_action(&action.action)
-            {
-                continue;
-            }
-            if self.can_spawn_parallel_readfile_action(&action) {
-                self.emit_action_execution_start_topic(&action, runtime);
-                action_handles.push(self.spawn_parallel_readfile_action(idx, action));
-                continue;
-            }
-            match self.execute_action(action.clone(), runtime) {
-                ActionExecution::Completed(outcome) => {
-                    if let Some(slot) = results.get_mut(idx) {
-                        *slot = Some(
-                            self.format_action_outcome_with_runtime(&action, &outcome, runtime),
-                        );
-                    }
-                }
-                ActionExecution::NeedsApproval(pending) => {
-                    self.collect_parallel_action_handles(
-                        action_handles,
-                        &mut results,
-                        runtime,
-                        &cancel_requested,
-                    );
-                    self.collect_approved_parallel_bash_handles(
-                        approved_bash_handles,
-                        &mut results,
-                        runtime,
-                        &cancel_requested,
-                    );
-                    return Err((Self::ordered_parallel_results(results), pending));
-                }
-            }
-        }
-
-        self.collect_parallel_action_handles(
-            action_handles,
-            &mut results,
-            runtime,
-            &cancel_requested,
-        );
-        self.collect_approved_parallel_bash_handles(
-            approved_bash_handles,
-            &mut results,
-            runtime,
-            &cancel_requested,
-        );
-        Ok(Self::ordered_parallel_results(results))
-    }
-
-    fn resolve_parallel_group_approval_with_runtime(
-        &mut self,
-        mut pending: PendingApproval,
-        approved_by_user: bool,
-        continuation: PendingApprovalContinuation,
-        runtime: &mut dyn ActionRuntime,
-    ) -> CoreStep {
-        let PendingApprovalContinuation::ParallelGroup {
-            actions,
-            current_index,
-            mut approved,
-            mut denied_results,
-            mut completed_results,
-        } = continuation;
-
-        pending.continuation = None;
-        if approved_by_user {
-            approved.push((current_index, pending));
-            // If the host signaled "always allow", update bash approval mode
-            // before processing subsequent actions in this parallel group.
-            if runtime.take_bash_always_allow() {
-                self.bash_approval_mode = BashApprovalMode::Approve;
-            }
-        } else {
-            let outcome = self.denied_approval_outcome(&pending);
-            self.record_pending_approval_audit(&pending, false, &outcome.text);
-            let prompt_result = self.format_pending_action_result(&pending, &outcome, runtime);
-            denied_results.push((current_index, prompt_result));
-        }
-
-        for next_index in (current_index + 1)..actions.len() {
-            let action = actions[next_index].clone();
-            if !shell_exec::is_local_shell_action(&action.action) {
-                continue;
-            }
-            match self.execute_action(action.clone(), runtime) {
-                ActionExecution::Completed(outcome) => {
-                    completed_results.push((
-                        next_index,
-                        self.format_action_outcome_with_runtime(&action, &outcome, runtime),
-                    ));
-                }
-                ActionExecution::NeedsApproval(next_pending) => {
-                    let pending = Self::pending_approval_with_parallel_continuation(
-                        next_pending,
-                        actions,
-                        next_index,
-                        approved,
-                        denied_results,
-                        completed_results,
-                    );
-                    let request = pending.request.clone();
-                    self.pending_approval = Some(pending);
-                    return CoreStep::NeedsUserApproval { request };
-                }
-            }
-        }
-
-        let result_lines = match self.finish_parallel_group_after_approvals(
-            actions,
-            approved,
-            denied_results,
-            completed_results,
-            runtime,
-        ) {
-            Ok(results) => results,
-            Err((partial, pending)) => {
-                self.pending_approval = Some(pending.clone());
-                if let Some((_, _, _, results)) = self.pending_native_exchange.as_mut() {
-                    results.extend(partial);
-                } else {
-                    self.append_delta_with_action_output_budget(
-                        partial
-                            .into_iter()
-                            .map(|result| ("result_of_llm_action".to_string(), result))
-                            .collect(),
-                    );
-                }
-                return CoreStep::NeedsUserApproval {
-                    request: pending.request,
-                };
-            }
-        };
-
-        if !self.complete_pending_native_exchange(result_lines.clone()) {
-            self.append_delta_with_action_output_budget(
-                result_lines
-                    .into_iter()
-                    .map(|result| ("result_of_llm_action".to_string(), result))
-                    .collect(),
-            );
-        }
-        self.append_in_turn_shrink_review_if_needed();
-        if self.remaining_rounds() == 0 {
-            return CoreStep::RoundLimitReached {
-                max_rounds: self.round_budget,
-            };
-        }
-        CoreStep::NeedModel {
-            prompt: self.render_request_prompt(),
-            rounds_remaining: self.remaining_rounds(),
-        }
-    }
-
-    pub fn resolve_user_approval_with_audit(
-        &mut self,
-        approval: &ApprovalRequest,
-        approved: bool,
-        audit_file: &Path,
-        session: &str,
-        turn_id: &str,
-    ) -> CoreStep {
-        self.resolve_user_approval_with_audit_and_cancel(
-            approval,
-            approved,
-            audit_file,
-            session,
-            turn_id,
-            &mut || false,
-        )
-    }
-
-    pub fn resolve_user_approval_with_audit_and_cancel(
-        &mut self,
-        approval: &ApprovalRequest,
-        approved: bool,
-        audit_file: &Path,
-        session: &str,
-        turn_id: &str,
-        should_cancel: &mut dyn FnMut() -> bool,
-    ) -> CoreStep {
-        let _ = append_audit_event(
-            audit_file,
-            &user_approval_audit_event(session, turn_id, approval, approved),
-        );
-        self.resolve_user_approval_with_cancel(&approval.approval_id, approved, should_cancel)
-    }
-
-    pub fn resolve_user_approval_with_audit_and_runtime(
-        &mut self,
-        approval: &ApprovalRequest,
-        approved: bool,
-        audit_file: &Path,
-        session: &str,
-        turn_id: &str,
-        runtime: &mut dyn ActionRuntime,
-    ) -> CoreStep {
-        let _ = append_audit_event(
-            audit_file,
-            &user_approval_audit_event(session, turn_id, approval, approved),
-        );
-        self.resolve_user_approval_with_runtime(&approval.approval_id, approved, runtime)
-    }
-
     pub fn continue_after_round_limit(&mut self) -> CoreStep {
         self.current_round = 0;
         self.round_budget = DEFAULT_ROUND_BUDGET;
@@ -7656,38 +7069,6 @@ impl AgentCore {
                 request.max_rounds,
                 self.current_stats().clone(),
                 latest_usage,
-            ))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve_output_expansion_with_audit(
-        &self,
-        config: &mut ModelServiceConfig,
-        request: OutputExpansionRequest,
-        should_expand: bool,
-        usage: UsageStats,
-        audit_file: &Path,
-        session: &str,
-        turn_id: &str,
-    ) -> OutputExpansionResolution {
-        if should_expand {
-            config.max_llm_output_tokens = request.expanded_tokens();
-            let _ = append_audit_event(
-                audit_file,
-                &max_llm_output_increased_audit_event(
-                    session,
-                    turn_id,
-                    config.max_llm_output_tokens,
-                ),
-            );
-            OutputExpansionResolution::RetryWithExpandedLimit {
-                max_llm_output_tokens: config.max_llm_output_tokens,
-            }
-        } else {
-            OutputExpansionResolution::Stop(TurnStopSummary::output_limit_stopped_by_user(
-                config.max_llm_output_tokens,
-                usage,
             ))
         }
     }
@@ -9387,31 +8768,15 @@ Runtime tool_call ids:",
         )
     }
 
-    fn format_pending_action_result(
-        &mut self,
-        pending: &PendingApproval,
-        outcome: &ActionOutcome,
-        runtime: &mut dyn ActionRuntime,
-    ) -> String {
-        let action = ParsedAction {
-            action: pending.request.action.clone(),
-            name: pending.action_name.clone(),
-            call_id: pending.action_call_id.clone(),
-            raw_input: json!({ "tail_out": pending.approved_action.tail_out() }),
-        };
-        self.format_action_outcome_with_runtime(&action, outcome, runtime)
-    }
-
-    #[allow(clippy::result_large_err)]
     fn execute_action_groups(
         &mut self,
         groups: Vec<ParsedActionGroup>,
         runtime: &mut dyn ActionRuntime,
-    ) -> Result<Vec<String>, (Vec<String>, PendingApproval)> {
+    ) -> Vec<String> {
         if let Some(reason) = emit_content::batch_error(&groups) {
             // Reject the entire batch before any side effect; native protocols
             // require a result for every call, including rejected siblings.
-            return Ok(groups
+            return groups
                 .iter()
                 .flat_map(|g| &g.actions)
                 .map(|action| {
@@ -9421,39 +8786,26 @@ Runtime tool_call ids:",
                         runtime,
                     )
                 })
-                .collect());
+                .collect();
         }
         let mut result_lines = Vec::new();
         for group in groups {
             if group.order == ActionGroupOrder::Parallel && group.actions.len() > 1 {
-                match self.execute_parallel_action_group(group.actions, runtime) {
-                    Ok(group_results) => result_lines.extend(group_results),
-                    Err((group_results, pending)) => {
-                        result_lines.extend(group_results);
-                        return Err((result_lines, pending));
-                    }
-                }
+                result_lines.extend(self.execute_parallel_action_group(group.actions, runtime));
                 continue;
             }
             for action in group.actions {
-                match self.execute_action(action.clone(), runtime) {
-                    ActionExecution::Completed(outcome) => {
-                        result_lines.push(
-                            self.format_action_outcome_with_runtime(&action, &outcome, runtime),
-                        );
-                    }
-                    ActionExecution::NeedsApproval(pending) => {
-                        return Err((result_lines, pending));
-                    }
-                }
+                let ActionExecution::Completed(outcome) =
+                    self.execute_action(action.clone(), runtime);
+                result_lines
+                    .push(self.format_action_outcome_with_runtime(&action, &outcome, runtime));
             }
         }
-        Ok(result_lines)
+        result_lines
     }
 
-    fn can_spawn_parallel_bash_action(&self, action: &ParsedAction) -> bool {
-        self.bash_approval_mode == BashApprovalMode::Approve
-            && shell_exec::is_local_shell_action(&action.action)
+    fn can_spawn_parallel_bash_action(action: &ParsedAction) -> bool {
+        shell_exec::is_local_shell_action(&action.action)
     }
 
     fn can_spawn_parallel_readfile_action(&self, action: &ParsedAction) -> bool {
@@ -9528,87 +8880,6 @@ Runtime tool_call ids:",
         })
     }
 
-    fn spawn_approved_parallel_bash_action(
-        &mut self,
-        idx: usize,
-        pending: PendingApproval,
-        cancel_requested: Arc<AtomicBool>,
-    ) -> ApprovedParallelBashHandle {
-        let action = ParsedAction {
-            action: pending.request.action.clone(),
-            name: pending.action_name.clone(),
-            call_id: pending.action_call_id.clone(),
-            raw_input: pending.approved_action.audit_input(
-                &pending.request.approval_id,
-                &pending.request.risk,
-                &pending.request.reason,
-            ),
-        };
-        let pending_for_thread = pending.clone();
-        let shell_jobs = ShellJobManager::for_action(self, true);
-        if action_counts_as_tool_call(&action.action) {
-            self.current_stats.tool_calls += 1;
-        }
-        // Baseline the declared edit paths before the worker thread runs the
-        // approved command; refresh happens when its outcome is emitted.
-        if let PendingApprovedAction::RunBash {
-            cwd,
-            turn_id,
-            edited_files,
-            ..
-        } = &pending.approved_action
-        {
-            if !edited_files.is_empty() {
-                self.file_edits_ledger.register(cwd, turn_id, edited_files);
-            }
-        }
-        thread::spawn(move || {
-            let wall_start = Instant::now();
-            let result = match &pending_for_thread.approved_action {
-                PendingApprovedAction::RunBash {
-                    command,
-                    background,
-                    timeout_ms,
-                    session_id,
-                    turn_id,
-                    tool_call_id,
-                    cwd,
-                    tail_out,
-                    edited_files,
-                } => {
-                    let mut should_cancel = || cancel_requested.load(Ordering::SeqCst);
-                    let mut runtime = CancelOnlyActionRuntime::new(&mut should_cancel);
-                    shell_exec::execute_approved_bash_with_tail(
-                        command,
-                        cwd,
-                        *background,
-                        *timeout_ms,
-                        session_id,
-                        turn_id,
-                        tool_call_id,
-                        *tail_out,
-                        edited_files,
-                        &pending_for_thread.request,
-                        &shell_jobs,
-                        &mut runtime,
-                    )
-                }
-                PendingApprovedAction::ToolgenPublish { repo, draft_path } => {
-                    toolgen::execute_approved_publish_outcome(
-                        repo,
-                        draft_path,
-                        &pending_for_thread.request,
-                    )
-                }
-            };
-            let mut result = result;
-            if result.elapsed_ms.is_none() {
-                result.elapsed_ms = Some(wall_start.elapsed().as_millis() as u64);
-            }
-            (idx, action, pending_for_thread, result, None)
-        })
-    }
-
     fn spawn_parallel_bash_action(
         &mut self,
         idx: usize,
@@ -9645,7 +8916,6 @@ Runtime tool_call ids:",
                 action.background(),
                 action.timeout_ms_i64(5_000),
                 action.input_list("edit"),
-                BashApprovalMode::Approve,
                 &shell_jobs,
                 &session_id,
                 &turn_id,
@@ -9657,18 +8927,10 @@ Runtime tool_call ids:",
                     .unwrap_or(true),
                 &mut runtime,
             );
-            let outcome = match result {
-                ActionExecution::Completed(mut outcome) => {
-                    if outcome.elapsed_ms.is_none() {
-                        outcome.elapsed_ms = Some(wall_start.elapsed().as_millis() as u64);
-                    }
-                    outcome
-                }
-                ActionExecution::NeedsApproval(_) => ActionOutcome::failed(format!(
-                    "Action result: {}\ncommand: {}\nerror: unexpected_parallel_approval_request",
-                    action.action, command,
-                )),
-            };
+            let ActionExecution::Completed(mut outcome) = result;
+            if outcome.elapsed_ms.is_none() {
+                outcome.elapsed_ms = Some(wall_start.elapsed().as_millis() as u64);
+            }
             (idx, action_for_audit, outcome, None)
         })
     }
@@ -9716,85 +8978,21 @@ Runtime tool_call ids:",
         }
     }
 
-    fn collect_approved_parallel_bash_handles(
-        &mut self,
-        mut handles: Vec<ApprovedParallelBashHandle>,
-        results: &mut [Option<String>],
-        runtime: &mut dyn ActionRuntime,
-        cancel_requested: &Arc<AtomicBool>,
-    ) {
-        while !handles.is_empty() {
-            if runtime.should_cancel() {
-                cancel_requested.store(true, Ordering::SeqCst);
-            } else if self.diagram_selected {
-                self.shell_jobs.poll_parallel_cli(
-                    self.current_session_id.as_deref(),
-                    self.current_action_turn_id.as_deref(),
-                    runtime,
-                );
-            }
-            let Some(position) = handles.iter().position(thread::JoinHandle::is_finished) else {
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            };
-            let handle = handles.swap_remove(position);
-            match handle.join() {
-                Ok((idx, action, pending, outcome, cpu_time)) => {
-                    self.record_pending_approval_audit(&pending, true, &outcome.text);
-                    self.emit_action_finish_topic(&action, &outcome, cpu_time, runtime);
-                    if let Some(slot) = results.get_mut(idx) {
-                        *slot = Some(
-                            self.format_action_outcome_with_runtime(&action, &outcome, runtime),
-                        );
-                    }
-                }
-                Err(_) => {
-                    let result = format!(
-                        "Action result: {}\nerror: parallel_action_panicked",
-                        crate::os::local_shell_tool_name()
-                    );
-                    if let Some(slot) = results.iter_mut().find(|slot| slot.is_none()) {
-                        *slot = Some(result);
-                    }
-                }
-            }
-        }
-    }
-
     fn ordered_parallel_results(results: Vec<Option<String>>) -> Vec<String> {
         results.into_iter().flatten().collect()
     }
 
-    fn pending_approval_with_parallel_continuation(
-        mut pending: PendingApproval,
-        actions: Vec<ParsedAction>,
-        current_index: usize,
-        approved: Vec<(usize, PendingApproval)>,
-        denied_results: Vec<(usize, String)>,
-        completed_results: Vec<(usize, String)>,
-    ) -> PendingApproval {
-        pending.continuation = Some(PendingApprovalContinuation::ParallelGroup {
-            actions,
-            current_index,
-            approved,
-            denied_results,
-            completed_results,
-        });
-        pending
-    }
-
-    #[allow(clippy::result_large_err)]
     fn execute_parallel_action_group(
         &mut self,
         actions: Vec<ParsedAction>,
         runtime: &mut dyn ActionRuntime,
-    ) -> Result<Vec<String>, (Vec<String>, PendingApproval)> {
+    ) -> Vec<String> {
         let action_count = actions.len();
         let mut results = vec![None; action_count];
         let mut handles = Vec::new();
         let cancel_requested = Arc::new(AtomicBool::new(false));
         for (idx, action) in actions.iter().cloned().enumerate() {
-            if self.can_spawn_parallel_bash_action(&action) {
+            if Self::can_spawn_parallel_bash_action(&action) {
                 self.emit_action_execution_start_topic(&action, runtime);
                 handles.push(self.spawn_parallel_bash_action(
                     idx,
@@ -9808,36 +9006,12 @@ Runtime tool_call ids:",
                 handles.push(self.spawn_parallel_readfile_action(idx, action));
                 continue;
             }
-            match self.execute_action(action.clone(), runtime) {
-                ActionExecution::Completed(outcome) => {
-                    results[idx] =
-                        Some(self.format_action_outcome_with_runtime(&action, &outcome, runtime));
-                }
-                ActionExecution::NeedsApproval(pending) => {
-                    self.collect_parallel_action_handles(
-                        handles,
-                        &mut results,
-                        runtime,
-                        &cancel_requested,
-                    );
-                    let pending = Self::pending_approval_with_parallel_continuation(
-                        pending,
-                        actions,
-                        idx,
-                        Vec::new(),
-                        Vec::new(),
-                        results
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(idx, result)| result.map(|result| (idx, result)))
-                            .collect(),
-                    );
-                    return Err((Vec::new(), pending));
-                }
-            }
+            let ActionExecution::Completed(outcome) = self.execute_action(action.clone(), runtime);
+            results[idx] =
+                Some(self.format_action_outcome_with_runtime(&action, &outcome, runtime));
         }
         self.collect_parallel_action_handles(handles, &mut results, runtime, &cancel_requested);
-        Ok(Self::ordered_parallel_results(results))
+        Self::ordered_parallel_results(results)
     }
 
     fn execute_action(
@@ -9846,21 +9020,13 @@ Runtime tool_call ids:",
         runtime: &mut dyn ActionRuntime,
     ) -> ActionExecution {
         let wall_start = Instant::now();
-        let mut execution = self.execute_action_inner(action, runtime);
+        let ActionExecution::Completed(mut outcome) = self.execute_action_inner(action, runtime);
         // Completed tool run observation point for disk pressure sampling.
-        if matches!(execution, ActionExecution::Completed(_)) {
-            self.observe_disk_pressure(&[]);
+        self.observe_disk_pressure(&[]);
+        if outcome.elapsed_ms.is_none() {
+            outcome.elapsed_ms = Some(wall_start.elapsed().as_millis() as u64);
         }
-        let elapsed_ms = wall_start.elapsed().as_millis() as u64;
-        match &mut execution {
-            ActionExecution::Completed(outcome) => {
-                if outcome.elapsed_ms.is_none() {
-                    outcome.elapsed_ms = Some(elapsed_ms);
-                }
-            }
-            ActionExecution::NeedsApproval(_) => {}
-        }
-        execution
+        ActionExecution::Completed(outcome)
     }
 
     fn execute_action_inner(
@@ -9981,11 +9147,7 @@ Runtime tool_call ids:",
         if action_counts_as_tool_call(&action.action) {
             self.current_stats.tool_calls += 1;
         }
-        if !shell_exec::is_local_shell_action(&action.action)
-            || self.bash_approval_mode == BashApprovalMode::Approve
-        {
-            self.emit_action_execution_start_topic(&action, runtime);
-        }
+        self.emit_action_execution_start_topic(&action, runtime);
         let execution = match tool_registry::execute_builtin_tool(
             self,
             dispatch_name,
@@ -10014,36 +9176,19 @@ Runtime tool_call ids:",
             }
         };
 
-        match execution {
-            ActionExecution::Completed(outcome) => {
-                self.record_action_audit(
-                    &action_for_audit,
-                    outcome.status.as_str(),
-                    Some(&outcome.text),
-                );
-                let cpu_time = if shell_exec::is_local_shell_action(&action_for_audit.action) {
-                    None
-                } else {
-                    elapsed_thread_cpu(action_cpu_start)
-                };
-                self.emit_action_finish_topic(&action_for_audit, &outcome, cpu_time, runtime);
-                ActionExecution::Completed(outcome)
-            }
-            ActionExecution::NeedsApproval(mut pending) => {
-                pending.action_name = action_for_audit.name.clone();
-                pending.action_call_id = action_for_audit.call_id.clone();
-                let result = format!(
-                    "Action result: {}\ncommand: {}\napproval_id: {}\nstatus: needs_user_approval\nrisk: {}\nreason: {}",
-                    action_for_audit.action,
-                    pending.approved_action.command(),
-                    pending.request.approval_id,
-                    pending.request.risk,
-                    pending.request.reason
-                );
-                self.record_action_audit(&action_for_audit, "needs_user_approval", Some(&result));
-                ActionExecution::NeedsApproval(pending)
-            }
-        }
+        let ActionExecution::Completed(outcome) = execution;
+        self.record_action_audit(
+            &action_for_audit,
+            outcome.status.as_str(),
+            Some(&outcome.text),
+        );
+        let cpu_time = if shell_exec::is_local_shell_action(&action_for_audit.action) {
+            None
+        } else {
+            elapsed_thread_cpu(action_cpu_start)
+        };
+        self.emit_action_finish_topic(&action_for_audit, &outcome, cpu_time, runtime);
+        ActionExecution::Completed(outcome)
     }
 
     // 实际执行入口，不是模型提出调用的 start 通知。所有执行路径都要覆盖，
@@ -10166,38 +9311,6 @@ Runtime tool_call ids:",
                 status: status.to_string(),
                 input: action.audit_input(),
                 result_summary: result.map(|text| compact_text(text, 2_000)),
-            },
-            turn_id,
-            &self.current_action_user_question,
-        );
-    }
-
-    fn record_pending_approval_audit(
-        &self,
-        pending: &PendingApproval,
-        approved: bool,
-        result: &str,
-    ) {
-        let turn_id = self
-            .current_action_turn_id
-            .as_deref()
-            .unwrap_or("unknown_turn");
-        self.action_audit.record_action(
-            ActionAuditEntry {
-                time_ms: now_ms(),
-                round: self.current_round.max(1),
-                action: pending.request.action.clone(),
-                status: if approved {
-                    "approved_completed".to_string()
-                } else {
-                    "denied_by_user".to_string()
-                },
-                input: pending.approved_action.audit_input(
-                    &pending.request.approval_id,
-                    &pending.request.risk,
-                    &pending.request.reason,
-                ),
-                result_summary: Some(compact_text(result, 2_000)),
             },
             turn_id,
             &self.current_action_user_question,
@@ -12211,25 +11324,6 @@ pub extern "C" fn timem_core_apply_model_response(
 }
 
 #[no_mangle]
-pub extern "C" fn timem_core_resolve_user_approval(
-    handle: *mut AgentCoreHandle,
-    approval_id: *const c_char,
-    approved: bool,
-) -> *mut c_char {
-    let Some(handle) = handle_mut(handle) else {
-        return json_string(json_error("null_handle"));
-    };
-    let Some(approval_id) = read_c_string(approval_id) else {
-        return json_string(json_error("null_approval_id"));
-    };
-    json_string(step_to_json(
-        handle
-            .core
-            .resolve_user_approval(approval_id.trim(), approved),
-    ))
-}
-
-#[no_mangle]
 pub extern "C" fn timem_core_continue_after_round_limit(
     handle: *mut AgentCoreHandle,
 ) -> *mut c_char {
@@ -12303,11 +11397,6 @@ fn step_to_json(step: CoreStep) -> serde_json::Value {
             "step": "need_model",
             "prompt": prompt,
             "rounds_remaining": rounds_remaining
-        }),
-        CoreStep::NeedsUserApproval { request } => serde_json::json!({
-            "ok": true,
-            "step": "needs_user_approval",
-            "approval": request
         }),
         CoreStep::RoundLimitReached { max_rounds } => serde_json::json!({
             "ok": true,

@@ -83,7 +83,6 @@ fn run_with(
 ) -> ActionOutcome {
     match core.execute_action(wait_action(input), rt) {
         ActionExecution::Completed(outcome) => outcome,
-        ActionExecution::NeedsApproval(_) => panic!("wait_event never needs approval"),
     }
 }
 
@@ -313,7 +312,6 @@ fn wait_event_registry_callback_refuses_bad_fields_without_a_schema() {
                 .expect("wait_event is a builtin");
         match executed {
             ActionExecution::Completed(outcome) => outcome,
-            ActionExecution::NeedsApproval(_) => panic!("wait_event never needs approval"),
         }
     };
     let mut rt = runtime(WaitEventResult::Timeout);

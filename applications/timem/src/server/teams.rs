@@ -763,7 +763,6 @@ fn settle_archived_member(state: &AppState, session_id: &str) {
         session.cancelling_turn_id = None;
         session.pending_turn_id = None;
         session.pending_unconsumed_supplements.clear();
-        session.pending_work_instruction_turn = None;
         // Work that was cut is recorded as interrupted, not as ready, so
         // the stored state says so and a later restore keeps every cut turn
         // interrupted in history.

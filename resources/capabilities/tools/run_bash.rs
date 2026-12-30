@@ -1,9 +1,8 @@
 use crate::response_protocol::ParsedAction;
 use crate::skill_cli;
 use crate::{
-    ActionExecution, ActionOutcome, ActionRuntime, ActionStatus, AgentCore, ApprovalRequest,
-    BashApprovalMode, BashResultEvidence, LongRunningCommandStatus, PendingApproval,
-    PendingApprovedAction, StreamCaptureTruncation,
+    ActionExecution, ActionOutcome, ActionRuntime, ActionStatus, AgentCore, BashResultEvidence,
+    LongRunningCommandStatus, StreamCaptureTruncation,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -2074,10 +2073,7 @@ fn expansion_tail(target: &str) -> Option<&str> {
 
 // Pipe jobs never acquire a foreground CLI credential, promote to background,
 // publish previews or return partial output. Reuse the managed shell supervisor.
-pub(crate) fn check_pipe_command(core: &AgentCore, cmd: &str) -> Result<(), &'static str> {
-    if core.bash_approval_mode != BashApprovalMode::Approve {
-        return Err("shell_requires_approval: use the ordinary shell tool instead");
-    }
+pub(crate) fn check_pipe_command(cmd: &str) -> Result<(), &'static str> {
     if cmd.trim().is_empty()
         || cmd.len() > 8192
         || cmd.contains('\0')
@@ -2097,7 +2093,7 @@ pub(crate) fn pipe_stdout(
     input: &str,
     runtime: &mut dyn ActionRuntime,
 ) -> Result<String, &'static str> {
-    check_pipe_command(core, cmd)?;
+    check_pipe_command(cmd)?;
     let manager = &core.shell_jobs;
     let mut stdin = None;
     let job = manager
@@ -2216,7 +2212,6 @@ pub(crate) fn execute_run_bash_action(
         action.background(),
         timeout_ms,
         edited_files,
-        core.bash_approval_mode,
         &ShellJobManager::for_action(core, false),
         &session_id,
         &turn_id,
@@ -2233,7 +2228,6 @@ pub(crate) fn execute_run_bash(
     cwd: &Path,
     background: bool,
     timeout_ms: i64,
-    approval_mode: BashApprovalMode,
     shell_jobs: &ShellJobManager,
     session_id: &str,
     turn_id: &str,
@@ -2245,7 +2239,6 @@ pub(crate) fn execute_run_bash(
         background,
         timeout_ms,
         Vec::new(),
-        approval_mode,
         shell_jobs,
         session_id,
         turn_id,
@@ -2261,7 +2254,6 @@ pub(crate) fn execute_run_bash_with_tail(
     background: bool,
     timeout_ms: i64,
     edited_files: Vec<String>,
-    approval_mode: BashApprovalMode,
     shell_jobs: &ShellJobManager,
     session_id: &str,
     turn_id: &str,
@@ -2310,34 +2302,6 @@ pub(crate) fn execute_run_bash_with_tail(
             "InvalidInput",
             reason,
         ));
-    }
-    if approval_mode == BashApprovalMode::Ask {
-        return ActionExecution::NeedsApproval(PendingApproval {
-            request: ApprovalRequest {
-                approval_id: format!("approval_{}", now_ms()),
-                action: crate::os::local_shell_tool_name().to_string(),
-                command: command_to_run.to_string(),
-                reason: format!(
-                    "{}_requires_user_approval",
-                    crate::os::local_shell_tool_name()
-                ),
-                risk: "local_command_execution".to_string(),
-            },
-            approved_action: PendingApprovedAction::RunBash {
-                command: command_to_run.to_string(),
-                background,
-                timeout_ms,
-                edited_files,
-                session_id: session_id.to_string(),
-                turn_id: turn_id.to_string(),
-                tool_call_id: tool_call_id.to_string(),
-                cwd: cwd.to_path_buf(),
-                tail_out,
-            },
-            action_name: None,
-            action_call_id: tool_call_id.to_string(),
-            continuation: None,
-        });
     }
     let outcome = execute_run_bash_outcome(
         command_to_run,
@@ -2412,86 +2376,6 @@ fn append_edited_files_note(text: &mut String, edited_files: &[String]) {
 edited_files: ",
     );
     text.push_str(&edited_files.join(", "));
-}
-
-#[cfg(all(test, unix))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_approved_bash(
-    command: &str,
-    cwd: &Path,
-    background: bool,
-    timeout_ms: i64,
-    session_id: &str,
-    turn_id: &str,
-    request: &ApprovalRequest,
-    shell_jobs: &ShellJobManager,
-    runtime: &mut dyn ActionRuntime,
-) -> ActionOutcome {
-    execute_approved_bash_with_tail(
-        command,
-        cwd,
-        background,
-        timeout_ms,
-        session_id,
-        turn_id,
-        "unknown_tool_call",
-        false,
-        &[],
-        request,
-        shell_jobs,
-        runtime,
-    )
-}
-
-/// Approved execution re-validates the command (the approval dialog showed
-/// exactly this command) and then runs the shared execution path with the
-/// approval evidence attached.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_approved_bash_with_tail(
-    command: &str,
-    cwd: &Path,
-    background: bool,
-    timeout_ms: i64,
-    session_id: &str,
-    turn_id: &str,
-    tool_call_id: &str,
-    tail_out: bool,
-    edited_files: &[String],
-    request: &ApprovalRequest,
-    shell_jobs: &ShellJobManager,
-    runtime: &mut dyn ActionRuntime,
-) -> ActionOutcome {
-    let clean = command.trim();
-    let rejected = |message: &str| {
-        bash_finished_error_outcome(
-            bash_action_not_executed(Some(clean), message),
-            "InvalidInput",
-            message,
-        )
-        .with_runtime_metadata("approval_id", request.approval_id.clone())
-        .with_runtime_metadata("approval_status", "approved_by_user")
-    };
-    if let Err(reason) = validate_local_shell_request(clean) {
-        return rejected(bash_validation_message(&reason));
-    }
-    if let Err(reason) = validate_local_shell_lifecycle(clean, background) {
-        return rejected(bash_validation_message(&reason));
-    }
-    execute_run_bash_outcome(
-        clean,
-        cwd,
-        background,
-        timeout_ms,
-        tail_out,
-        edited_files,
-        shell_jobs,
-        session_id,
-        turn_id,
-        tool_call_id,
-        runtime,
-    )
-    .with_runtime_metadata("approval_id", request.approval_id.clone())
-    .with_runtime_metadata("approval_status", "approved_by_user")
 }
 
 pub fn execute_one_bash(command: &str, timeout_ms: i64, runtime: &mut dyn ActionRuntime) -> String {

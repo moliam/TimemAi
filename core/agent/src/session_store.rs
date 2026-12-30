@@ -100,6 +100,43 @@ pub struct StoredSession {
     pub work_instruction_selected_files: Option<Vec<String>>,
 }
 
+pub const LEGACY_BASH_APPROVAL_ENV: &str = "TIMEM_BASH_APPROVAL";
+pub const LEGACY_BASH_APPROVAL_NOTICE: &str = "legacy_bash_approval_retired";
+const LEGACY_BASH_APPROVAL_MARKER: &str = ".legacy-bash-approval-retired";
+
+pub fn is_explicit_legacy_ask(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("ask")
+}
+
+impl StoredSession {
+    pub fn has_legacy_bash_ask(&self) -> bool {
+        std::iter::once(&self.env)
+            .chain(self.env_overrides.as_ref())
+            .filter_map(|env| env.get(LEGACY_BASH_APPROVAL_ENV))
+            .any(|value| is_explicit_legacy_ask(value))
+    }
+
+    fn normalize_retired_startup_settings(&mut self, remove_bash_approval: bool) -> bool {
+        let mut changed = false;
+        for env in std::iter::once(&mut self.env).chain(self.env_overrides.as_mut()) {
+            if remove_bash_approval
+                || !env
+                    .get(LEGACY_BASH_APPROVAL_ENV)
+                    .is_some_and(|value| is_explicit_legacy_ask(value))
+            {
+                changed |= env.remove(LEGACY_BASH_APPROVAL_ENV).is_some();
+            }
+            if let Some(value) = env.get_mut("TIMEM_WORK_INSTRUCTIONS") {
+                if is_explicit_legacy_ask(value) {
+                    *value = "silent".into();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
 /// Saved Feishu audience. Absence in pre-scope records means private only.
 ///
 /// `PrivateAndGroup` is the one-group shape every Host understands and the
@@ -961,6 +998,95 @@ impl SessionStore {
             temporary_event_summaries: Arc::new(Mutex::new(BTreeMap::new())),
             index_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Cold launch only, under the Web/Shell workspace lease. The caller
+    /// prints the notice before normalizing its cached source. An existing
+    /// link or special file is not a marker; do not read or replace it.
+    pub fn claim_legacy_bash_approval_notice(&self, explicit_ask: bool) -> std::io::Result<bool> {
+        if !explicit_ask {
+            return Ok(false);
+        }
+        let path = self.root.join(LEGACY_BASH_APPROVAL_MARKER);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 2 => {
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                let file = options.open(&path)?;
+                if file.metadata()?.is_file() {
+                    let mut bytes = Vec::with_capacity(3);
+                    file.take(3).read_to_end(&mut bytes)?;
+                    if bytes == b"1\n" {
+                        return Ok(false);
+                    }
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid legacy approval marker",
+                ));
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid legacy approval marker",
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        atomic_write_file(&path, b"1\n")?;
+        Ok(true)
+    }
+
+    /// Only mutate the two retired settings, leaving every other field and
+    /// timestamp intact. Keep explicit ask evidence if the marker failed.
+    pub fn migrate_retired_startup_settings(
+        &self,
+        session: &mut StoredSession,
+        remove_bash_approval: bool,
+    ) -> Result<(), String> {
+        if !std::iter::once(&session.env)
+            .chain(session.env_overrides.as_ref())
+            .any(|env| {
+                env.get(LEGACY_BASH_APPROVAL_ENV)
+                    .is_some_and(|value| remove_bash_approval || !is_explicit_legacy_ask(value))
+                    || env
+                        .get("TIMEM_WORK_INSTRUCTIONS")
+                        .is_some_and(|value| is_explicit_legacy_ask(value))
+            })
+        {
+            return Ok(());
+        }
+        let mut updated = session.clone();
+        if updated.normalize_retired_startup_settings(remove_bash_approval) {
+            self.write_session_metadata(&updated, |path, _| {
+                // This migration owns only two keys. Preserve even fields this
+                // version cannot deserialize when it rewrites the record.
+                let bytes =
+                    fs::read(path).map_err(|_| "session_metadata_read_failed".to_string())?;
+                let mut raw: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "session_metadata_parse_failed".to_string())?;
+                raw["env"] = serde_json::to_value(&updated.env)
+                    .map_err(|_| "session_record_serialize_failed".to_string())?;
+                if let Some(overrides) = &updated.env_overrides {
+                    raw["env_overrides"] = serde_json::to_value(overrides)
+                        .map_err(|_| "session_record_serialize_failed".to_string())?;
+                }
+                let mut payload = serde_json::to_vec_pretty(&raw)
+                    .map_err(|_| "session_record_serialize_failed".to_string())?;
+                payload.push(b'\n');
+                atomic_write_file(path, &payload)
+                    .map_err(|_| "session_metadata_write_failed".to_string())?;
+                restrict_session_path_permissions(path, false)
+            })?;
+            *session = updated;
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {

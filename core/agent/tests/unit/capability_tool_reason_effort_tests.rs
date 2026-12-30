@@ -77,7 +77,6 @@ impl ActionRuntime for Runtime {
 fn run(core: &mut AgentCore, action: &str, reason: Option<&str>) -> String {
     match super::execute_action(core, &reason_action(action, reason), &mut Runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("unexpected approval"),
     }
 }
 
@@ -359,7 +358,6 @@ fn cancelled_runtime_leaves_the_offset_untouched() {
             assert!(outcome.text.contains("cancelled"), "{}", outcome.text);
             assert!(!outcome.text.contains("applied"));
         }
-        ActionExecution::NeedsApproval(_) => panic!("unexpected approval"),
     }
     assert_eq!(core.reasoning_adjust(), before);
 }

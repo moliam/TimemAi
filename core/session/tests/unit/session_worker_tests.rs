@@ -1,7 +1,7 @@
 use super::*;
 use agent_core::{
-    ApiProtocol, ApprovalRequest, BashApprovalMode, CoreProfile, InterfacePreferences, LlmResponse,
-    ResponseProtocolKind, SessionToolRepo, UsageStats,
+    ApiProtocol, CoreProfile, InterfacePreferences, LlmResponse, ResponseProtocolKind,
+    SessionToolRepo, UsageStats,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -85,7 +85,7 @@ fn manual_compact_ui(
         user_supplement_model_dispatch_timeout: Duration::from_secs(120),
         supplement_dispatch_timeout: None,
         continue_supplements_after_final_answer: true,
-        pending_bash_always_allow: false,
+
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
@@ -703,7 +703,6 @@ fn check_idle_background_exit(final_delay: Duration) {
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let worker = CoreSessionWorker::spawn_with_model_client(
         core,
         test_config(),
@@ -834,7 +833,6 @@ fn a_background_job_exit_wakes_wait_and_reaches_the_next_request_normally() {
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let prompt = Arc::new(Mutex::new(String::new()));
     let worker = CoreSessionWorker::spawn_with_model_client(
         core,
@@ -896,14 +894,13 @@ fn pending_job_between_request_and_wait_is_reported_and_applied_once() {
     let command = format!(
         "i=0; while [ ! -f '{quoted}' ]; do i=$((i + 1)); [ \"$i\" -lt 1000 ] || exit 124; sleep 0.01; done; exit 3"
     );
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         "STATIC",
         CoreProfile {
             model: "test-model".into(),
         },
         &dir,
     );
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let prompt = Arc::new(Mutex::new(String::new()));
     let (entered, t0) = mpsc::channel();
     let (release_model, resume) = mpsc::channel();
@@ -953,7 +950,6 @@ fn a_background_job_exit_without_an_active_wait_has_no_wait_side_effect() {
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let worker = CoreSessionWorker::spawn_with_model_client(
         core,
         test_config(),
@@ -1170,7 +1166,6 @@ fn admit_supplement_during_wait(
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let prompt = Arc::new(Mutex::new(String::new()));
     let (entered, observed) = mpsc::channel();
     let (release, resume) = mpsc::channel();
@@ -1310,7 +1305,6 @@ fn run_t0_window(name: &str, to_queue: Vec<&'static str>) -> (usize, String) {
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let handle_slot: Arc<Mutex<Option<CoreSessionWorkerHandle>>> = Arc::new(Mutex::new(None));
     let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prompt = Arc::new(Mutex::new(String::new()));
@@ -1778,7 +1772,6 @@ fn check_idle_timed_out_exit(final_delay: Duration) {
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let worker = CoreSessionWorker::spawn_with_model_client(
         core,
         test_config(),
@@ -1982,14 +1975,13 @@ fn initial_supplement_batch_is_visible_before_an_immediate_final_can_close_the_m
 #[test]
 fn worker_forces_dispatch_when_a_live_supplement_times_out_during_local_action() {
     let dir = tmp_dir("live_supplement_dispatch_timeout");
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".to_string(),
         },
         &dir,
     );
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let entered_first_call = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut worker_config = test_worker_config(&dir, "live_supplement_dispatch_timeout", 1);
@@ -2717,7 +2709,7 @@ fn external_reply_ui_fixture() -> (
         user_supplement_model_dispatch_timeout: agent_core::USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT,
         supplement_dispatch_timeout: None,
         continue_supplements_after_final_answer: true,
-        pending_bash_always_allow: false,
+
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
@@ -2772,7 +2764,7 @@ fn wait_event_ui_fixture_with_events() -> (
         user_supplement_model_dispatch_timeout: agent_core::USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT,
         supplement_dispatch_timeout: None,
         continue_supplements_after_final_answer: true,
-        pending_bash_always_allow: false,
+
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
         interaction_profile: None,
@@ -4298,14 +4290,13 @@ impl ModelClient for ToolGenWorkflowModel {
 #[test]
 fn manual_toolgen_continues_in_current_context_and_preserves_source_answer() {
     let dir = tmp_dir("toolgen_workflow");
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".into(),
         },
         &dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = ResponseProtocolKind::Xml;
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -4449,7 +4440,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         user_supplement_model_dispatch_timeout: agent_core::USER_SUPPLEMENT_MODEL_DISPATCH_TIMEOUT,
         supplement_dispatch_timeout: None,
         continue_supplements_after_final_answer: true,
-        pending_bash_always_allow: false,
+
         pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
         interaction_profile: None,
         pending_debug_reasoning: None,
@@ -4460,13 +4451,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
     let waiter = std::thread::spawn(move || {
         ui.request_host_decision_topic(
             "context_0",
-            HostDecisionRequest::UserApproval(ApprovalRequest {
-                approval_id: "approval_toolgen".to_string(),
-                action: "toolgen".to_string(),
-                command: "publish draft".to_string(),
-                reason: "validate candidate".to_string(),
-                risk: "local execution".to_string(),
-            }),
+            HostDecisionRequest::RoundLimitContinue(agent_core::RoundLimitDecisionRequest::new(20)),
         )
     });
 
@@ -4481,7 +4466,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
     assert_eq!(event.context_id.as_deref(), Some("context_0"));
     assert_eq!(event.worker_id.as_deref(), Some("worker_0"));
     assert_eq!(event.payload["runtime_phase"], "toolgen");
-    assert_eq!(event.payload["request"]["action"], "toolgen");
+    assert_eq!(event.payload["request"]["max_rounds"], 20);
     reply_tx
         .send(TopicReply::for_decision_request(&event, HostDecision::Accept).unwrap())
         .unwrap();
@@ -4491,14 +4476,13 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
 #[test]
 fn ordinary_session_turn_never_starts_toolgen_implicitly() {
     let dir = tmp_dir("toolgen_disabled");
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".into(),
         },
         &dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = ResponseProtocolKind::Xml;
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -4717,14 +4701,13 @@ impl ModelClient for FailingToolGenModel {
 #[test]
 fn failed_manual_toolgen_has_bounded_protocol_repair_and_does_not_replace_source_result() {
     let dir = tmp_dir("toolgen_failure_nonblocking");
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".into(),
         },
         &dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = ResponseProtocolKind::Xml;
     let child_calls = Arc::new(Mutex::new(0));
@@ -4804,14 +4787,13 @@ fn failed_manual_toolgen_has_bounded_protocol_repair_and_does_not_replace_source
 #[test]
 fn toolgen_runs_beyond_ten_model_calls_with_the_normal_round_budget() {
     let dir = tmp_dir("toolgen_normal_round_budget");
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".into(),
         },
         &dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = ResponseProtocolKind::Xml;
     let calls = Arc::new(Mutex::new(0));
@@ -5325,16 +5307,16 @@ fn session_worker_manager_tracks_global_working_count() {
 }
 
 #[cfg(unix)]
-struct ApprovalReplayModel {
+struct RoundLimitReplayModel {
     calls: Arc<Mutex<u32>>,
 }
 
 #[cfg(unix)]
-impl ModelClient for ApprovalReplayModel {
+impl ModelClient for RoundLimitReplayModel {
     fn call_model(
         &mut self,
         _config: &ModelServiceConfig,
-        prompt: &str,
+        _prompt: &str,
         _audit_file: &std::path::Path,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<LlmResponse, String> {
@@ -5345,11 +5327,8 @@ impl ModelClient for ApprovalReplayModel {
         *calls += 1;
         let call_no = *calls;
         drop(calls);
-        let content = if prompt.contains("denied_by_user") {
-            r#"{"status":"ALL_FINISHED","final_answer":"DENIED_OK"}"#
-        } else {
-            r#"{"free_talk":"需要用户确认后执行本地命令。","working_still_action":{"run_bash":{"cmd":"printf approval-worker-ok","timeout_ms":5000}}}"#
-        };
+        let content =
+            r#"{"working_still_action":{"run_bash":{"cmd":"printf worker-ok","timeout_ms":5000}}}"#;
         Ok(LlmResponse {
             tool_calls: Vec::new(),
             content: content.to_string(),
@@ -5597,13 +5576,13 @@ fn session_worker_shutdown_cancels_pending_host_decision() {
         },
         &dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
+    core.set_max_rounds(2);
     let calls = Arc::new(Mutex::new(0));
     let worker = CoreSessionWorker::spawn_with_model_client(
         core,
         test_config(),
         test_worker_config(&dir, "session_worker_decision_shutdown", 2),
-        ApprovalReplayModel {
+        RoundLimitReplayModel {
             calls: Arc::clone(&calls),
         },
     );
@@ -5622,7 +5601,7 @@ fn session_worker_shutdown_cancels_pending_host_decision() {
                 if events.iter().any(|event| {
                     event
                         .as_host_decision_request()
-                        .map(|topic| topic.request.kind() == "user_approval")
+                        .map(|topic| topic.request.kind() == "round_limit_continue")
                         .unwrap_or(false)
                 }) {
                     break;
@@ -6200,22 +6179,20 @@ fn shared_worker_runtime_distinguishes_global_and_cross_session_working_counts()
     let barrier = Arc::new(Barrier::new(2));
     let dir_a = tmp_dir("worker_count_cross_session_a");
     let dir_b = tmp_dir("worker_count_cross_session_b");
-    let mut core_a = AgentCore::new(
+    let core_a = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".to_string(),
         },
         &dir_a,
     );
-    let mut core_b = AgentCore::new(
+    let core_b = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".to_string(),
         },
         &dir_b,
     );
-    core_a.set_bash_approval_mode(BashApprovalMode::Approve);
-    core_b.set_bash_approval_mode(BashApprovalMode::Approve);
 
     let worker_a = CoreSessionWorker::spawn_with_runtime_model_client(
         core_a,
@@ -6282,22 +6259,20 @@ fn shared_worker_runtime_reports_same_session_worker_count() {
     let barrier = Arc::new(Barrier::new(2));
     let dir_a = tmp_dir("worker_count_same_session_a");
     let dir_b = tmp_dir("worker_count_same_session_b");
-    let mut core_a = AgentCore::new(
+    let core_a = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".to_string(),
         },
         &dir_a,
     );
-    let mut core_b = AgentCore::new(
+    let core_b = AgentCore::new(
         "You are Timem.\n{{ response_protocol }}\n{{ capability_catalog }}",
         CoreProfile {
             model: "test-model".to_string(),
         },
         &dir_b,
     );
-    core_a.set_bash_approval_mode(BashApprovalMode::Approve);
-    core_b.set_bash_approval_mode(BashApprovalMode::Approve);
 
     let config_a = CoreSessionWorkerConfig::new(
         CoreSessionWorkerIdentity::new_scoped(
@@ -6762,7 +6737,6 @@ fn session_workers_stress_ui_threads_supplements_and_renames() {
             &dir,
         );
         core.set_response_protocol(ResponseProtocolKind::Json);
-        core.set_bash_approval_mode(BashApprovalMode::Approve);
         core.set_max_rounds(TEST_MAX_ROUNDS as u32);
         core.set_max_llm_input_tokens(1_000_000);
         let mut config = test_config();
@@ -8448,7 +8422,6 @@ fn background_exit_topic_arrives_while_model_call_is_blocked() {
         &dir,
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(agent_core::BashApprovalMode::Approve);
     let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (finish_tx, finish_rx) = test_mpsc::channel::<()>();
     let worker = CoreSessionWorker::spawn_with_model_client(
@@ -8592,7 +8565,7 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
             user_supplement_model_dispatch_timeout: std::time::Duration::from_secs(120),
             supplement_dispatch_timeout: None,
             continue_supplements_after_final_answer: true,
-            pending_bash_always_allow: false,
+
             pending_runtime_updates: Arc::new(Mutex::new(Vec::new())),
             model_route_slot: Arc::new(Mutex::new(ModelRouteSlot::default())),
             interaction_profile: None,

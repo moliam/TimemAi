@@ -3670,6 +3670,121 @@ fn web_absolute_mem_layout_uses_the_selected_directory_directly() {
     );
 }
 
+#[tokio::test]
+async fn legacy_approval_notice_reuses_the_authenticated_startup_baseline_only_once() {
+    use futures_util::StreamExt as _;
+    use std::sync::atomic::Ordering;
+    use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+    async fn next_hello(
+        socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = socket.next().await.unwrap().unwrap();
+                if let Ok(text) = frame.to_text() {
+                    let event: Value = serde_json::from_str(text).unwrap();
+                    if event["type"] == "hello" {
+                        return event;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Host did not send Hello")
+    }
+
+    for already_connected in [true, false] {
+        let mut state = routing_test_state();
+        state.sessions.lock().unwrap().clear();
+        let store = current_session_store(&state).unwrap();
+        let sid = "retiredfixture";
+        let root = state.template.data_dir.join("notice-workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut stored = agent_core::session_store::new_stored_session(
+            sid,
+            "Notice fixture",
+            root.display().to_string(),
+            StoredSessionProfile {
+                model: "test-model".into(),
+                ..Default::default()
+            },
+            store.history_path_for_session(sid),
+        );
+        stored
+            .env
+            .insert(LEGACY_BASH_APPROVAL_ENV.into(), " AsK ".into());
+        stored
+            .env
+            .insert("TIMEM_WORK_INSTRUCTIONS".into(), "ask".into());
+        store.upsert_session(&stored).unwrap();
+        state.startup_bash_notice = Arc::new(StartupBashNotice {
+            memory_dir: absolute_path(store.root()).display().to_string(),
+            pending: Default::default(),
+        });
+        state
+            .session_restore_in_progress
+            .store(true, Ordering::Release);
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        state.listen_port.store(address.port(), Ordering::Release);
+        let router = build_router(state.clone(), address.port());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let url = format!("ws://{address}/ws");
+        let mut first_socket = if already_connected {
+            let (mut socket, _) = connect_async(&url).await.unwrap();
+            let initial = next_hello(&mut socket).await;
+            assert_eq!(initial["snapshot"]["server"]["restoring"], true);
+            assert!(initial["snapshot"]["server"]
+                .get("startup_notices")
+                .is_none());
+            Some(socket)
+        } else {
+            None
+        };
+        assert_eq!(
+            restore_stored_sessions_after_runtime_restart(&state).unwrap(),
+            1
+        );
+        assert!(
+            serde_json::to_value(snapshot_for(&state, address.port())).unwrap()["server"]
+                .get("startup_notices")
+                .is_none()
+        );
+        publish_startup_restore_baseline(&state);
+        let mut socket = match first_socket.take() {
+            Some(socket) => socket,
+            None => connect_async(&url).await.unwrap().0,
+        };
+        let delivered = next_hello(&mut socket).await;
+        assert_eq!(delivered["snapshot"]["server"]["restoring"], false);
+        assert_eq!(
+            delivered["snapshot"]["server"]["startup_notices"],
+            json!([LEGACY_BASH_APPROVAL_NOTICE])
+        );
+        drop(socket);
+        let (mut reconnect, _) = connect_async(&url).await.unwrap();
+        let restored = next_hello(&mut reconnect).await;
+        assert!(restored["snapshot"]["server"]
+            .get("startup_notices")
+            .is_none());
+        let disk = store.load_session(sid).unwrap().unwrap();
+        assert!(!disk.env.contains_key(LEGACY_BASH_APPROVAL_ENV));
+        assert_eq!(disk.env["TIMEM_WORK_INSTRUCTIONS"], "silent");
+        server.abort();
+        let _ = server.await;
+    }
+}
+
 #[test]
 fn parses_basic_web_launch_options() {
     let options = WebLaunchOptions::parse(&[
@@ -4782,38 +4897,6 @@ fn browser_commands_are_strictly_tagged_and_do_not_accept_unknown_variants() {
 }
 
 #[test]
-fn always_allow_topic_reply_promotes_session_bash_approval() {
-    let state = routing_test_state();
-    let session_id = register_real_worker(&state, "ALWAYS_ALLOW_DONE");
-    let worker_id = state.sessions.lock().unwrap()[&session_id]
-        .primary_worker_id
-        .clone();
-    start_web_turn(&state, &session_id, "needs bash approval").unwrap();
-
-    handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::TopicReply {
-            session_id: session_id.clone(),
-            worker_id: Some(worker_id),
-            topic_name: CORE_TOPIC_USER_APPROVAL_REQUEST.to_string(),
-            request_id: Some("approval_1".to_string()),
-            decision: "always_allow".to_string(),
-            payload: json!({ "summary": "always allow bash for this session" }),
-        },
-    )
-    .unwrap();
-
-    let sessions = state.sessions.lock().unwrap();
-    let session = &sessions[&session_id];
-    assert_eq!(
-        session.runtime.settings.bash_approval_mode,
-        BashApprovalMode::Approve
-    );
-    assert_eq!(session.runtime_profile.bash_approval, "approve");
-}
-
-#[test]
 fn browser_open_uses_a_direct_argument_without_shell_interpolation() {
     let url = "http://127.0.0.1:12345/?token=test&name=a b";
     let (_program, args) = browser_command(url).expect("supported browser command");
@@ -5179,13 +5262,10 @@ fn restored_session_inherits_system_reasoning_context_switch() {
     // The cached copy records the system switch as it was when the Session last
     // saved. The switch promises that restored Sessions inherit its current
     // state, so only an explicit per-Session override may keep a former value.
-    let cached = BTreeMap::from([
-        (
-            "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
-            "on".to_string(),
-        ),
-        ("TIMEM_BASH_APPROVAL".to_string(), "approve".to_string()),
-    ]);
+    let cached = BTreeMap::from([(
+        "TIMEM_INCLUDE_REASONING_IN_CONTEXT".to_string(),
+        "on".to_string(),
+    )]);
     let inherited = sanitize_restored_session_env(cached.clone(), &BTreeMap::new());
     assert!(!inherited.contains_key("TIMEM_INCLUDE_REASONING_IN_CONTEXT"));
     assert_eq!(
@@ -5373,7 +5453,7 @@ fn workspace_snapshot_deduplicates_registered_current_directory() {
                 openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
                 http_transport: Default::default(),
             },
-            bash_approval_mode: BashApprovalMode::Ask,
+
             work_instruction_mode: WorkInstructionLoadMode::Off,
             include_reasoning_in_context: true,
             max_rounds: agent_core::UNLIMITED_ROUND_BUDGET,
@@ -6455,7 +6535,6 @@ fn session_create_command_returns_session_with_runtime_overrides_applied() {
                 ("TIMEM_MODEL".to_string(), "model-from-dialog".to_string()),
                 ("TIMEM_RESPONSE_PROTOCOL".to_string(), "xml".to_string()),
                 ("TIMEM_MAX_LLM_INPUT".to_string(), "42K".to_string()),
-                ("TIMEM_BASH_APPROVAL".to_string(), "approve".to_string()),
             ]),
         },
     )
@@ -6469,7 +6548,6 @@ fn session_create_command_returns_session_with_runtime_overrides_applied() {
     assert_eq!(session.runtime_profile.model, "model-from-dialog");
     assert_eq!(session.runtime_profile.response_protocol, "xml");
     assert_eq!(session.runtime_profile.max_llm_input_tokens, 42_000);
-    assert_eq!(session.runtime_profile.bash_approval, "approve");
 
     let sessions = state.sessions.lock().unwrap();
     let stored = sessions.get(&session.session_id).unwrap();
@@ -12685,34 +12763,6 @@ fn session_runtime_env_restores_protocol_base_url_and_model_as_one_configuration
     assert!(settings.config.api_key.is_empty());
 }
 
-#[test]
-fn ask_mode_does_not_announce_work_instructions_before_user_acceptance() {
-    let state = routing_test_state();
-    let session_id = "session_a";
-    let current_dir = std::env::temp_dir().join(format!(
-        "timem_web_work_instruction_notice_{}",
-        unique_web_id("test")
-    ));
-    std::fs::create_dir_all(&current_dir).unwrap();
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(session_id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
-        session.current_dir = current_dir.display().to_string();
-    }
-    std::fs::write(current_dir.join("AGENTS.md"), "Wait for approval.").unwrap();
-
-    assert!(work_instruction_notice_event(&state, session_id).is_none());
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .get_mut(session_id)
-        .unwrap()
-        .work_instruction_allowed = Some(true);
-    assert!(work_instruction_notice_event(&state, session_id).is_some());
-}
-
 pub(crate) fn routing_test_state() -> AppState {
     let config = ModelServiceConfig {
         interaction: Default::default(),
@@ -12732,7 +12782,7 @@ pub(crate) fn routing_test_state() -> AppState {
     let template = WorkerTemplate {
         settings: Arc::new(Mutex::new(RuntimeSettings {
             config,
-            bash_approval_mode: BashApprovalMode::Ask,
+
             work_instruction_mode: WorkInstructionLoadMode::Off,
             include_reasoning_in_context: true,
             max_rounds: agent_core::UNLIMITED_ROUND_BUDGET,
@@ -12758,6 +12808,8 @@ pub(crate) fn routing_test_state() -> AppState {
         .collect();
     let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
     AppState {
+        startup_bash_notice: Default::default(),
+        scoped_pre_enqueue: Default::default(),
         team_edit_gate: Default::default(),
         choices: Default::default(),
         token: "test".to_string(),
@@ -13631,8 +13683,6 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         pending_unconsumed_supplements: Vec::new(),
         reported_session_working_worker_count: None,
         restored_context_prompt_tokens: None,
-        work_instruction_allowed: None,
-        pending_work_instruction_turn: None,
         work_instruction_selection: None,
         work_instruction,
         runtime: WebSessionRuntime {
@@ -13676,7 +13726,7 @@ fn test_runtime_settings() -> RuntimeSettings {
             openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
             http_transport: Default::default(),
         },
-        bash_approval_mode: BashApprovalMode::Ask,
+
         work_instruction_mode: WorkInstructionLoadMode::Off,
         include_reasoning_in_context: true,
         max_rounds: agent_core::UNLIMITED_ROUND_BUDGET,
@@ -13702,7 +13752,6 @@ fn test_runtime_profile() -> WebSessionRuntimeProfile {
         max_llm_output_tokens: 1_024,
         stream: false,
         max_rounds: "unlimited".to_string(),
-        bash_approval: "ask".to_string(),
         work_instructions: "off".to_string(),
         include_reasoning_in_context: true,
         include_reasoning_in_context_overridden: false,
@@ -16234,7 +16283,7 @@ fn eight_working_sessions_keep_mixed_cancel_supplement_final_and_request_scoped(
                     _ => {
                         let request = CoreTopicEvent::new(
                             session_id.clone(),
-                            CoreTopic::new(CORE_TOPIC_USER_APPROVAL_REQUEST, json!({})),
+                            CoreTopic::new(agent_core::CORE_TOPIC_ROUND_LIMIT_REQUEST, json!({})),
                             CoreSessionState::Running,
                             json!({
                                 "request_id": format!("request-{ordinal}"),
@@ -16281,7 +16330,7 @@ fn eight_working_sessions_keep_mixed_cancel_supplement_final_and_request_scoped(
             }
             _ => assert!(turn.events.iter().any(|event| {
                 let wire = event.payload.to_string();
-                wire.contains(CORE_TOPIC_USER_APPROVAL_REQUEST)
+                wire.contains(agent_core::CORE_TOPIC_ROUND_LIMIT_REQUEST)
                     && wire.contains(&format!("request-{ordinal}"))
             })),
         }
@@ -18469,41 +18518,6 @@ fn stale_topic_reply_after_turn_completion_is_ignored_without_host_error() {
 }
 
 #[test]
-fn stale_work_instruction_reply_during_new_active_turn_is_ignored() {
-    let state = routing_test_state();
-    let session_id = register_real_worker(&state, "STALE_WORK_INSTRUCTION_REPLY");
-    let active = start_web_turn(&state, &session_id, "new active task").unwrap();
-
-    let event = handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::TopicReply {
-            session_id: session_id.clone(),
-            worker_id: None,
-            topic_name: CORE_TOPIC_WORK_INSTRUCTION_LOAD.to_string(),
-            request_id: Some("old_work_instruction_request".to_string()),
-            decision: "accept".to_string(),
-            payload: json!({ "summary": "stale AGENTS.md approval" }),
-        },
-    )
-    .unwrap();
-
-    assert!(event.is_none());
-    let sessions = state.sessions.lock().unwrap();
-    let turn = sessions[&session_id]
-        .turns
-        .iter()
-        .find(|turn| turn.turn_id == active.turn_id)
-        .unwrap();
-    assert_eq!(turn.user_entries.len(), 1);
-    assert_eq!(turn.user_entries[0].kind, "task");
-    assert!(sessions[&session_id]
-        .pending_work_instruction_turn
-        .is_none());
-    assert_eq!(sessions[&session_id].work_instruction_allowed, None);
-}
-
-#[test]
 fn background_exit_event_is_appended_to_its_original_turn() {
     let state = routing_test_state();
     let first = start_web_turn(&state, "session_a", "start background work").unwrap();
@@ -18971,14 +18985,13 @@ fn register_blocking_progress_worker(state: &AppState) -> String {
     let context_id = test_context_id(&session_id);
     let worker_dir = std::env::temp_dir().join(format!("timem_web_polling_progress_{}", now_ms()));
     std::fs::create_dir_all(&worker_dir).unwrap();
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         STATIC_PROMPT,
         CoreProfile {
             model: "test-model".to_string(),
         },
         &worker_dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let config = state.template.settings.lock().unwrap().config.clone();
     let worker_id = state
         .manager
@@ -19073,7 +19086,7 @@ pub(super) fn register_real_worker(state: &AppState, name: &'static str) -> Stri
     session_id
 }
 
-fn register_direct_resume_capture_worker(
+pub(super) fn register_direct_resume_capture_worker(
     state: &AppState,
     prompts: Arc<Mutex<Vec<String>>>,
 ) -> String {
@@ -19202,14 +19215,13 @@ fn register_toolgen_publish_worker(state: &AppState) -> String {
     let worker_dir = std::env::temp_dir().join(format!("timem_web_toolgen_publish_{}", now_ms()));
     std::fs::create_dir_all(&worker_dir).unwrap();
     let memory_dir = current_mem_state(state).unwrap().layout.memory_dir();
-    let mut core = AgentCore::new(
+    let core = AgentCore::new(
         STATIC_PROMPT,
         CoreProfile {
             model: "test-model".to_string(),
         },
         &memory_dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let config = state.template.settings.lock().unwrap().config.clone();
     let worker_id = state
         .manager
@@ -19837,14 +19849,14 @@ fn direct_resume_bypasses_a_failed_continuation_without_dropping_the_queue() {
 }
 
 #[tokio::test]
-async fn direct_resume_survives_work_instruction_confirmation_as_shared_input() {
+async fn direct_resume_loads_work_instructions_without_interactive_decision() {
     let state = routing_test_state();
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let session_id = register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
     let current_dir = {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&session_id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Silent;
         PathBuf::from(&session.current_dir)
     };
     std::fs::write(
@@ -19860,24 +19872,6 @@ async fn direct_resume_survives_work_instruction_confirmation_as_shared_input() 
         panic!("direct resume must return TurnUpdated")
     };
     assert_eq!(turn.user_entries[0].kind, "resume_directly");
-    let request_id = {
-        let sessions = state.sessions.lock().unwrap();
-        let pending = sessions[&session_id]
-            .pending_work_instruction_turn
-            .as_ref()
-            .expect("work instruction decision must be pending");
-        assert!(pending.direct_resume);
-        assert!(pending.text.is_empty());
-        pending.request_id.clone()
-    };
-
-    assert!(resolve_work_instruction_decision(
-        &state,
-        &session_id,
-        Some(&request_id),
-        HostDecision::Accept,
-    )
-    .unwrap());
     drive_worker_until_session_ready(&state, &session_id, &prompts);
     let prompt = prompts.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains(agent_core::DIRECT_RESUME_USER_INPUT));
@@ -20299,233 +20293,6 @@ fn real_worker_self_tool_path_call_is_read_only_for_web_session_cwd() {
         state.sessions.lock().unwrap()[&session_id].current_dir,
         root.display().to_string()
     );
-}
-
-#[tokio::test]
-async fn targeted_cancel_finishes_a_turn_waiting_for_work_instruction_permission() {
-    let state = routing_test_state();
-    let session_id = register_real_worker(&state, "CANCEL_PENDING_GUIDE");
-    let current_dir = {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&session_id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
-        PathBuf::from(&session.current_dir)
-    };
-    std::fs::write(
-        current_dir.join("AGENTS.md"),
-        "Never reaches Core after Stop.",
-    )
-    .unwrap();
-    let mut wire_events = state.events.subscribe();
-
-    handle_command_with_id(
-        &state,
-        TEST_PORT,
-        Some("submit-guide"),
-        ClientCommand::TurnSubmit {
-            session_id: session_id.clone(),
-            text: "wait for permission".to_string(),
-            attachment_ids: None,
-            input_kind: None,
-            source_turn_id: None,
-            role_id: None,
-            role_ids: Vec::new(),
-        },
-    )
-    .unwrap();
-    let pending_turn_id = state.sessions.lock().unwrap()[&session_id]
-        .pending_turn_id
-        .clone()
-        .unwrap();
-
-    assert!(handle_command(
-        &state,
-        TEST_PORT,
-        ClientCommand::TurnCancel {
-            session_id: session_id.clone(),
-            target_command_id: Some("submit-guide".to_string()),
-        },
-    )
-    .unwrap()
-    .is_none());
-
-    let published = drain_wire_events(&mut wire_events);
-    let finished = published.iter().find_map(|event| match event {
-        WireEvent::TurnFinished {
-            session_id: event_session_id,
-            turn_id,
-            outcome,
-            ..
-        } if event_session_id == &session_id => Some((turn_id, outcome)),
-        _ => None,
-    });
-    let (turn_id, outcome) = finished.expect("Host-only pending cancel must publish TurnFinished");
-    assert_eq!(turn_id.as_deref(), Some(pending_turn_id.as_str()));
-    assert_eq!(outcome["completion"]["stop_reason"], "CancelledByUser");
-
-    let sessions = state.sessions.lock().unwrap();
-    let session = &sessions[&session_id];
-    assert_eq!(session.pending_turn_id, None);
-    assert_eq!(session.active_turn_id, None);
-    assert_eq!(session.state, "ready");
-    assert!(session.pending_work_instruction_turn.is_none());
-    let turn = session
-        .turns
-        .iter()
-        .find(|turn| turn.turn_id == pending_turn_id)
-        .unwrap();
-    assert_eq!(turn.state, "finished");
-    assert_eq!(
-        turn.completion.as_ref().unwrap()["stop_reason"],
-        "CancelledByUser"
-    );
-}
-
-#[tokio::test]
-async fn ask_mode_queues_the_first_turn_then_loads_work_instructions_after_matching_reply() {
-    let state = routing_test_state();
-    let session_id = register_real_worker(&state, "WORK_GUIDE_DONE");
-    let current_dir = {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&session_id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
-        PathBuf::from(&session.current_dir)
-    };
-    std::fs::write(
-        current_dir.join("AGENTS.md"),
-        "Use the workspace-specific verification rule.",
-    )
-    .unwrap();
-    let mut wire_events = state.events.subscribe();
-
-    submit_turn(&state, &session_id, "continue the task".to_string()).unwrap();
-
-    let request_event = drain_wire_events(&mut wire_events)
-        .into_iter()
-        .find_map(|event| match event {
-            WireEvent::CoreTopic { event, .. }
-                if event["topic"]["name"] == CORE_TOPIC_WORK_INSTRUCTION_LOAD =>
-            {
-                Some(event)
-            }
-            _ => None,
-        })
-        .expect("ask mode must publish a work-instruction request");
-    let request_id = request_event["payload"]["request_id"].as_str().unwrap();
-    assert_eq!(request_event["state"]["name"], "waiting_user_with_timeout");
-    assert!(state.sessions.lock().unwrap()[&session_id]
-        .pending_work_instruction_turn
-        .is_some());
-
-    assert!(resolve_work_instruction_decision(
-        &state,
-        &session_id,
-        Some(request_id),
-        HostDecision::Accept,
-    )
-    .unwrap());
-    assert!(session_context(&state, &session_id, &[])
-        .unwrap()
-        .unwrap()
-        .contains("workspace-specific verification rule"));
-
-    for _ in 0..200 {
-        for (event_session_id, event_context_id, event_worker_id, event) in
-            drain_worker_events(&state)
-        {
-            handle_scoped_worker_event(
-                &state,
-                &event_session_id,
-                &event_context_id,
-                &event_worker_id,
-                event,
-            );
-        }
-        if state.sessions.lock().unwrap()[&session_id]
-            .messages
-            .iter()
-            .any(|message| message.text == "WORK_GUIDE_DONE")
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    let session = &state.sessions.lock().unwrap()[&session_id];
-    assert_eq!(session.work_instruction_allowed, Some(true));
-    assert!(session.pending_work_instruction_turn.is_none());
-    assert!(session
-        .messages
-        .iter()
-        .any(|message| message.text == "WORK_GUIDE_DONE"));
-}
-
-#[tokio::test]
-async fn ask_mode_rejects_a_mismatched_reply_without_releasing_the_pending_turn() {
-    let state = routing_test_state();
-    let session_id = register_real_worker(&state, "MISMATCH_DONE");
-    let current_dir = {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&session_id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
-        PathBuf::from(&session.current_dir)
-    };
-    std::fs::write(current_dir.join("AGENTS.md"), "Apply this guide.").unwrap();
-
-    submit_turn(&state, &session_id, "continue the task".to_string()).unwrap();
-    let error = resolve_work_instruction_decision(
-        &state,
-        &session_id,
-        Some("wrong_request_id"),
-        HostDecision::Accept,
-    )
-    .unwrap_err();
-
-    assert_eq!(error, "topic_reply_request_id_mismatch");
-    let sessions = state.sessions.lock().unwrap();
-    assert!(sessions[&session_id]
-        .pending_work_instruction_turn
-        .is_some());
-    assert_eq!(sessions[&session_id].work_instruction_allowed, None);
-}
-
-#[tokio::test]
-async fn ask_mode_decline_continues_the_turn_without_loading_work_instructions() {
-    let state = routing_test_state();
-    let session_id = register_real_worker(&state, "DECLINE_DONE");
-    let current_dir = {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&session_id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
-        PathBuf::from(&session.current_dir)
-    };
-    std::fs::write(current_dir.join("AGENTS.md"), "MUST_NOT_REACH_MODEL").unwrap();
-
-    submit_turn(&state, &session_id, "continue the task".to_string()).unwrap();
-    let request_id = state.sessions.lock().unwrap()[&session_id]
-        .pending_work_instruction_turn
-        .as_ref()
-        .unwrap()
-        .request_id
-        .clone();
-    assert!(resolve_work_instruction_decision(
-        &state,
-        &session_id,
-        Some(&request_id),
-        HostDecision::Decline,
-    )
-    .unwrap());
-
-    let sessions = state.sessions.lock().unwrap();
-    assert_eq!(sessions[&session_id].work_instruction_allowed, Some(false));
-    assert!(sessions[&session_id]
-        .pending_work_instruction_turn
-        .is_none());
-    drop(sessions);
-    let context = session_context(&state, &session_id, &[]).unwrap();
-    let context = context.as_deref().unwrap_or("");
-    assert!(!context.contains("host: local_web"));
-    assert!(!context.contains("transport: websocket"));
-    assert!(!context.contains("MUST_NOT_REACH_MODEL"));
 }
 
 #[cfg(unix)]
@@ -35715,7 +35482,6 @@ fn mid_turn_screenshot_supplement_reaches_the_model_as_an_image_part() {
     let mut session = test_web_session(&session_id, ordinal, "Supplement image test".to_string());
     session.current_dir = root.display().to_string();
     session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Off;
-    session.runtime.settings.bash_approval_mode = BashApprovalMode::Approve;
     session.contexts[0] = WebContext {
         context_id: context_id.clone(),
         current_dir: root.display().to_string(),

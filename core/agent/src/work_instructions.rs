@@ -48,7 +48,6 @@ pub const WORK_INSTRUCTION_FILE_CONTENT_LIMIT: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkInstructionLoadMode {
     Silent,
-    Ask,
     Off,
 }
 
@@ -152,12 +151,6 @@ impl WorkInstructionLoadReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkInstructionLoadRequest {
-    pub directory: PathBuf,
-    pub file_names: Vec<String>,
-}
-
 pub fn work_instruction_mode_from_sources(
     option: Option<&str>,
     env: &HashMap<String, String>,
@@ -170,7 +163,6 @@ pub fn work_instruction_mode_from_sources(
 
 pub fn parse_work_instruction_mode(value: &str) -> WorkInstructionLoadMode {
     match value.trim().to_ascii_lowercase().as_str() {
-        "ask" => WorkInstructionLoadMode::Ask,
         "off" | "disable" | "disabled" => WorkInstructionLoadMode::Off,
         _ => WorkInstructionLoadMode::Silent,
     }
@@ -525,49 +517,6 @@ pub fn work_instruction_load_report(dir: &Path) -> WorkInstructionLoadReport {
 
 /// Selection-aware host confirmation request: names only the files that the
 /// current resident selection would actually load.
-pub fn work_instruction_load_request_selected(
-    work_dir: &Path,
-    home: Option<&Path>,
-    selection: Option<&BTreeSet<String>>,
-) -> Option<WorkInstructionLoadRequest> {
-    let candidates = discover_work_instruction_candidates(work_dir, home);
-    let file_names = selected_instruction_paths(&candidates, selection)
-        .iter()
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-        })
-        .collect::<Vec<_>>();
-    if file_names.is_empty() {
-        None
-    } else {
-        Some(WorkInstructionLoadRequest {
-            directory: work_dir.to_path_buf(),
-            file_names,
-        })
-    }
-}
-
-pub fn work_instruction_load_request(dir: &Path) -> Option<WorkInstructionLoadRequest> {
-    let file_names = discover_work_instruction_files(dir)
-        .iter()
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-        })
-        .collect::<Vec<_>>();
-    if file_names.is_empty() {
-        None
-    } else {
-        Some(WorkInstructionLoadRequest {
-            directory: dir.to_path_buf(),
-            file_names,
-        })
-    }
-}
-
 /// A CLAUDE.md is the user's own standing guidance, not a Timem contract file.
 /// The header names the scope it was found at, so the model treats the block as
 /// "follow this too" instead of ordinary repository documentation.

@@ -1,6 +1,6 @@
 use crate::{
-    bash_approval_mode_label, default_base_url, is_default_base_url, parse_api_protocol,
-    status_view::HostStatusLevel, BashApprovalMode, ModelServiceConfig, WorkInstructionLoadMode,
+    default_base_url, is_default_base_url, parse_api_protocol, status_view::HostStatusLevel,
+    ModelServiceConfig, WorkInstructionLoadMode,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +13,6 @@ pub enum RuntimeConfigField {
     BaseUrl,
     MaxInput,
     MaxOutput,
-    BashApproval,
     WorkInstructions,
     IncludeReasoningInContext,
 }
@@ -22,7 +21,6 @@ pub enum RuntimeConfigField {
 pub enum RuntimeConfigEffect {
     None,
     MaxInputChanged(u32),
-    BashApprovalChanged(BashApprovalMode),
     WorkInstructionsChanged(WorkInstructionLoadMode),
     IncludeReasoningInContextChanged(bool),
 }
@@ -51,7 +49,6 @@ pub struct RuntimeConfigApplyReport {
 pub enum RuntimeConfigApplyError {
     InvalidApiProtocol,
     InvalidTokenCount { field: RuntimeConfigField },
-    InvalidBashApproval,
     InvalidWorkInstructions,
     InvalidIncludeReasoningInContext,
 }
@@ -80,34 +77,16 @@ impl RuntimeConfigApplyReport {
     }
 }
 
-pub const RUNTIME_CONFIG_FIELDS: [RuntimeConfigField; 9] = [
+pub const RUNTIME_CONFIG_FIELDS: [RuntimeConfigField; 8] = [
     RuntimeConfigField::Model,
     RuntimeConfigField::ApiProtocol,
     RuntimeConfigField::ResponseProtocol,
     RuntimeConfigField::BaseUrl,
     RuntimeConfigField::MaxInput,
     RuntimeConfigField::MaxOutput,
-    RuntimeConfigField::BashApproval,
     RuntimeConfigField::WorkInstructions,
     RuntimeConfigField::IncludeReasoningInContext,
 ];
-
-pub fn bash_approval_mode_from_sources(
-    option: Option<&str>,
-    env: &HashMap<String, String>,
-) -> BashApprovalMode {
-    let raw = option
-        .map(ToString::to_string)
-        .or_else(|| env.get("TIMEM_BASH_APPROVAL").cloned())
-        .unwrap_or_else(|| "approve".to_string())
-        .trim()
-        .to_lowercase();
-    match raw.as_str() {
-        "approve" => BashApprovalMode::Approve,
-        "ask" => BashApprovalMode::Ask,
-        _ => BashApprovalMode::Ask,
-    }
-}
 
 pub fn capabilities_dir_from_sources(
     option: Option<&str>,
@@ -128,7 +107,6 @@ impl RuntimeConfigField {
             RuntimeConfigField::BaseUrl => "TIMEM_BASE_URL",
             RuntimeConfigField::MaxInput => "TIMEM_MAX_LLM_INPUT",
             RuntimeConfigField::MaxOutput => "TIMEM_MAX_LLM_OUTPUT",
-            RuntimeConfigField::BashApproval => "TIMEM_BASH_APPROVAL",
             RuntimeConfigField::WorkInstructions => "TIMEM_WORK_INSTRUCTIONS",
             RuntimeConfigField::IncludeReasoningInContext => "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
         }
@@ -137,7 +115,6 @@ impl RuntimeConfigField {
 
 pub fn runtime_config_field_value(
     config: &ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     field: RuntimeConfigField,
@@ -149,9 +126,6 @@ pub fn runtime_config_field_value(
         RuntimeConfigField::BaseUrl => config.base_url.clone(),
         RuntimeConfigField::MaxInput => config.max_llm_input_tokens.to_string(),
         RuntimeConfigField::MaxOutput => config.max_llm_output_tokens.to_string(),
-        RuntimeConfigField::BashApproval => {
-            bash_approval_mode_label(bash_approval_mode).to_string()
-        }
         RuntimeConfigField::WorkInstructions => {
             work_instruction_mode_label(work_instruction_mode).to_string()
         }
@@ -167,7 +141,6 @@ pub fn runtime_config_field_value(
 
 pub fn runtime_config_menu_report(
     config: &ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
 ) -> RuntimeConfigMenuReport {
@@ -179,7 +152,6 @@ pub fn runtime_config_menu_report(
                 key: field.label(),
                 value: runtime_config_field_value(
                     config,
-                    bash_approval_mode,
                     work_instruction_mode,
                     include_reasoning_in_context,
                     *field,
@@ -191,7 +163,6 @@ pub fn runtime_config_menu_report(
 
 pub fn runtime_config_apply_report(
     config: &ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     field: RuntimeConfigField,
@@ -202,7 +173,6 @@ pub fn runtime_config_apply_report(
         key: field.label(),
         value: runtime_config_field_value(
             config,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             field,
@@ -213,7 +183,6 @@ pub fn runtime_config_apply_report(
 
 pub fn apply_runtime_config_value(
     config: &mut ModelServiceConfig,
-    bash_approval_mode: &mut BashApprovalMode,
     work_instruction_mode: &mut WorkInstructionLoadMode,
     include_reasoning_in_context: &mut bool,
     field: RuntimeConfigField,
@@ -263,19 +232,9 @@ pub fn apply_runtime_config_value(
             config.max_llm_output_tokens = tokens;
             Ok(RuntimeConfigEffect::None)
         }
-        RuntimeConfigField::BashApproval => {
-            let mode = match value.trim().to_lowercase().as_str() {
-                "approve" => BashApprovalMode::Approve,
-                "ask" => BashApprovalMode::Ask,
-                _ => return Err(RuntimeConfigApplyError::InvalidBashApproval),
-            };
-            *bash_approval_mode = mode;
-            Ok(RuntimeConfigEffect::BashApprovalChanged(mode))
-        }
         RuntimeConfigField::WorkInstructions => {
             let mode = match value.trim().to_ascii_lowercase().as_str() {
                 "silent" => WorkInstructionLoadMode::Silent,
-                "ask" => WorkInstructionLoadMode::Ask,
                 "off" | "disable" | "disabled" => WorkInstructionLoadMode::Off,
                 _ => return Err(RuntimeConfigApplyError::InvalidWorkInstructions),
             };
@@ -297,7 +256,6 @@ pub fn apply_runtime_config_value(
 pub fn work_instruction_mode_label(mode: WorkInstructionLoadMode) -> &'static str {
     match mode {
         WorkInstructionLoadMode::Silent => "silent",
-        WorkInstructionLoadMode::Ask => "ask",
         WorkInstructionLoadMode::Off => "off",
     }
 }

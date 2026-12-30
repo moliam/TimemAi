@@ -20,7 +20,6 @@ fn publish_action_returns_ready_only_after_runtime_self_test() {
         },
         &root,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.set_tool_repo_session_id("session-action");
     let draft = core.tool_repo().create_draft().unwrap();
     fs::write(
@@ -52,45 +51,9 @@ fn publish_action_returns_ready_only_after_runtime_self_test() {
         call_id: "test_call".to_string(),
         raw_input: json!({"op":"publish", "draft_path":draft}),
     };
-    let ActionExecution::Completed(outcome) = execute_action(&mut core, &action) else {
-        panic!("automatic approval mode must execute ToolGen directly");
-    };
+    let ActionExecution::Completed(outcome) = execute_action(&mut core, &action);
     assert_eq!(outcome.status, ActionStatus::Completed);
     assert!(outcome.text.contains("status: ready"));
     assert!(outcome.text.contains("validation_output:\nverified"));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn publish_action_uses_structured_approval_before_executing_self_test() {
-    let root = std::env::temp_dir().join(format!(
-        "timem_toolgen_approval_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let mut core = AgentCore::new(
-        "prompt",
-        CoreProfile {
-            model: "test".into(),
-        },
-        &root,
-    );
-    core.set_tool_repo_session_id("session-approval");
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let draft = core.tool_repo().create_draft().unwrap();
-    let action = ParsedAction {
-        action: "toolgen".into(),
-        name: None,
-        call_id: "test_call".to_string(),
-        raw_input: json!({"op":"publish", "draft_path":draft}),
-    };
-    let ActionExecution::NeedsApproval(pending) = execute_action(&mut core, &action) else {
-        panic!("ask mode must request approval");
-    };
-    assert_eq!(pending.request.action, "toolgen");
-    assert_eq!(pending.request.risk, "local_tool_self_test_execution");
-    assert!(!draft.join(".timem-tool.json").exists());
     let _ = fs::remove_dir_all(root);
 }

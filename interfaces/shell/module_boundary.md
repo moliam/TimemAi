@@ -53,9 +53,6 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 - Rendering round-limit prompts and collecting continue/stop choices, then
   passing those choices to core. Shell should not duplicate round-budget
   recharge, round-limit audit, or stop-summary construction.
-- Rendering output-expansion prompts and collecting expand/stop choices, then
-  passing those choices to core. Shell should not duplicate max-output-token
-  updates, output-expansion audit, or output-limit stop-summary construction.
 - Rendering stale-context prompts and collecting continue/reset choices, then
   passing those choices to core. Shell should not duplicate dynamic-context
   clearing or stale-context audit events.
@@ -198,12 +195,12 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
   `STILL RUNNING` table with PID, originating tool-call id, and bounded original command
   before every model call while commands remain active. Shell may display the resulting core topics or
   action evidence, but must not manage those jobs itself.
-- Long-command process waiting and cancellation. Shell may prompt the user for
-  a decision, but core owns the process lifecycle and resulting prompt evidence.
+- Long-command process waiting and cancellation. Core owns the process
+  lifecycle and the resulting prompt evidence.
 - Memory conflict logic, context shrink/compact algorithms, model service cache
   planning, or retry policy.
 - Runtime configuration validation or reusable configuration side effects, such
-  as changing context-window state or bash-approval policy in core.
+  as changing context-window state in Core.
 - Prompt/resource language that should be shared by other Timem hosts.
 - Prompt/supporting-context assembly rules. Shell should provide context source
   values, not decide how runtime identity and additional context are combined.

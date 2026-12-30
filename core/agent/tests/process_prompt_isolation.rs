@@ -4,8 +4,7 @@
 
 use agent_core::capability::{CapabilityHostProfile, CapabilityRegistry};
 use agent_core::{
-    os, AgentCore, BashApprovalMode, CoreProfile, CoreStep, LlmResponse, ResponseProtocolKind,
-    UsageStats,
+    os, AgentCore, CoreProfile, CoreStep, LlmResponse, ResponseProtocolKind, UsageStats,
 };
 use std::{fs, path::Path, thread, time::Duration};
 
@@ -21,7 +20,6 @@ fn session(dir: &Path, id: &str) -> AgentCore {
         CapabilityHostProfile::with_local_command_execution(),
     ));
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.change_prompt_cwd(dir.to_str().unwrap()).unwrap();
     core.record_turn_start_audit(&dir.join("audit.json"), id, "turn", "work");
     core.begin_turn("work", None);

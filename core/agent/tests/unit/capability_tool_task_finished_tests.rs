@@ -32,7 +32,6 @@ fn action(summary: &str) -> ParsedAction {
 fn text(result: ActionExecution) -> String {
     match result {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("unexpected approval"),
     }
 }
 
@@ -63,10 +62,7 @@ fn active_memo_records_summary_but_returns_failed_tool_result() {
     core.set_active_memo("继续完成回归测试".to_string());
     let mut runtime = NoopRuntime;
     let result = execute_action(&mut core, &action("阶段性总结仍需显示"), &mut runtime);
-    let outcome = match result {
-        ActionExecution::Completed(outcome) => outcome,
-        ActionExecution::NeedsApproval(_) => panic!("unexpected approval"),
-    };
+    let ActionExecution::Completed(outcome) = result;
     assert_eq!(outcome.status, ActionStatus::Failed);
     assert!(outcome.text.contains("an active memo still exists"));
     assert!(outcome.text.contains("Active memo: 继续完成回归测试"));
@@ -121,7 +117,6 @@ fn legacy_turn_finished_alias_still_dispatches() {
     .expect("binding matched");
     let text = match outcome {
         crate::ActionExecution::Completed(outcome) => outcome.text,
-        _ => panic!("unexpected approval"),
     };
     assert!(!text.contains("error"));
     assert_eq!(

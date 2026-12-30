@@ -162,7 +162,7 @@ fn parse_cli_args_reads_model_service_and_limits() {
         options.supporting_context.as_deref(),
         Some("previous transcript")
     );
-    assert_eq!(options.bash_approval.as_deref(), Some("approve"));
+    assert_eq!(options.legacy_bash_approval.as_deref(), Some("approve"));
     assert_eq!(options.work_instructions.as_deref(), Some("ask"));
 }
 

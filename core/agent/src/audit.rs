@@ -1,11 +1,11 @@
 use crate::{
-    atomic_write_file, bash_approval_mode_label,
+    atomic_write_file,
     rolling_file_store::{
         append_rolling_record_with_result, mark_rolling_manifest_dirty, migrate_legacy_file,
         read_segmented_records, refresh_rolling_manifest, rolling_segments, segment_metadata_path,
         segmented_directory, trim_rolling_segments, RollingCapacity, AUDIT_ROLLING_SLICE_BYTES,
     },
-    ApiProtocol, ApprovalRequest, BashApprovalMode, MemGuard, TurnStopSummary, UsageStats,
+    ApiProtocol, MemGuard, TurnStopSummary, UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -752,7 +752,6 @@ pub fn host_start_audit_event(
     api_protocol: &ApiProtocol,
     model: &str,
     max_llm_input_tokens: u32,
-    bash_approval: BashApprovalMode,
 ) -> Value {
     json!({
         "type": format!("{host}_start"),
@@ -762,7 +761,6 @@ pub fn host_start_audit_event(
         "api_protocol": api_protocol.label(),
         "model": model,
         "max_llm_input_tokens": max_llm_input_tokens,
-        "bash_approval": bash_approval_mode_label(bash_approval),
     })
 }
 
@@ -781,19 +779,6 @@ pub fn user_supplement_audit_event(session: &str, turn_id: &str, text: &str) -> 
         "session": session,
         "turn_id": turn_id,
         "text": text,
-    })
-}
-
-pub fn max_llm_output_increased_audit_event(
-    session: &str,
-    turn_id: &str,
-    max_llm_output_tokens: u32,
-) -> Value {
-    json!({
-        "type": "max_llm_output_increased",
-        "session": session,
-        "turn_id": turn_id,
-        "max_llm_output_tokens": max_llm_output_tokens,
     })
 }
 
@@ -900,25 +885,6 @@ pub fn turn_error_audit_event(session: &str, turn_id: &str, error: &str) -> Valu
         "session": session,
         "turn_id": turn_id,
         "error": error,
-    })
-}
-
-pub fn user_approval_audit_event(
-    session: &str,
-    turn_id: &str,
-    approval: &ApprovalRequest,
-    approved: bool,
-) -> Value {
-    json!({
-        "type": "user_approval",
-        "session": session,
-        "turn_id": turn_id,
-        "approval_id": approval.approval_id,
-        "action": approval.action,
-        "command": approval.command,
-        "risk": approval.risk,
-        "reason": approval.reason,
-        "approved": approved,
     })
 }
 

@@ -458,8 +458,8 @@ Also read `docs/turn-state-projection-architecture.md` for the shared Core, Brid
 - Retry status semantics, including attempt defaults and countdown remaining
   time calculations. Hosts may choose wording and layout for retry messages.
 - Runtime configuration application, including validation, model service/token
-  field updates, and any resulting core state changes such as context-window or
-  bash-approval policy updates.
+  field updates, and any resulting Core state changes such as context-window
+  updates.
 - Host startup/runtime configuration synchronization. Hosts may collect env/CLI
   values, but core owns which config fields affect core state.
 - Host-facing status/message data such as severity level and message text,
@@ -520,8 +520,9 @@ session state and whether a reply is expected. A request topic sets
 `waiting_user_with_timeout` until the host returns a decision or the safe
 default is applied. It also carries `request_id` so a host can reply safely even
 when multiple sessions or repeated requests are active. Examples include
-work-instruction loading, bash approval, round-limit continuation, output
-expansion, and stale-context decisions. Core owns the request data, session
+round-limit continuation and stale-context decisions. Automatic resident
+work-instruction loading is a nonblocking notification, not a request. Core
+owns the request data, session
 state, timeout, request id, reply validation, and default-safe meaning; host UIs
 own rendering, keyboard/mouse interaction, and the final choice passed back to
 core.
@@ -532,18 +533,6 @@ blocking requests: it publishes the request topic, lets the host reply through
 back to the request's safe default if the reply does not match. Hosts should not
 duplicate this correlation logic.
 
-There are currently two implementation shapes for host-decision request topics:
-
-- Active-turn requests go through the `TurnUi` callback interface. Core
-  publishes a request topic, the host blocks or routes it to its UI, and the
-  chosen result is returned as `TopicReply` so the same turn can continue.
-- Startup or host-driven flows may call a core function that returns a structured
-  request value, such as `WorkInstructionLoadRequest`. The host renders it and
-  then calls the matching core function with the resulting choice or context.
-
-Both shapes should be treated as the same architectural concept: core publishes
-a topic describing what decision is needed; the host owns how the decision is
-presented and timed.
 If a host does not override a `TurnUi` request callback, core's default trait
 implementation is still the behavior contract for that missing UI capability.
 
@@ -561,8 +550,7 @@ boundary; wait never transfers or pins any of them.
 
 Naming rule: use `Input` for host-provided data passed into a core function
 (`TurnInput`), and reserve `Request` for a core-originated decision that asks
-the host/UI for a response (`HostDecisionRequest`, `WorkInstructionLoadRequest`,
-`RoundLimitDecisionRequest`). Do not name ordinary host-to-core function inputs
+the host/UI for a response (`HostDecisionRequest`, `RoundLimitDecisionRequest`). Do not name ordinary host-to-core function inputs
 as `*Request`, because that hides the direction of control.
 
 Non-blocking notification topics carry status/progress while core is working,

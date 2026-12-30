@@ -27,7 +27,7 @@ fn work_instruction_mode_defaults_to_silent_and_accepts_sources() {
     env.insert("TIMEM_WORK_INSTRUCTIONS".to_string(), "ask".to_string());
     assert_eq!(
         work_instruction_mode_from_sources(None, &env),
-        WorkInstructionLoadMode::Ask
+        WorkInstructionLoadMode::Silent
     );
     assert_eq!(
         work_instruction_mode_from_sources(Some("off"), &env),
@@ -134,29 +134,6 @@ fn load_report_is_structured_for_host_rendering() {
 }
 
 #[test]
-fn load_request_is_structured_for_host_confirmation() {
-    let dir = tmp_dir("request");
-    fs::write(dir.join("AGENTS.md"), "Run focused tests.\n").unwrap();
-    fs::write(dir.join("CLAUDE.md"), "Keep edits scoped.\n").unwrap();
-
-    let request = work_instruction_load_request(&dir).unwrap();
-    assert_eq!(request.directory, dir);
-    assert_eq!(
-        request.file_names,
-        vec!["AGENTS.md".to_string(), "CLAUDE.md".to_string()]
-    );
-    let debug = format!("{request:?}");
-    for forbidden in ["是否加载", "跳过", "\x1b"] {
-        assert!(
-            !debug.contains(forbidden),
-            "core load request leaked shell UI text {forbidden:?}: {debug}"
-        );
-    }
-
-    let _ = fs::remove_dir_all(request.directory);
-}
-
-#[test]
 fn missing_report_is_not_an_error() {
     let dir = tmp_dir("missing");
     let report = work_instruction_load_report(&dir);
@@ -169,14 +146,6 @@ fn missing_report_is_not_an_error() {
         WorkInstructionLoadMessageKind::NotFound
     );
     assert_eq!(report.message().level, None);
-
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn missing_load_request_is_none() {
-    let dir = tmp_dir("missing_request");
-    assert_eq!(work_instruction_load_request(&dir), None);
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -285,10 +254,6 @@ fn selection_none_keeps_everything_and_empty_selection_loads_nothing() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        work_instruction_load_request_selected(&dir, Some(&home), Some(&empty)),
-        None
-    );
     let report = work_instruction_load_report_selected(&dir, Some(&home), Some(&empty));
     assert_eq!(report.status, WorkInstructionLoadStatus::NotFound);
 
@@ -323,17 +288,10 @@ fn selection_filters_nested_and_global_candidates() {
     assert!(context.context.contains("source=\"project\""));
     assert!(context.context.contains("source=\"global\""));
 
-    let request =
-        work_instruction_load_request_selected(&dir, Some(&home), Some(&selection)).unwrap();
-    assert_eq!(request.directory, dir);
-    assert_eq!(
-        request.file_names,
-        vec!["CLAUDE.md".to_string(), "AGENTS.md".to_string()]
-    );
-
     let report = work_instruction_load_report_selected(&dir, Some(&home), Some(&selection));
     assert_eq!(report.status, WorkInstructionLoadStatus::Loaded);
-    assert_eq!(report.file_names, request.file_names);
+    assert_eq!(report.directory, dir);
+    assert_eq!(report.file_names, ["CLAUDE.md", "AGENTS.md"]);
 
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(home);

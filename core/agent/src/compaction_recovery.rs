@@ -171,7 +171,7 @@ impl AgentCore {
         usage: &UsageStats,
         runtime: &mut dyn ActionRuntime,
     ) -> CoreStep {
-        if self.emergency_trimmed || !self.hard_over_budget() || self.pending_approval.is_some() {
+        if self.emergency_trimmed || !self.hard_over_budget() {
             return self.stop_compaction(issue, usage);
         }
         let discarded_delta_ids = self.emergency_candidates();
@@ -259,10 +259,6 @@ impl AgentCore {
             }
             if !is_history_id(id)
                 || self.turn_input_delta_id.as_deref() == Some(id)
-                || self
-                    .pending_native_exchange
-                    .as_ref()
-                    .is_some_and(|pending| pending.0 == id)
                 || !delta.hidden_slice_ids.is_empty()
             {
                 continue;

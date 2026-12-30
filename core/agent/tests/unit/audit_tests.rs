@@ -160,11 +160,10 @@ fn turn_audit_event_builders_keep_runtime_schema_in_core() {
         &crate::ApiProtocol::OpenAiCompatible,
         "qwen-plus",
         100_000,
-        crate::BashApprovalMode::Approve,
     );
     assert_eq!(host_start["type"], "shell_start");
     assert_eq!(host_start["api_protocol"], "openai-compatible");
-    assert_eq!(host_start["bash_approval"], "approve");
+    assert!(host_start.get("bash_approval").is_none());
 
     let final_event = turn_final_audit_event(
         "s",
@@ -186,19 +185,6 @@ fn turn_audit_event_builders_keep_runtime_schema_in_core() {
 
 #[test]
 fn action_related_audit_event_builders_are_structured() {
-    let approval = ApprovalRequest {
-        approval_id: "approval_1".into(),
-        action: "run_bash".into(),
-        command: "true".into(),
-        reason: "ask mode".into(),
-        risk: "user_approval_required".into(),
-    };
-
-    let approval_event = user_approval_audit_event("s", "t", &approval, true);
-    assert_eq!(approval_event["type"], "user_approval");
-    assert_eq!(approval_event["approval_id"], "approval_1");
-    assert_eq!(approval_event["approved"], true);
-
     let retry = model_retry_audit_event("s", "t", 1, 5, Duration::from_secs(10), "model_http_500");
     assert_eq!(retry["type"], "model_retry");
     assert_eq!(retry["delay_ms"], 10_000);

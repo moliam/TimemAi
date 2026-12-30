@@ -44,7 +44,6 @@ fn run(core: &mut AgentCore, tool: &str, input: serde_json::Value) -> String {
     let mut runtime = NoopRuntime;
     match core.execute_action(timer_action(tool, input), &mut runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("unexpected approval"),
     }
 }
 

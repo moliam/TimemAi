@@ -44,5 +44,6 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread
 libc = "0.2"
 
 [dev-dependencies]
+tokio-tungstenite = "0.24"
 flate2 = "1"
 rcgen = "0.12"

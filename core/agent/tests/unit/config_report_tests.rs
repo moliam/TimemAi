@@ -24,7 +24,7 @@ fn input() -> RuntimeConfigReportInput {
         space: ".test_mem".to_string(),
         api_audit_path: "/tmp/timem/data/.test_mem/audit/api_audit.json".to_string(),
         action_audit_path: "/tmp/timem/data/.test_mem/audit/action_audit.json".to_string(),
-        bash_approval_mode: BashApprovalMode::Approve,
+
         work_instruction_mode: WorkInstructionLoadMode::Silent,
     }
 }
@@ -56,10 +56,10 @@ fn config_report_is_ui_neutral_and_groups_effective_values() {
         RuntimeConfigReportItem::Row(row)
             if row.key == "TIMEM_MAX_LLM_INPUT" && row.value == "100000"
     )));
-    assert!(report.items.iter().any(|item| matches!(
+    assert!(!report.items.iter().any(|item| matches!(
         item,
         RuntimeConfigReportItem::Row(row)
-            if row.key == "TIMEM_BASH_APPROVAL" && row.value == "approve"
+            if row.key == "TIMEM_BASH_APPROVAL"
     )));
     assert!(report.items.iter().any(|item| matches!(
         item,

@@ -35,38 +35,37 @@ pub use stream_ui::{
 pub use timem_in_process::agent_api::cancelled_turn_result;
 pub use timem_in_process::agent_api::{
     append_audit_event as append_audit, apply_runtime_config_value,
-    apply_workspace_command_to_path, bash_approval_mode_from_sources, bash_approval_mode_label,
-    capabilities_dir_from_sources, collect_storage_profile, combine_additional_contexts,
-    compact_runtime_status_text, create_memory_dir, default_api_protocol, default_base_url,
-    default_config_root, default_model, estimate_prompt_context_tokens, host_start_audit_event,
-    is_default_base_url, is_default_model, layout_for_space, load_reminder_tips_config,
-    load_workspace_dirs_from_path, local_datetime_label, local_time_label, meaningful_latest_usage,
-    model_retry_audit_event, normalize_workspace_dir, parse_api_protocol, parse_token_count,
-    resolve_memory_dir, resolve_topic_reply, runtime_active_elapsed_secs,
-    runtime_config_apply_report, runtime_config_field_value, runtime_config_menu_report,
-    runtime_config_report, runtime_profile_report, runtime_retry_status_view, runtime_time_context,
+    apply_workspace_command_to_path, capabilities_dir_from_sources, collect_storage_profile,
+    combine_additional_contexts, compact_runtime_status_text, create_memory_dir,
+    default_api_protocol, default_base_url, default_config_root, default_model,
+    estimate_prompt_context_tokens, host_start_audit_event, is_default_base_url, is_default_model,
+    layout_for_space, load_reminder_tips_config, load_workspace_dirs_from_path,
+    local_datetime_label, local_time_label, meaningful_latest_usage, model_retry_audit_event,
+    normalize_workspace_dir, parse_api_protocol, parse_token_count, resolve_memory_dir,
+    resolve_topic_reply, runtime_active_elapsed_secs, runtime_config_apply_report,
+    runtime_config_field_value, runtime_config_menu_report, runtime_config_report,
+    runtime_profile_report, runtime_retry_status_view, runtime_time_context,
     runtime_token_status_view, stale_context_decision_request, stale_context_prompt_needed,
-    topic_event_status_hint, work_instruction_load_report, work_instruction_load_request,
-    work_instruction_load_topic_event, work_instruction_mode_from_sources, workspace_config_file,
-    workspace_menu_report, workspace_reference_context, ApiProtocol, CapabilityHostProfile,
-    CoreActionTopic, CoreLifecycleEvent, CoreLifecycleTopic, CoreMemoryActivity,
-    CoreModelResponseTopic, CoreTopicEvent, HostDecision, HostDecisionDefault, HostDecisionRequest,
-    HostStatusLevel, HostStatusMessage, LocalLLMKeyFile, LongRunningCommandContinueRequest,
-    ModelDirection, ModelProfile, ModelServiceConfig, NoopTurnUi, OutputExpansionRequest,
-    RoundLimitDecisionRequest, RunningShellJob, RuntimeConfigApplyError, RuntimeConfigApplyMessage,
-    RuntimeConfigApplyMessageKind, RuntimeConfigApplyReport, RuntimeConfigEffect,
-    RuntimeConfigField, RuntimeConfigMenuItem, RuntimeConfigMenuReport, RuntimeConfigReport,
-    RuntimeConfigReportInput, RuntimeConfigReportItem, RuntimeConfigReportRow,
+    topic_event_status_hint, work_instruction_load_report, work_instruction_load_topic_event,
+    work_instruction_mode_from_sources, workspace_config_file, workspace_menu_report,
+    workspace_reference_context, ApiProtocol, CapabilityHostProfile, CoreActionTopic,
+    CoreLifecycleEvent, CoreLifecycleTopic, CoreMemoryActivity, CoreModelResponseTopic,
+    CoreTopicEvent, HostDecision, HostDecisionDefault, HostDecisionRequest, HostStatusLevel,
+    HostStatusMessage, LocalLLMKeyFile, ModelDirection, ModelProfile, ModelServiceConfig,
+    NoopTurnUi, RoundLimitDecisionRequest, RunningShellJob, RuntimeConfigApplyError,
+    RuntimeConfigApplyMessage, RuntimeConfigApplyMessageKind, RuntimeConfigApplyReport,
+    RuntimeConfigEffect, RuntimeConfigField, RuntimeConfigMenuItem, RuntimeConfigMenuReport,
+    RuntimeConfigReport, RuntimeConfigReportInput, RuntimeConfigReportItem, RuntimeConfigReportRow,
     RuntimeConfigRowKind, RuntimeConfigSection, RuntimeProfiler, RuntimeRetryStatus,
     RuntimeRetryStatusView, RuntimeTokenStatusView, StaleContextDecisionRequest, StorageProfile,
     TokenUsageBreakdown, TopicReply, TopicReplyError, TurnInput, TurnOutcome, TurnStopDetail,
     TurnStopReason, TurnStopSummary, TurnUi, WorkInstructionLoadMessage,
     WorkInstructionLoadMessageKind, WorkInstructionLoadMode, WorkInstructionLoadReport,
-    WorkInstructionLoadRequest, WorkInstructionLoadStatus, WorkspaceChange, WorkspaceCommand,
-    WorkspaceCommandMessage, WorkspaceCommandMessageKind, WorkspaceCommandOutcome,
-    WorkspaceCommandReport, WorkspaceMenuReport, WorkspaceState, WorkspaceUnchangedReason,
-    CORE_TOPIC_ACTION, CORE_TOPIC_MODEL_RESPONSE, DEFAULT_OPTIONAL_HOST_REQUEST_TIMEOUT,
-    DEFAULT_STALE_CONTEXT_IDLE, DEFAULT_STALE_CONTEXT_TOKEN_THRESHOLD, RUNTIME_CONFIG_FIELDS,
+    WorkInstructionLoadStatus, WorkspaceChange, WorkspaceCommand, WorkspaceCommandMessage,
+    WorkspaceCommandMessageKind, WorkspaceCommandOutcome, WorkspaceCommandReport,
+    WorkspaceMenuReport, WorkspaceState, WorkspaceUnchangedReason, CORE_TOPIC_ACTION,
+    CORE_TOPIC_MODEL_RESPONSE, DEFAULT_STALE_CONTEXT_IDLE, DEFAULT_STALE_CONTEXT_TOKEN_THRESHOLD,
+    RUNTIME_CONFIG_FIELDS,
 };
 pub use timem_in_process::{
     resume_turn as resume_in_process_turn, run_turn as run_in_process_turn,
@@ -303,7 +302,7 @@ pub fn render_turn_stop_summary(stop: &TurnStopSummary) -> String {
             truncated,
         } => {
             if *truncated {
-                "模型回复被 API 提供商按最大输出 token 限制截断，导致返回协议不完整。可用 /config 调大 TIMEM_MAX_LLM_OUTPUT 后重试。".to_string()
+                "模型回复被服务商截断，自动重试后仍未完整返回。本次任务已停止，你可以发送新的输入。".to_string()
             } else {
                 let issue = if final_issue.is_empty() {
                     first_issue
@@ -596,7 +595,7 @@ pub struct CliOptions {
     pub capabilities_dir: Option<String>,
     pub once_json_input: Option<String>,
     pub supporting_context: Option<String>,
-    pub bash_approval: Option<String>,
+    pub legacy_bash_approval: Option<String>,
     pub work_instructions: Option<String>,
     /// Replay the model reasoning into the prompt context: `on`/`off`.
     pub include_reasoning_in_context: Option<String>,
@@ -714,7 +713,7 @@ pub fn parse_cli_args(args: &[String]) -> CliOptions {
                 idx += 2;
             }
             ("--bash-approval", Some(v)) => {
-                options.bash_approval = Some(v);
+                options.legacy_bash_approval = Some(v);
                 idx += 2;
             }
             ("--work-instructions", Some(v)) => {

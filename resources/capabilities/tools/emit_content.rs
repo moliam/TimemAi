@@ -125,7 +125,7 @@ impl Command {
         {
             return Err("edit must list absolute paths (max 32)");
         }
-        shell_exec::check_pipe_command(core, &self.cmd)
+        shell_exec::check_pipe_command(&self.cmd)
     }
     fn run(
         &self,
@@ -362,29 +362,28 @@ impl Plan {
                 )
             }
         };
-        if let ActionExecution::Completed(out) = &result {
-            if out.status == crate::ActionStatus::Completed && (self.finish || label.is_none()) {
-                let mut display = fenced(data);
-                if let Some(label) = label {
-                    display.push_str("\n\nTarget: ");
-                    display.push_str(&label);
-                }
-                if self.finish {
-                    core.record_turn_finished(display);
-                    core.turn_finished_receipt = Some(out.text.clone());
-                } else {
-                    // UI-only working note. Never append it to the parsed response or result.
-                    if !runtime.post_local_content(&crate::host::notification_topic_event(
-                        &core.current_session_id(),
-                        &crate::CoreNotification::ModelResponse {
-                            status: "working".into(),
-                            free_talk: display,
-                            final_answer: String::new(),
-                            continue_work: true,
-                        },
-                    )) {
-                        return Err("local UI unavailable");
-                    }
+        let ActionExecution::Completed(out) = &result;
+        if out.status == crate::ActionStatus::Completed && (self.finish || label.is_none()) {
+            let mut display = fenced(data);
+            if let Some(label) = label {
+                display.push_str("\n\nTarget: ");
+                display.push_str(&label);
+            }
+            if self.finish {
+                core.record_turn_finished(display);
+                core.turn_finished_receipt = Some(out.text.clone());
+            } else {
+                // UI-only working note. Never append it to the parsed response or result.
+                if !runtime.post_local_content(&crate::host::notification_topic_event(
+                    &core.current_session_id(),
+                    &crate::CoreNotification::ModelResponse {
+                        status: "working".into(),
+                        free_talk: display,
+                        final_answer: String::new(),
+                        continue_work: true,
+                    },
+                )) {
+                    return Err("local UI unavailable");
                 }
             }
         }

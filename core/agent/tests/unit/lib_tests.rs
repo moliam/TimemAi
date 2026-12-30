@@ -2356,104 +2356,6 @@ fn each_native_model_interaction_owns_a_distinct_visible_delta() {
 }
 
 #[test]
-fn native_approval_resume_keeps_exchange_on_the_interaction_delta() {
-    // Approval is denied, so neither shell is executed. Exercise both host
-    // profiles on every OS instead of leaving this contract to platform CI.
-    for (host, shell) in [
-        (
-            crate::capability::CapabilityHostProfile::unix_with_local_command_execution(),
-            "run_bash",
-        ),
-        (
-            crate::capability::CapabilityHostProfile::windows_with_local_command_execution(),
-            "run_powershell",
-        ),
-    ] {
-        assert_native_approval_interaction_delta(host, shell);
-    }
-}
-
-fn assert_native_approval_interaction_delta(
-    host: crate::capability::CapabilityHostProfile,
-    shell: &str,
-) {
-    let mut core = test_core(&format!("native_approval_interaction_delta_{shell}"));
-    core.set_capability_registry(CapabilityRegistry::builtin_for_host(host));
-    assert!(core.capabilities.contains_tool(shell));
-    core.set_interaction_profile(&native_test_profile());
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    core.append_delta(vec![(
-        "user_question".to_string(),
-        "request a command that needs approval".to_string(),
-    )]);
-    let arguments = serde_json::json!({"cmd": "rm timem_native_approval_probe"});
-
-    let approval = match core.apply_model_response(LlmResponse {
-        content: "waiting for approval".to_string(),
-        tool_calls: vec![NativeToolCall {
-            assistant_continuation: None,
-            id: "call_needs_approval".to_string(),
-            name: shell.to_string(),
-            raw_arguments: arguments.to_string(),
-            arguments,
-        }],
-        model_name: "test".to_string(),
-        usage: UsageStats::zero(),
-        truncated: false,
-    }) {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("expected approval boundary, got {other:?}"),
-    };
-
-    assert_eq!(
-        core.deltas
-            .iter()
-            .map(|delta| delta.delta_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["pd_1", "pd_2"]
-    );
-    assert!(core.deltas[1].slices.is_empty());
-    assert!(core.native_exchanges.is_empty());
-    assert_eq!(
-        core.pending_native_exchange
-            .as_ref()
-            .map(|pending| pending.0.as_str()),
-        Some("pd_2")
-    );
-
-    let resumed = core.resolve_user_approval(&approval.approval_id, false);
-    assert!(matches!(resumed, CoreStep::NeedModel { .. }));
-    assert!(core.pending_native_exchange.is_none());
-    assert_eq!(core.deltas.len(), 2);
-    assert_eq!(core.native_exchanges.len(), 1);
-    assert_eq!(core.native_exchanges[0].delta_id, "pd_2");
-    assert_eq!(core.native_exchanges[0].calls[0].id, "call_needs_approval");
-    assert_eq!(
-        core.native_exchanges[0].results[0].call_id,
-        "call_needs_approval"
-    );
-
-    let next_arguments = serde_json::json!({"type": "cwd"});
-    let next = core.apply_model_response(LlmResponse {
-        content: String::new(),
-        tool_calls: vec![NativeToolCall {
-            assistant_continuation: None,
-            id: "call_after_approval".to_string(),
-            name: "self_tool".to_string(),
-            raw_arguments: next_arguments.to_string(),
-            arguments: next_arguments,
-        }],
-        model_name: "test".to_string(),
-        usage: UsageStats::zero(),
-        truncated: false,
-    });
-    assert!(matches!(next, CoreStep::NeedModel { .. }));
-    assert_eq!(core.native_exchanges.len(), 2);
-    assert_eq!(core.native_exchanges[1].delta_id, "pd_3");
-    assert_eq!(core.native_exchanges[1].calls[0].id, "call_after_approval");
-}
-
-#[test]
 fn boundary_only_native_interaction_can_be_offloaded_with_its_exchange() {
     let mut core = test_core("native_boundary_only_offload");
     core.set_interaction_profile(&native_test_profile());
@@ -3186,7 +3088,6 @@ fn completed_background_bash_emits_terminal_topic_for_original_action() {
 
     let mut core = test_core("background_exit_topic");
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("start a background command", None);
     let mut runtime = TopicRecorder::default();
     let step = core.apply_model_response_with_action_runtime(

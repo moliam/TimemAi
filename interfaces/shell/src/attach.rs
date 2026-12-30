@@ -1248,13 +1248,12 @@ fn attach_session(
             // Numbered choices: render options when a prompt appears and let
             // the user pick by number, so no command memorization is needed.
             let numeric_choice = match text.as_str() {
-                "1" | "2" | "3" => Some(text.as_str()),
+                "1" | "2" => Some(text.as_str()),
                 _ => None,
             };
             let numeric_decision = match numeric_choice {
                 Some("1") => Some("accept"),
                 Some("2") => Some("decline"),
-                Some("3") => Some("always_allow"),
                 _ => None,
             };
             // Decision replies answer the newest pending host request instead
@@ -1262,7 +1261,6 @@ fn attach_session(
             let decision = match text.as_str() {
                 "!y" => Some("accept"),
                 "!n" => Some("decline"),
-                "!a" => Some("always_allow"),
                 _ => numeric_decision,
             };
             let message =
@@ -1992,7 +1990,7 @@ mod tests {
     #[test]
     fn register_decision_request_dedupes_and_records() {
         let payload = decision_payload(
-            "core.user.approval.request",
+            "core.user.round_limit.request",
             json!({"action": "run", "command": "make"}),
         );
         let mut pending = Vec::new();
@@ -2002,7 +2000,7 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].request_id.as_deref(), Some("req-1"));
         assert_eq!(pending[0].worker_id.as_deref(), Some("worker-1"));
-        assert_eq!(pending[0].topic_name, "core.user.approval.request");
+        assert_eq!(pending[0].topic_name, "core.user.round_limit.request");
 
         // A different request_id is registered separately.
         let mut other = payload.clone();
@@ -2015,7 +2013,7 @@ mod tests {
     fn pending_decisions_dedupe_live_replays_and_evict_oldest_at_limit() {
         let mut pending = Vec::new();
         let mut first = decision_payload(
-            "core.user.approval.request",
+            "core.user.round_limit.request",
             json!({"action": "run", "command": "first"}),
         );
         register_live_decision_request(&first, &mut pending);

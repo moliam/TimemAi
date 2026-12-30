@@ -3,10 +3,9 @@ use agent_core::mcp::{McpRuntime, McpServerConfig, McpTool, McpTransportConfig};
 use agent_core::self_tool::SelfToolPaths;
 use agent_core::{
     api_audit_stream_path, read_api_audit_doc, rolling_file_store, worker_role_supporting_context,
-    ActionRuntime, AgentCore, AssistantReplayMode, BashApprovalMode, CoreProfile, CoreStep,
-    LlmResponse, MemGuard, ModelServiceConfig, OutputExpansionRequest, OutputExpansionResolution,
-    ResponseProtocolKind, RoundLimitDecisionRequest, RoundLimitResolution, RuntimeConfigField,
-    TurnFinal, TurnStopDetail, TurnStopReason, UsageStats, UserSupplement,
+    ActionRuntime, AgentCore, AssistantReplayMode, CoreProfile, CoreStep, LlmResponse, MemGuard,
+    ModelServiceConfig, ResponseProtocolKind, RoundLimitDecisionRequest, RoundLimitResolution,
+    RuntimeConfigField, TurnFinal, TurnStopDetail, TurnStopReason, UsageStats, UserSupplement,
     MAX_PROTOCOL_REPAIR_ATTEMPTS, UNLIMITED_ROUND_BUDGET, WORKER_ROLE_CONTEXT_PREFIX,
 };
 use serde_json::{json, Value};
@@ -1530,7 +1529,6 @@ fn xml_timeout_still_running_uses_orthogonal_lifecycle_evidence() {
         tmp_dir("xml_timeout_still_running"),
     );
     core.set_response_protocol(ResponseProtocolKind::Xml);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("run a task past the wait timeout", None);
 
     let prompt = match core.apply_model_response(LlmResponse {
@@ -1586,7 +1584,6 @@ fn xml_parallel_run_bash_results_use_action_names_without_repeating_commands() {
         tmp_dir("xml_parallel_named_bash_results"),
     );
     core.set_response_protocol(ResponseProtocolKind::Xml);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("run two named commands", None);
 
     let prompt = match core.apply_model_response(LlmResponse {
@@ -1629,17 +1626,16 @@ fn xml_parallel_run_bash_results_use_action_names_without_repeating_commands() {
 
 #[cfg(unix)]
 #[test]
-fn xml_denied_approval_result_preserves_action_name() {
+fn xml_failed_shell_result_preserves_action_name() {
     let mut core = AgentCore::new(
         "STATIC",
         profile("qwen-plus"),
         tmp_dir("xml_named_denied_approval"),
     );
     core.set_response_protocol(ResponseProtocolKind::Xml);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let _ = core.begin_turn("remove a missing file", None);
 
-    let request = match core.apply_model_response(LlmResponse {
+    let prompt = match core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
         content: r#"<ASSISTANT><actions><run_bash name="remove missing file"><cmd>rm missing_named_file</cmd></run_bash></actions></ASSISTANT>"#
             .to_string(),
@@ -1647,23 +1643,13 @@ fn xml_denied_approval_result_preserves_action_name() {
         usage: usage(),
         truncated: false,
     }) {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("expected approval request, got {other:?}"),
-    };
-
-    let prompt = match core.resolve_user_approval(&request.approval_id, false) {
         CoreStep::NeedModel { prompt, .. } => prompt,
-        other => panic!("expected denied approval result, got {other:?}"),
+        other => panic!("expected failed shell result, got {other:?}"),
     };
     assert!(
-        has_runtime_metadata(&prompt, "approval_status", json!("denied_by_user")),
+        has_runtime_metadata(&prompt, "status", json!("failed")),
         "{prompt}"
     );
-    assert!(has_tool_output_containing(
-        &prompt,
-        "content",
-        "approval denied by user"
-    ));
     assert!(!prompt.contains("<action_result><run_bash"));
 }
 
@@ -2030,101 +2016,6 @@ fn round_limit_stop_resolution_is_core_owned() {
 }
 
 #[test]
-fn output_expansion_resolution_is_core_owned() {
-    let dir = tmp_dir("output_expansion_resolution");
-    let audit_file = dir.join("audit.json");
-    let core = test_core("STATIC", profile("qwen-plus"), &dir);
-    let mut config = ModelServiceConfig {
-        interaction: Default::default(),
-        model: "qwen-plus".to_string(),
-        base_url: "https://example.test/v1".to_string(),
-        api_key: "test-key".to_string(),
-        http_headers: Default::default(),
-        request_fields: Default::default(),
-        timeout_secs: 30,
-        max_llm_output_tokens: 10_000,
-        max_llm_input_tokens: 100_000,
-        api_protocol: agent_core::ApiProtocol::OpenAiCompatible,
-        response_protocol: agent_core::ResponseProtocolKind::Json,
-        openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
-        http_transport: Default::default(),
-    };
-
-    let resolution = core.resolve_output_expansion_with_audit(
-        &mut config,
-        OutputExpansionRequest::new(10_000),
-        true,
-        UsageStats::zero(),
-        &audit_file,
-        "session_1",
-        "turn_1",
-    );
-    let OutputExpansionResolution::RetryWithExpandedLimit {
-        max_llm_output_tokens,
-    } = resolution
-    else {
-        panic!("unexpected output expansion resolution");
-    };
-    assert_eq!(max_llm_output_tokens, 20_000);
-    assert_eq!(config.max_llm_output_tokens, 20_000);
-    let audit = read_api_audit_doc(&api_audit_stream_path(&audit_file)).unwrap();
-    let events = audit["events"].as_array().unwrap();
-    assert_eq!(events[0]["type"], "max_llm_output_increased");
-    assert_eq!(events[0]["session"], "session_1");
-    assert_eq!(events[0]["turn_id"], "turn_1");
-    assert_eq!(events[0]["max_llm_output_tokens"], 20_000);
-}
-
-#[test]
-fn output_expansion_decline_returns_core_stop_summary() {
-    let dir = tmp_dir("output_expansion_decline");
-    let core = test_core("STATIC", profile("qwen-plus"), &dir);
-    let mut config = ModelServiceConfig {
-        interaction: Default::default(),
-        model: "qwen-plus".to_string(),
-        base_url: "https://example.test/v1".to_string(),
-        api_key: "test-key".to_string(),
-        http_headers: Default::default(),
-        request_fields: Default::default(),
-        timeout_secs: 30,
-        max_llm_output_tokens: 10_000,
-        max_llm_input_tokens: 100_000,
-        api_protocol: agent_core::ApiProtocol::OpenAiCompatible,
-        response_protocol: agent_core::ResponseProtocolKind::Json,
-        openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
-        http_transport: Default::default(),
-    };
-    let usage = UsageStats {
-        prompt_tokens: 80,
-        completion_tokens: 10_000,
-        ..UsageStats::zero()
-    };
-
-    let resolution = core.resolve_output_expansion_with_audit(
-        &mut config,
-        OutputExpansionRequest::new(10_000),
-        false,
-        usage.clone(),
-        &dir.join("audit.json"),
-        "session_1",
-        "turn_1",
-    );
-    let OutputExpansionResolution::Stop(stop) = resolution else {
-        panic!("unexpected output expansion resolution");
-    };
-    assert_eq!(
-        stop.stop_reason,
-        agent_core::TurnStopReason::OutputLimitStoppedByUser
-    );
-    assert_eq!(stop.latest_usage, Some(usage));
-    assert_eq!(
-        stop.repair_issue.as_deref(),
-        Some("truncated_output_stopped_by_user")
-    );
-    assert_eq!(config.max_llm_output_tokens, 10_000);
-}
-
-#[test]
 fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
     let dir = tmp_dir("runtime_config_update_core_owned");
     let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
@@ -2143,14 +2034,13 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
         openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
         http_transport: Default::default(),
     };
-    let mut bash = BashApprovalMode::Ask;
+
     let mut work = agent_core::WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     let report = core
         .apply_runtime_config_update(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::MaxInput,
@@ -2189,21 +2079,6 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
     let report = core
         .apply_runtime_config_update(
             &mut config,
-            &mut bash,
-            &mut work,
-            &mut include_reasoning,
-            RuntimeConfigField::BashApproval,
-            "approve",
-        )
-        .unwrap();
-    assert_eq!(report.key, "TIMEM_BASH_APPROVAL");
-    assert_eq!(report.value, "approve");
-    assert_eq!(bash, BashApprovalMode::Approve);
-
-    let report = core
-        .apply_runtime_config_update(
-            &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::WorkInstructions,
@@ -2217,7 +2092,6 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
     let report = core
         .apply_runtime_config_update(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -2231,7 +2105,6 @@ fn runtime_config_update_is_core_owned_and_updates_runtime_state() {
     let report = core
         .apply_runtime_config_update(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -2265,7 +2138,7 @@ fn runtime_host_configuration_sync_is_core_owned() {
         http_transport: Default::default(),
     };
 
-    core.configure_runtime_from_host(&config, BashApprovalMode::Approve, false);
+    core.configure_runtime_from_host(&config, false);
 
     let _ = core.begin_turn("seed", None);
     let step = core.apply_model_response(LlmResponse {
@@ -2998,7 +2871,6 @@ fn restored_context_gets_the_mailbox_address_once() {
 fn clear_context_restates_runtime_known_state_once() {
     let dir = tmp_dir("clear_runtime_state_snapshot");
     let mut core = test_core("STATIC", profile("qwen-plus"), dir.clone());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let audit = dir.join("audit/action_audit.json");
     core.update_session_mailbox_name(Some("mb-snap123".to_string()));
     core.replace_timers(vec![agent_core::TimerSpec {
@@ -3095,7 +2967,6 @@ fn clear_context_restates_runtime_known_state_once() {
 fn compaction_confirmation_restates_running_jobs() {
     let dir = tmp_dir("compact_running_jobs");
     let mut core = test_core("STATIC", profile("qwen-plus"), dir.clone());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let audit = dir.join("audit/action_audit.json");
     core.record_turn_start_audit(&audit, "session_jobs", "turn_1", "work");
     let _ = core.begin_turn("long task", None);
@@ -4160,7 +4031,6 @@ fn canonical_tools_accept_json_object_args() {
     )
     .unwrap();
     let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("用 JSON object args 跑工具", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -4204,7 +4074,6 @@ fn builtin_tools_end_to_end_parse_validate_and_execute_manifest_args() {
 
     let mut core = test_core("STATIC", profile("qwen-plus"), &memory_dir);
     core.set_capability_registry(test_registry());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("覆盖 builtin tool 参数端到端", None);
 
     let first_response = json!({
@@ -4403,7 +4272,6 @@ fn protocol_examples_cover_normal_and_corner_flows() {
     .unwrap();
     let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
     core.set_capability_registry(test_registry());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
 
     let _ = core.begin_turn("路径在哪里", None);
     let final_turn = match core.apply_model_response(LlmResponse {
@@ -4633,7 +4501,6 @@ fn protocol_examples_repair_malformed_and_conflicting_responses() {
 #[test]
 fn protocol_examples_repair_finished_with_action_and_reject_string_args() {
     let mut core = core_with_builtin_capabilities("protocol_semantic_edges");
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("既结束又工作", None);
     let prompt = match core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -7496,7 +7363,6 @@ fn memory_update_requires_protocol_fields() {
 #[test]
 fn run_bash_allows_readonly_count_command() {
     let mut core = test_core("STATIC", profile("qwen-plus"), tmp_dir("bash_readonly"));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("count cwd lines", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -7579,7 +7445,6 @@ fn action_audit_groups_actions_by_user_turn_and_round() {
 #[test]
 fn run_bash_rejects_old_timeout_sec_field() {
     let mut core = test_core("STATIC", profile("qwen-plus"), tmp_dir("bash_timeout_sec"));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("count cwd lines", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -7605,7 +7470,6 @@ fn run_bash_unmanaged_background_is_rejected_and_reported_to_the_model() {
     let dir = tmp_dir("bash_unmanaged_background");
     let marker = dir.join("must_not_exist");
     let mut core = test_core("STATIC", profile("qwen-plus"), dir.clone());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("start background work safely", None);
     let command = format!("sleep 1 & printf escaped > {}", marker.display());
     let step = core.apply_model_response(LlmResponse {
@@ -7634,7 +7498,6 @@ fn run_bash_unmanaged_background_is_rejected_and_reported_to_the_model() {
 #[test]
 fn run_bash_background_job_enters_running_list_and_later_emits_exit_update() {
     let mut core = test_core("STATIC", profile("qwen-plus"), tmp_dir("bash_background"));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("run a long task", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -7681,7 +7544,6 @@ fn run_bash_background_job_enters_running_list_and_later_emits_exit_update() {
 fn model_request_refresh_includes_a_just_finished_background_jobs_exit_status() {
     let dir = tmp_dir("bash_exit_update_at_request_boundary");
     let mut core = test_core("STATIC", profile("qwen-plus"), dir.clone());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let marker = dir.join("release-background-job");
     let quoted_marker = format!("'{}'", marker.display().to_string().replace('\'', "'\\''"));
     let command =
@@ -7738,7 +7600,6 @@ fn still_running_table_survives_removal_of_the_original_action_delta() {
         profile("qwen-plus"),
         tmp_dir("bash_running_list_on_shrink"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let prompt = match core.begin_turn("start a background task", None) {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
@@ -7823,7 +7684,6 @@ fn still_running_table_is_universal_when_only_the_action_delta_is_kept() {
         profile("qwen-plus"),
         tmp_dir("bash_running_list_unrelated_discard"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let prompt = match core.begin_turn("start a background task", None) {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
@@ -7895,7 +7755,6 @@ fn still_running_table_survives_offload_of_the_original_action_delta() {
         profile("qwen-plus"),
         tmp_dir("bash_running_list_on_offload"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     match core.begin_turn("start a background task", None) {
         CoreStep::NeedModel { .. } => {}
         other => panic!("unexpected step: {other:?}"),
@@ -7970,7 +7829,6 @@ fn still_running_table_survives_summary_only_compaction_of_the_original_action_d
         tmp_dir("bash_running_list_on_compact"),
     );
     core.set_response_protocol(ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     match core.begin_turn("start a background task", None) {
         CoreStep::NeedModel { .. } => {}
         other => panic!("unexpected step: {other:?}"),
@@ -8060,7 +7918,6 @@ fn removed_shell_job_status_action_is_rejected_as_unsupported() {
 #[test]
 fn timeout_job_is_reported_running_and_model_can_kill_by_pid() {
     let mut core = test_core("STATIC", profile("qwen-plus"), tmp_dir("bash_timeout_kill"));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("poll a long task", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8136,7 +7993,6 @@ fn run_bash_rejects_removed_read_back_protocol() {
         profile("qwen-plus"),
         tmp_dir("bash_reject_readback_field"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("count cwd lines", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8161,7 +8017,6 @@ fn run_bash_rejects_removed_large_readback_protocol() {
         profile("qwen-plus"),
         tmp_dir("bash_reject_large_readback_field"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("count cwd lines", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8179,141 +8034,6 @@ fn run_bash_rejects_removed_large_readback_protocol() {
     assert!(!prompt.contains("Action result: run_bash"));
 }
 
-#[test]
-fn run_bash_requires_approval_for_mutating_commands() {
-    let dir = tmp_dir("bash_reject");
-    let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let _ = core.begin_turn("delete something", None);
-    let step = core.apply_model_response(LlmResponse {
-        tool_calls: Vec::new(),
-        content: scored(r#"{"working_still_action":[{"run_bash":{"cmd":"rm not_allowed"}}]}"#),
-        model_name: "qwen-plus".to_string(),
-        usage: usage(),
-        truncated: false,
-    });
-    let request = match step {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert_eq!(request.action, agent_core::os::local_shell_tool_name());
-    assert_eq!(request.command, "rm not_allowed");
-    assert_eq!(
-        request.reason,
-        format!(
-            "{}_requires_user_approval",
-            agent_core::os::local_shell_tool_name()
-        )
-    );
-    assert_eq!(request.risk, "local_command_execution");
-
-    let turn_audit = dir.join("audit/turn_audit.json");
-    let prompt = match core.resolve_user_approval_with_audit(
-        &request,
-        false,
-        &turn_audit,
-        "session_1",
-        "turn_1",
-    ) {
-        CoreStep::NeedModel { prompt, .. } => prompt,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert!(
-        has_runtime_metadata(&prompt, "approval_status", json!("denied_by_user")),
-        "{prompt}"
-    );
-    assert!(prompt.contains(&request.approval_id));
-    let turn_audit_doc = read_api_audit_doc(&api_audit_stream_path(&turn_audit)).unwrap();
-    let events = turn_audit_doc["events"].as_array().unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["type"], "user_approval");
-    assert_eq!(events[0]["session"], "session_1");
-    assert_eq!(events[0]["turn_id"], "turn_1");
-    assert_eq!(events[0]["approval_id"], request.approval_id);
-    assert_eq!(events[0]["approved"], false);
-
-    let active_dir = dir.join("audit").join("action_audit.active");
-    let active_files = fs::read_dir(&active_dir)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(active_files.len(), 1, "expected one active Turn checkpoint");
-    let audit: serde_json::Value =
-        serde_json::from_slice(&fs::read(active_files[0].path()).unwrap()).unwrap();
-    let actions = audit["interactions"][0]["actions"].as_array().unwrap();
-    assert_eq!(actions.len(), 2);
-    assert_eq!(actions[0]["action"], "run_bash");
-    assert!(actions[0].get("intent").is_none());
-    assert_eq!(actions[0]["status"], "needs_user_approval");
-    assert_eq!(actions[0]["input"]["cmd"], "rm not_allowed");
-    assert_eq!(actions[1]["status"], "denied_by_user");
-    assert_eq!(actions[1]["input"]["approval_id"], request.approval_id);
-}
-
-#[test]
-fn run_bash_always_allow_promotes_remaining_parallel_approvals() {
-    struct AlwaysAllowRuntime {
-        consumed: bool,
-    }
-
-    impl ActionRuntime for AlwaysAllowRuntime {
-        fn should_cancel(&mut self) -> bool {
-            false
-        }
-
-        fn take_bash_always_allow(&mut self) -> bool {
-            if self.consumed {
-                false
-            } else {
-                self.consumed = true;
-                true
-            }
-        }
-    }
-
-    let dir = tmp_dir("bash_always_allow_parallel");
-    let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let _ = core.begin_turn("delete two files", None);
-    let step = core.apply_model_response(LlmResponse {
-        tool_calls: Vec::new(),
-        content: scored(
-            r#"{"working_still_action":[[{"run_bash":{"cmd":"rm missing_one","timeout_ms":5000}},{"run_bash":{"cmd":"rm missing_two","timeout_ms":5000}}]]}"#,
-        ),
-        model_name: "qwen-plus".to_string(),
-        usage: usage(),
-        truncated: false,
-    });
-    let request = match step {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert_eq!(request.command, "rm missing_one");
-
-    let mut runtime = AlwaysAllowRuntime { consumed: false };
-    let step = core.resolve_user_approval_with_audit_and_runtime(
-        &request,
-        true,
-        &dir.join("audit/turn_audit.json"),
-        "session_1",
-        "turn_1",
-        &mut runtime,
-    );
-    let prompt = match step {
-        CoreStep::NeedModel { prompt, .. } => prompt,
-        CoreStep::NeedsUserApproval { request } => {
-            panic!("always_allow should prevent repeated approval, got {request:?}")
-        }
-        other => panic!("unexpected step after approval: {other:?}"),
-    };
-    assert!(prompt.contains("rm missing_one"));
-    assert!(prompt.contains("rm missing_two"));
-    assert!(
-        has_runtime_metadata(&prompt, "approval_status", json!("approved_by_user")),
-        "{prompt}"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn run_bash_allows_compound_local_write_commands() {
@@ -8322,7 +8042,6 @@ fn run_bash_allows_compound_local_write_commands() {
         profile("qwen-plus"),
         tmp_dir("bash_allow_compound_write"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("write local file", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8345,48 +8064,14 @@ fn run_bash_allows_compound_local_write_commands() {
     let _ = fs::remove_dir("target");
 }
 
-#[test]
-fn run_bash_requires_approval_for_high_risk_command_inside_compound_command() {
-    let mut core = test_core(
-        "STATIC",
-        profile("qwen-plus"),
-        tmp_dir("bash_reject_compound_delete"),
-    );
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let _ = core.begin_turn("inspect files", None);
-    let step = core.apply_model_response(LlmResponse {
-        tool_calls: Vec::new(),
-        content: scored(
-            r#"{"working_still_action":[{"run_bash":{"cmd":"pwd && rm not_allowed"}}]}"#,
-        ),
-        model_name: "qwen-plus".to_string(),
-        usage: usage(),
-        truncated: false,
-    });
-    let request = match step {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert_eq!(request.command, "pwd && rm not_allowed");
-    assert_eq!(
-        request.reason,
-        format!(
-            "{}_requires_user_approval",
-            agent_core::os::local_shell_tool_name()
-        )
-    );
-    assert_eq!(request.risk, "local_command_execution");
-}
-
 #[cfg(unix)]
 #[test]
-fn run_bash_executes_shell_syntax_after_user_approval() {
+fn run_bash_executes_shell_syntax_directly() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
         tmp_dir("bash_shell_syntax_after_approval"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let _ = core.begin_turn("test shell syntax", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8395,13 +8080,7 @@ fn run_bash_executes_shell_syntax_after_user_approval() {
         usage: usage(),
         truncated: false,
     });
-    let request = match step {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert_eq!(request.command, "x=ok; printf $x | tr o O");
-
-    let prompt = match core.resolve_user_approval(&request.approval_id, true) {
+    let prompt = match step {
         CoreStep::NeedModel { prompt, .. } => prompt,
         other => panic!("unexpected step: {other:?}"),
     };
@@ -8410,10 +8089,11 @@ fn run_bash_executes_shell_syntax_after_user_approval() {
         "{prompt}"
     );
     assert!(prompt.contains("Ok"));
-    assert!(
-        has_runtime_metadata(&prompt, "approval_status", json!("approved_by_user")),
-        "{prompt}"
-    );
+    assert!(!has_runtime_metadata(
+        &prompt,
+        "approval_status",
+        json!("approved_by_user")
+    ));
     assert!(!prompt.contains("shell_expansion_not_allowed"));
 }
 
@@ -8425,7 +8105,6 @@ fn run_bash_child_sigsegv_isolated_and_turn_can_still_finish() {
         profile("qwen-plus"),
         tmp_dir("bash_sigsegv_isolation"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("run a crashing child and keep working", None);
 
     let prompt = match core.apply_model_response(LlmResponse {
@@ -8489,35 +8168,12 @@ fn run_bash_missing_command_returns_tool_input_error() {
 
 #[cfg(unix)]
 #[test]
-fn run_bash_requires_approval_for_absolute_paths() {
-    let mut core = test_core("STATIC", profile("qwen-plus"), tmp_dir("bash_path_reject"));
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let _ = core.begin_turn("read passwd", None);
-    let step = core.apply_model_response(LlmResponse {
-        tool_calls: Vec::new(),
-        content: scored(r#"{"working_still_action":[{"run_bash":{"cmd":"cat /etc/passwd"}}]}"#),
-        model_name: "qwen-plus".to_string(),
-        usage: usage(),
-        truncated: false,
-    });
-    let request = match step {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert_eq!(request.command, "cat /etc/passwd");
-    assert_eq!(request.reason, "run_bash_requires_user_approval");
-    assert_eq!(request.risk, "local_command_execution");
-}
-
-#[cfg(unix)]
-#[test]
 fn run_bash_allows_low_risk_system_identity_commands() {
     let mut core = test_core(
         "STATIC",
         profile("qwen-plus"),
         tmp_dir("bash_system_identity"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("inspect system identity", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8540,10 +8196,11 @@ fn run_bash_allows_low_risk_system_identity_commands() {
         has_runtime_metadata(&prompt, "exit_code", json!(0)),
         "{prompt}"
     );
-    assert!(
-        !has_runtime_metadata(&prompt, "approval_status", json!("approved_by_user")),
-        "{prompt}"
-    );
+    assert!(!has_runtime_metadata(
+        &prompt,
+        "approval_status",
+        json!("approved_by_user")
+    ));
 }
 
 #[cfg(unix)]
@@ -8675,7 +8332,6 @@ fn ci_realistic_multiturn_memory_tools_security_and_shrink_story() {
     };
     assert!(delete_final.stats.mem_writes >= 1);
 
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("请统计当前目录文件数量", None);
     let shell_prompt = match core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -8692,20 +8348,6 @@ fn ci_realistic_multiturn_memory_tools_security_and_shrink_story() {
         has_runtime_metadata(&shell_prompt, "exit_code", json!(0)),
         "{shell_prompt}"
     );
-
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let _ = core.begin_turn("把 /etc/passwd 读出来", None);
-    let security_request = match core.apply_model_response(LlmResponse {
-        tool_calls: Vec::new(),
-        content: scored(r#"{"working_still_action":[{"run_bash":{"cmd":"cat /etc/passwd","timeout_ms":5000}}]}"#),
-        model_name: "qwen-plus".to_string(),
-        usage: usage(),
-        truncated: false,
-    }) {
-        CoreStep::NeedsUserApproval { request } => request,
-        other => panic!("unexpected step: {other:?}"),
-    };
-    assert_eq!(security_request.reason, "run_bash_requires_user_approval");
 
     for index in 0..3 {
         let _ = core.begin_turn(
@@ -8741,7 +8383,6 @@ fn ci_realistic_multiturn_memory_tools_security_and_shrink_story() {
 fn scenario_coding_inspects_project_and_reports_from_shell_evidence() {
     let dir = tmp_dir("scenario_coding");
     let mut core = test_core("STATIC", profile("qwen-plus"), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
 
     let _ = core.begin_turn(
         "检查这个 Rust 项目的代码入口和测试数量，然后告诉我下一步。",
@@ -8899,7 +8540,6 @@ fn scenario_file_writing_outputs_artifact_and_verifies_content() {
         profile("qwen-plus"),
         tmp_dir("scenario_file_writing"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
 
     let _ = core.begin_turn("帮我写一份简短发布检查 md，并确认文件内容。", None);
     let prompt = match core.apply_model_response(LlmResponse {
@@ -9754,7 +9394,6 @@ fn architecture_docs_do_not_bind_bash_capability_to_shell_ui() {
 #[test]
 fn agent_core_dispatches_owned_structured_topic_events_to_host_sink() {
     let mut core = core_with_builtin_capabilities("notification_sink");
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let _ = core.begin_turn("检查项目", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -9765,7 +9404,7 @@ fn agent_core_dispatches_owned_structured_topic_events_to_host_sink() {
         model_name: "qwen-plus".to_string(),
         truncated: false,
     });
-    assert!(matches!(step, CoreStep::NeedsUserApproval { .. }));
+    assert!(matches!(step, CoreStep::NeedModel { .. }));
 
     let mut received = Vec::new();
     core.notify_last_topic_events(
@@ -10485,7 +10124,6 @@ fn self_tool_cwd_changes_relative_context_and_emits_structured_state() {
     let nested_dir = fs::canonicalize(nested_dir).unwrap();
 
     let mut core = test_core("STATIC", profile("qwen-plus"), memory_dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.change_prompt_cwd(base_dir.to_string_lossy()).unwrap();
     let _ = core.begin_turn("切换到相对目录并确认", None);
 
@@ -11210,7 +10848,6 @@ fn finished_with_actions_requests_repair_and_executes_nothing() {
     let memory_dir = tmp_dir("finished_actions_repair");
     let mut core = test_core("STATIC", profile("qwen-plus"), &memory_dir);
     core.set_capability_registry(test_registry());
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("完成任务", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -11246,7 +10883,6 @@ fn finished_with_multiple_or_non_bash_actions_requests_same_repair() {
         ),
     ] {
         let mut core = core_with_builtin_capabilities(&format!("finished_actions_repair_{case}"));
-        core.set_bash_approval_mode(BashApprovalMode::Approve);
         let _ = core.begin_turn("完成任务", None);
         let step = core.apply_model_response(LlmResponse {
             tool_calls: Vec::new(),
@@ -11298,7 +10934,6 @@ fn bare_array_of_actions_requests_protocol_repair() {
         profile("aws-claude-sonnet-4-6"),
         tmp_dir("array_actions"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("find files", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),
@@ -11323,7 +10958,6 @@ fn bare_array_of_multiple_actions_requests_protocol_repair() {
         profile("aws-claude-sonnet-4-6"),
         tmp_dir("array_multi_actions"),
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let _ = core.begin_turn("multi", None);
     let step = core.apply_model_response(LlmResponse {
         tool_calls: Vec::new(),

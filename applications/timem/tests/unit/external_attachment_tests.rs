@@ -44,164 +44,6 @@ fn native_staging_rolls_back_partial_batches_and_enforces_decoded_limits() {
     assert!(!path.exists());
 }
 
-#[tokio::test]
-async fn ask_external_unreadable_finishes_only_this_request() {
-    ask_failure("unreadable");
-}
-#[tokio::test]
-async fn ask_external_stopped_worker_finishes_only_this_request() {
-    ask_failure("shutdown");
-}
-#[tokio::test]
-async fn ask_external_revoked_finishes_and_refuses_same_id() {
-    ask_failure("revoked");
-}
-fn ask_failure(fault: &str) {
-    use crate::server::{
-        resolve_work_instruction_decision, tests, HostDecision, WorkInstructionLoadMode,
-    };
-    let state = tests::routing_test_state();
-    let id = tests::register_real_worker(&state, "ASK_EXTERNAL");
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        let session = sessions.get_mut(&id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
-        session.external_access.general_enabled = Some(true);
-        session.external_access.general_attachments_enabled = true;
-        std::fs::write(
-            std::path::Path::new(&session.current_dir).join("AGENTS.md"),
-            "guide",
-        )
-        .unwrap();
-    }
-    let png = Incoming {
-        name:"ask.png".into(), media_type:"image/png".into(),
-        data_base64:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC".into(),
-    };
-    let permit = Access {
-        epoch: *state.mem_epoch.read().unwrap(),
-        binding: None,
-        key: None,
-        link_id: None,
-        file_generation: state.sessions.lock().unwrap()[&id].file_generation.clone(),
-        result_scope: None,
-        requires_files: true,
-        incoming: Some(Arc::new(vec![png])),
-    };
-    let submit = || {
-        submit_scoped(
-            &state,
-            &id,
-            &permit.command_id("same_id"),
-            "probe".into(),
-            &permit,
-        )
-        .unwrap()
-        .unwrap()
-    };
-    let old = submit();
-    let (rid, key, path) = {
-        let sessions = state.sessions.lock().unwrap();
-        let pending = sessions[&id]
-            .pending_work_instruction_turn
-            .as_ref()
-            .unwrap();
-        (
-            pending.request_id.clone(),
-            pending.external_key.clone().unwrap(),
-            pending.attachments[0].path.clone(),
-        )
-    };
-    let (_, token) = revocation_token(&state, &id, &key).unwrap();
-    let sibling = stage(&state, &id, true, permit.incoming.as_ref().unwrap()).unwrap();
-    let expected = match fault {
-        "shutdown" => {
-            crate::server::primary_worker_handle(&state, &id)
-                .unwrap()
-                .request_shutdown()
-                .unwrap();
-            "core_session_worker_stopped"
-        }
-        "revoked" => {
-            let mut sessions = state.sessions.lock().unwrap();
-            let settings = &mut sessions.get_mut(&id).unwrap().external_access;
-            settings.general_attachments_enabled = false;
-            state.agent_api.revoke_removed(&id, settings);
-            "external_access_disabled"
-        }
-        _ => {
-            std::fs::remove_file(&path).unwrap();
-            "image_attachment_unreadable"
-        }
-    };
-    let err = resolve_work_instruction_decision(&state, &id, Some(&rid), HostDecision::Decline)
-        .unwrap_err();
-    assert_eq!(err, expected);
-    assert!(!std::path::Path::new(&path).exists());
-    assert!(std::path::Path::new(&sibling.0[0].path).exists());
-    {
-        let sessions = state.sessions.lock().unwrap();
-        let s = &sessions[&id];
-        assert!(!session_busy(s), "failed Ask left a busy turn");
-        let turn = s.turns.iter().find(|t| t.turn_id == old.turn_id).unwrap();
-        assert!(turn_is_terminal(turn));
-        assert!(s.pending_work_instruction_turn.is_none());
-        assert_eq!(
-            turn.completion.as_ref().unwrap()["stop_reason"],
-            "ModelError"
-        );
-        assert_eq!(turn.completion.as_ref().unwrap()["stats"]["llm_calls"], 0);
-        assert_eq!(s.messages.iter().filter(|m| m.text == "probe").count(), 1);
-        assert_eq!(
-            request_summary(&state, s, &permit.command_id("same_id")),
-            Some((old.turn_id.clone(), true, true))
-        );
-        assert!(s.attachments.is_empty());
-    }
-    assert!(token.is_revoked());
-    let records = crate::server::current_session_store(&state)
-        .unwrap()
-        .read_history_page(&id, None, 100)
-        .unwrap()
-        .records;
-    let restored = crate::server::restored_turns_from_history_records(records);
-    let matches: Vec<_> = restored
-        .iter()
-        .filter(|t| t.turn_id == old.turn_id)
-        .collect();
-    assert_eq!(matches.len(), 1);
-    let t = matches[0];
-    assert_eq!(t.state, "completed");
-    assert_eq!(t.completion.as_ref().unwrap()["stop_reason"], "ModelError");
-    assert_eq!(t.user_entries.len(), 1);
-    assert_eq!(t.user_entries[0].kind, EXTERNAL_SUPPLEMENT_KIND);
-    assert_eq!(
-        scoped_result(&id, "same_id", t, false)["outcome"],
-        "unanswered"
-    );
-    assert!(state
-        .agent_api
-        .scoped
-        .lock()
-        .unwrap()
-        .get(&key)
-        .is_none_or(|r| r.closed_at.is_some() && r.files.0.is_empty()));
-    if fault == "revoked" {
-        assert_eq!(
-            submit_scoped(
-                &state,
-                &id,
-                &permit.command_id("same_id"),
-                "probe".into(),
-                &permit
-            )
-            .err()
-            .as_deref(),
-            Some("external_access_disabled")
-        );
-    }
-}
-
 #[test]
 fn files_follow_the_authority_that_admits_the_text() {
     // Two authorities admit external text: a saved managed binding (the
@@ -338,6 +180,169 @@ async fn immediate_scoped_bind_failure_closes_the_recorded_turn() {
     }
     assert_eq!(sequence, ["update", "finish"]);
     assert_eq!(restored.last().unwrap().completion, turn.completion);
+}
+
+#[tokio::test]
+async fn revoked_staged_png_before_core_enqueue_has_a_durable_unanswered_receipt() {
+    use crate::server::{self, AuthQuery, WorkInstructionLoadMode};
+    use base64::Engine as _;
+    use std::sync::{mpsc, Mutex};
+
+    const REQUEST: &str = "staged_png_revoked";
+    const PORT: u16 = 12345;
+    let mut state = server::tests::routing_test_state();
+    state.agent_api = Arc::new(AgentApi::new(true));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let id = server::tests::register_direct_resume_capture_worker(&state, Arc::clone(&prompts));
+    let file_generation = {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&id).unwrap();
+        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Off;
+        session.external_access.general_enabled = Some(true);
+        session.external_access.general_attachments_enabled = true;
+        session.file_generation.clone()
+    };
+    let epoch = *state.mem_epoch.read().unwrap();
+    let permit = Access {
+        epoch,
+        binding: None,
+        key: None,
+        link_id: None,
+        file_generation,
+        result_scope: None,
+        requires_files: true,
+        incoming: Some(Arc::new(vec![Incoming {
+            name: "staged.png".into(),
+            media_type: "image/png".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(PNG),
+        }])),
+    };
+    let (reserved, reservation) = tokio::sync::oneshot::channel();
+    let (release, blocked) = mpsc::sync_channel(0);
+    *state.scoped_pre_enqueue.lock().unwrap() = Some(Box::new(move |key, turn| {
+        let path = turn.user_entries[0].attachments[0].path.clone();
+        reserved
+            .send((key.to_owned(), turn.turn_id.clone(), path))
+            .unwrap();
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let command = permit.command_id(REQUEST);
+    let submit = tokio::task::spawn_blocking({
+        let (state, id, command) = (state.clone(), id.clone(), command.clone());
+        move || {
+            submit_scoped(
+                &state,
+                &id,
+                &command,
+                "must not reach model".into(),
+                &permit,
+            )
+            .map(|_| ())
+        }
+    });
+    let (key, turn_id, path) = tokio::time::timeout(Duration::from_secs(5), reservation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), PNG);
+    let (_, token) = revocation_token(&state, &id, &key).unwrap();
+    let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000)));
+    let headers = || {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost".parse().unwrap());
+        headers
+    };
+    // The public General submission wrapper serializes admission with this PUT.
+    // Drive the lower scoped boundary here to exercise the same failure and
+    // compensation path without bypassing authority checks inside it.
+    let response = external_access::put(
+        State((state.clone(), PORT)),
+        peer,
+        Path(id.clone()),
+        Query(AuthQuery { token: None }),
+        headers(),
+        Ok(axum::Json(
+            serde_json::from_value(json!({
+                "mem_epoch": epoch, "general_attachments_enabled": false,
+                "previous": { "general_enabled": true, "general_attachments_enabled": true },
+            }))
+            .unwrap(),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(token.is_revoked());
+    release.send(()).unwrap();
+    assert_eq!(
+        submit.await.unwrap().unwrap_err(),
+        "external_access_disabled"
+    );
+    assert!(!std::path::Path::new(&path).exists());
+    let completion = {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&id];
+        let (turn, scoped) = find_turn(session, &command).unwrap();
+        assert!(scoped && turn_is_terminal(turn));
+        assert!(!session_busy(session));
+        assert_eq!(turn.completion.as_ref().unwrap()["stats"]["llm_calls"], 0);
+        turn.completion.clone()
+    };
+    assert!(prompts.lock().unwrap().is_empty());
+    let receipt = |state: AppState, id: String| async move {
+        let response = result(
+            State((state, PORT)),
+            peer,
+            Path((id, REQUEST.to_owned())),
+            Query(AuthedQuery::default()),
+            headers(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let before = receipt(state.clone(), id.clone()).await;
+    assert_eq!(before["turn_id"], turn_id);
+    assert_eq!(before["state"], "unanswered");
+    assert_eq!(before["replies"], json!([]));
+
+    let mut restarted = server::tests::routing_test_state();
+    restarted.mem = Arc::new(Mutex::new(state.mem.lock().unwrap().clone()));
+    restarted.sessions.lock().unwrap().clear();
+    restarted.agent_api = Arc::new(AgentApi::new(true));
+    assert_eq!(
+        server::restore_stored_sessions_after_runtime_restart(&restarted).unwrap(),
+        1
+    );
+    assert_eq!(receipt(restarted.clone(), id.clone()).await, before);
+    let restarted_sessions = restarted.sessions.lock().unwrap();
+    let (restored, _) = find_turn(&restarted_sessions[&id], &command).unwrap();
+    assert_eq!(restored.completion, completion);
+    drop(restarted_sessions);
+
+    let next = server::submit_turn(&state, &id, "independent next input".into()).unwrap();
+    assert_ne!(next.turn_id, turn_id);
+    // Progress is bounded by the worker's actual events (no fixed sleep and
+    // no injected error). Its only model request must belong to the new input.
+    let started = Instant::now();
+    loop {
+        for (session, context, worker, event) in server::drain_worker_events(&state) {
+            server::handle_scoped_worker_event(&state, &session, &context, &worker, event);
+        }
+        if !session_busy(&state.sessions.lock().unwrap()[&id]) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let prompts = prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("independent next input"));
+    assert!(!prompts[0].contains("must not reach model"));
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +497,7 @@ fn a_text_only_model_gets_no_image_parts_and_keeps_the_image_as_a_file() {
 /// the original file. Ask keeps the new turn from starting asynchronously.
 #[tokio::test]
 async fn a_staged_row_keeps_its_bytes_when_a_closed_busy_turn_falls_back() {
-    use crate::server::{tests, WorkInstructionLoadMode};
+    use crate::server::tests;
     use base64::Engine as _;
     let state = tests::routing_test_state();
     let id = tests::register_real_worker(&state, "stage_gap");
@@ -500,7 +505,6 @@ async fn a_staged_row_keeps_its_bytes_when_a_closed_busy_turn_falls_back() {
     {
         let mut sessions = state.sessions.lock().unwrap();
         let session = sessions.get_mut(&id).unwrap();
-        session.runtime.settings.work_instruction_mode = WorkInstructionLoadMode::Ask;
         session.external_access.general_enabled = Some(true);
         session.external_access.general_attachments_enabled = true;
         std::fs::write(
@@ -571,15 +575,7 @@ async fn a_staged_row_keeps_its_bytes_when_a_closed_busy_turn_falls_back() {
     .unwrap();
     assert_ne!(new_turn.turn_id, old_turn);
     let (key, path) = staged.unwrap();
-    {
-        let sessions = state.sessions.lock().unwrap();
-        let pending = sessions[&id]
-            .pending_work_instruction_turn
-            .as_ref()
-            .unwrap();
-        assert_eq!(pending.external_key.as_deref(), Some(key.as_str()));
-        assert_eq!(pending.attachments[0].path, path);
-    }
+    assert_eq!(new_turn.user_entries[0].attachments[0].path, path);
     assert_eq!(
         state.agent_api.scoped.lock().unwrap()[&key].turn,
         new_turn.turn_id

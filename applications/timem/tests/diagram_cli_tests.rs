@@ -1,8 +1,8 @@
 //! Exercise the shipping binary from the same shell and approval path as a model.
 use agent_core::{
     diagram, session_store::SessionStore, skills::SkillLocations, ActionRuntime, AgentCore,
-    BashApprovalMode, CapabilityProbeSource, CoreProfile, CoreStep, CoreTopicEvent,
-    InteractionProfile, LlmResponse, NativeToolCall, ToolCallMode, UsageStats,
+    CapabilityProbeSource, CoreProfile, CoreStep, CoreTopicEvent, InteractionProfile, LlmResponse,
+    NativeToolCall, ToolCallMode, UsageStats,
 };
 use serde_json::json;
 use std::{fs, process::Command};
@@ -171,7 +171,7 @@ fn session(
 }
 
 #[test]
-fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
+fn diagram_cli_uses_current_session_for_parallel_local_commands() {
     let (root, mut core, library) = session("approval");
     let store = SessionStore::new(&root);
     let mut runtime = Runtime::default();
@@ -204,23 +204,7 @@ fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
             format!("Write-Output 'timem diagram publish {ID}'"),
         )
     };
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let CoreStep::NeedsUserApproval { request } =
-        core.apply_model_response_with_action_runtime(shell(&[&draw]), &mut runtime)
-    else {
-        panic!("approval required")
-    };
-    core.resolve_user_approval_with_runtime(&request.approval_id, false, &mut runtime);
-    assert_eq!(runtime.probes, 0);
-    assert!(!root.join("sessions/abc123/artifacts.sqlite").exists());
-    let mut step =
-        core.apply_model_response_with_action_runtime(shell(&[&draw, &noise]), &mut runtime);
-    for _ in 0..2 {
-        let CoreStep::NeedsUserApproval { request } = step else {
-            panic!("each command must be approved")
-        };
-        step = core.resolve_user_approval_with_runtime(&request.approval_id, true, &mut runtime);
-    }
+    let step = core.apply_model_response_with_action_runtime(shell(&[&draw, &noise]), &mut runtime);
     assert!(matches!(step, CoreStep::NeedModel { .. }));
     let results = core
         .model_interaction_request("")
@@ -238,15 +222,12 @@ fn diagram_cli_uses_current_session_for_parallel_approved_commands() {
         .to_owned();
     assert!(store.published_diagram("abc123", &id).is_err());
     let publish = format!("{publish} {id}");
-    let CoreStep::NeedsUserApproval { request } =
-        core.apply_model_response_with_action_runtime(shell(&[&publish]), &mut runtime)
-    else {
-        panic!("publish must be approved")
-    };
-    core.resolve_user_approval_with_runtime(&request.approval_id, true, &mut runtime);
+    assert!(matches!(
+        core.apply_model_response_with_action_runtime(shell(&[&publish]), &mut runtime),
+        CoreStep::NeedModel { .. }
+    ));
     assert_eq!(runtime.published, [id.as_str()]);
     assert_eq!(store.published_diagram("abc123", &id).unwrap().source, svg);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.apply_model_response_with_action_runtime(shell(&[&noise, &publish]), &mut runtime);
     assert_eq!(runtime.published, [id.as_str(), id.as_str()]);
     // The diagram Skill is a built-in and always on: switching it off is

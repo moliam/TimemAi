@@ -6,6 +6,33 @@
 
 use super::*;
 
+async fn send_hello_with_startup_notice(
+    state: &AppState,
+    sender: &mut JsonWebSocketSender,
+    mut event: WireEvent,
+) -> Result<(), timem_http_websocket::JsonWebSocketSendError> {
+    use std::sync::atomic::Ordering;
+    let notice = &state.startup_bash_notice;
+    let claimed = match &mut event {
+        WireEvent::Hello { snapshot, .. }
+            if snapshot.server.mem.memory_dir == notice.memory_dir
+                && state.mem_epoch.try_read().is_ok_and(|epoch| *epoch == 1) =>
+        {
+            let claimed = notice.pending.swap(false, Ordering::AcqRel);
+            if claimed {
+                snapshot.server.startup_notices = Some([LEGACY_BASH_APPROVAL_NOTICE]);
+            }
+            claimed
+        }
+        _ => false,
+    };
+    let result = send_event(sender, &event).await;
+    if claimed && result.is_err() {
+        notice.pending.store(true, Ordering::Release);
+    }
+    result
+}
+
 /// Runs one authenticated browser connection.
 ///
 /// Functional scope:
@@ -25,10 +52,12 @@ pub(super) async fn websocket_session(socket: WebSocket, state: AppState, port: 
     // buffered event at or below it redundant with the full snapshot.
     let mut events = state.events.subscribe();
     let mut last_sent_event_seq = state.semantic_delivery.baseline();
-    if send_event(
+    let snapshot = snapshot_for(&state, port);
+    if send_hello_with_startup_notice(
+        &state,
         &mut sender,
-        &WireEvent::Hello {
-            snapshot: snapshot_for(&state, port),
+        WireEvent::Hello {
+            snapshot,
             event_cursor: last_sent_event_seq,
             event_replay_floor: last_sent_event_seq,
         },
@@ -165,7 +194,12 @@ pub(super) async fn websocket_session(socket: WebSocket, state: AppState, port: 
                         WireEvent::Hello { event_cursor, .. } => Some(*event_cursor),
                         _ => None,
                     };
-                    if send_event(&mut sender, &event).await.is_err() { break; }
+                    let sent = if matches!(&event, WireEvent::Hello { snapshot, .. } if !snapshot.server.restoring) {
+                        send_hello_with_startup_notice(&state, &mut sender, event).await
+                    } else {
+                        send_event(&mut sender, &event).await
+                    };
+                    if sent.is_err() { break; }
                     if let Some(sent_seq) = sent_seq {
                         last_sent_event_seq = sent_seq;
                     }
@@ -176,12 +210,13 @@ pub(super) async fn websocket_session(socket: WebSocket, state: AppState, port: 
                     // snapshot baseline while connected clients keep a zero-I/O
                     // semantic event path.
                     last_sent_event_seq = state.semantic_delivery.baseline();
+                    let snapshot = snapshot_for(&state, port);
                     let hello = WireEvent::Hello {
-                        snapshot: snapshot_for(&state, port),
+                        snapshot,
                         event_cursor: last_sent_event_seq,
                         event_replay_floor: last_sent_event_seq,
                     };
-                    if send_event(&mut sender, &hello).await.is_err() { break; }
+                    if send_hello_with_startup_notice(&state, &mut sender, hello).await.is_err() { break; }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }

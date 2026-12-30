@@ -1,9 +1,9 @@
 use super::*;
 use crate::prompt_render::REASON_EFFORT_GUIDANCE;
 use crate::{
-    ApprovalRequest, BashApprovalMode, CapabilityRegistry, CoreActionKind, CoreProfile,
-    CoreTopicEvent, FinishedTurnProjection, HostDecision, NoopTurnUi, OutputExpansionRequest,
-    TurnInputAdmission, TurnStopDetail, TurnStopReason, CORE_TOPIC_CONTEXT_COMPRESS,
+    CapabilityRegistry, CoreActionKind, CoreProfile, CoreTopicEvent, FinishedTurnProjection,
+    HostDecision, NoopTurnUi, TurnInputAdmission, TurnStopDetail, TurnStopReason,
+    CORE_TOPIC_CONTEXT_COMPRESS,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -459,34 +459,6 @@ impl TurnUi for CancelWhenFilesReadyUi {
 }
 
 #[cfg(unix)]
-struct ApproveAndCancelAfterDelayUi {
-    started: Instant,
-    ready_files: [std::path::PathBuf; 2],
-    hard_timeout: Duration,
-    approvals: u32,
-}
-
-#[cfg(unix)]
-impl TurnUi for ApproveAndCancelAfterDelayUi {
-    fn is_cancel_requested(&mut self) -> bool {
-        self.ready_files
-            .iter()
-            .all(|path| ready_record_complete(path))
-            || self.started.elapsed() >= self.hard_timeout
-    }
-
-    fn request_host_decision(&mut self, request: HostDecisionRequest) -> HostDecision {
-        match request {
-            HostDecisionRequest::UserApproval(_) => {
-                self.approvals += 1;
-                HostDecision::Accept
-            }
-            other => other.safe_default().into(),
-        }
-    }
-}
-
-#[cfg(unix)]
 #[test]
 fn cancellation_fixture_waits_for_complete_ready_records() {
     let dir = tmp_dir("cancel_ready_records");
@@ -496,27 +468,21 @@ fn cancellation_fixture_waits_for_complete_ready_records() {
         ready_files: paths.clone(),
         hard_timeout: Duration::from_secs(30),
     };
-    let mut approval = ApproveAndCancelAfterDelayUi {
-        started: Instant::now(),
-        ready_files: paths.clone(),
-        hard_timeout: Duration::from_secs(30),
-        approvals: 0,
-    };
     let mut observations = Vec::new();
-    observations.push((direct.is_cancel_requested(), approval.is_cancel_requested()));
+    observations.push(direct.is_cancel_requested());
     // Redirection creates the destination before echo writes the PID.
     fs::write(&paths[0], "").unwrap();
     fs::write(&paths[1], "uploaded\n").unwrap();
-    observations.push((direct.is_cancel_requested(), approval.is_cancel_requested()));
+    observations.push(direct.is_cancel_requested());
     fs::write(&paths[0], "123").unwrap();
-    observations.push((direct.is_cancel_requested(), approval.is_cancel_requested()));
+    observations.push(direct.is_cancel_requested());
     fs::write(&paths[0], "12345\n").unwrap();
-    observations.push((direct.is_cancel_requested(), approval.is_cancel_requested()));
+    observations.push(direct.is_cancel_requested());
     fs::remove_dir_all(dir).unwrap();
 
     assert_eq!(
         observations,
-        [(false, false), (false, false), (false, false), (true, true)],
+        [false, false, false, true],
         "cancellation must wait for the complete newline-terminated record, not file creation"
     );
 }
@@ -739,7 +705,6 @@ fn every_model_request_lists_still_running_commands_with_the_creating_tool_call_
     let dir = tmp_dir("still_running_model_prompt");
     let audit = dir.join("audit.json");
     let mut core = test_core("STATIC", test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     let mut model = ReplayModel::new([
         Ok(llm(
@@ -2252,7 +2217,6 @@ fn session_turn_replaces_a_sudden_large_action_delta_before_next_model_call() {
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
     core.set_response_protocol(crate::ResponseProtocolKind::Json);
     core.set_max_llm_input_tokens(3_000);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     config.max_llm_input_tokens = 3_000;
@@ -2322,7 +2286,6 @@ fn session_turn_recovers_from_model_input_overflow_variants() {
         let audit = dir.join("audit.json");
         let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
         core.set_response_protocol(crate::ResponseProtocolKind::Json);
-        core.set_bash_approval_mode(BashApprovalMode::Approve);
         let mut config = test_config();
         config.response_protocol = crate::ResponseProtocolKind::Json;
         let mut ui = NoopTurnUi;
@@ -2393,7 +2356,6 @@ fn repeated_model_input_overflow_stops_after_single_delta_recovery() {
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
     core.set_response_protocol(crate::ResponseProtocolKind::Json);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     let mut ui = NoopTurnUi;
@@ -3078,7 +3040,6 @@ fn session_turn_run_bash_while_loop_waits_until_condition_holds() {
     );
 
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     struct WaitTopicTimingUi {
         flag: std::path::PathBuf,
@@ -3173,7 +3134,6 @@ fn session_turn_long_running_command_hands_status_to_next_model_round() {
     let dir = tmp_dir("long_command_model_follow_up");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.shell_jobs
         .set_long_running_prompt_after_for_tests(Duration::from_millis(50));
     let mut config = test_config();
@@ -3245,7 +3205,6 @@ fn sequential_group_with_long_timeout_command_hands_status_to_model() {
     let dir = tmp_dir("sequential_long_timeout_model_follow_up");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.shell_jobs
         .set_long_running_prompt_after_for_tests(Duration::from_millis(50));
     let mut config = test_config();
@@ -3314,7 +3273,6 @@ fn session_turn_executes_parallel_action_group_before_next_group() {
     let dir = tmp_dir("parallel_action_groups_session");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     let mut ui = NoopTurnUi;
@@ -3380,7 +3338,6 @@ fn check_parallel_bash_cancellation(delay_pid_write: bool) {
     let pid_a = dir.join("child_a.pid");
     let pid_b = dir.join("child_b.pid");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     let started = Instant::now();
@@ -3459,7 +3416,6 @@ fn session_turn_stop_after_one_parallel_action_completed_cancels_the_running_act
     let completed_marker = dir.join("completed.txt");
     let running_pid = dir.join("running.pid");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     let started = Instant::now();
@@ -3519,21 +3475,19 @@ fn session_turn_stop_after_one_parallel_action_completed_cancels_the_running_act
 
 #[cfg(unix)]
 #[test]
-fn session_turn_stop_cancels_parallel_bash_after_approval() {
+fn session_turn_stop_cancels_ordinary_parallel_bash() {
     let dir = tmp_dir("cancel_approved_parallel_bash");
     let audit = dir.join("audit.json");
     let pid_a = dir.join("approved_a.pid");
     let pid_b = dir.join("approved_b.pid");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     let started = Instant::now();
-    let mut ui = ApproveAndCancelAfterDelayUi {
+    let mut ui = CancelWhenFilesReadyUi {
         started,
         ready_files: [pid_a.clone(), pid_b.clone()],
         hard_timeout: Duration::from_secs(30),
-        approvals: 0,
     };
     let commands = [&pid_a, &pid_b].map(|pid_file| {
         format!(
@@ -3555,7 +3509,7 @@ fn session_turn_stop_cancels_parallel_bash_after_approval() {
         &mut core,
         &mut config,
         TurnInput {
-            input: "审批并行上传后停止",
+            input: "并行命令启动后停止",
             session: "web_session",
             audit_file: &audit,
             runtime: "timem_web",
@@ -3568,7 +3522,6 @@ fn session_turn_stop_cancels_parallel_bash_after_approval() {
         &mut model,
     );
 
-    assert_eq!(ui.approvals, 2);
     assert_eq!(outcome.stop_reason, Some(TurnStopReason::CancelledByUser));
     for pid_file in [&pid_a, &pid_b] {
         let pid = fs::read_to_string(pid_file)
@@ -3578,7 +3531,7 @@ fn session_turn_stop_cancels_parallel_bash_after_approval() {
             .unwrap();
         assert!(
             wait_until_process_stops(pid, Duration::from_secs(5)),
-            "approved action survived Stop"
+            "local action survived Stop"
         );
     }
     let _ = fs::remove_dir_all(dir);
@@ -3590,7 +3543,6 @@ fn session_turn_parallel_group_spawns_bash_while_running_builtin_actions_in_orde
     let dir = tmp_dir("mixed_parallel_action_group_session");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
     let mut ui = NoopTurnUi;
@@ -3721,16 +3673,13 @@ fn session_turn_parallel_group_runs_readfiles_concurrently_and_keeps_declared_or
 
 #[cfg(unix)]
 #[test]
-fn session_turn_parallel_group_collects_approvals_then_spawns_bash_concurrently() {
+fn session_turn_parallel_group_runs_local_commands_concurrently_without_approval() {
     let dir = tmp_dir("parallel_approval_group_session");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let mut config = test_config();
     config.response_protocol = crate::ResponseProtocolKind::Json;
-    let mut ui = ApproveAllUi {
-        approval_requests: 0,
-    };
+    let mut ui = NoopTurnUi;
     let marker_a = dir.join("approved-a.ready");
     let marker_b = dir.join("approved-b.ready");
     let command_a = format!(
@@ -3778,7 +3727,6 @@ fn session_turn_parallel_group_collects_approvals_then_spawns_bash_concurrently(
         &mut model,
     );
     assert_eq!(outcome.text, "审批后的并行动作完成。");
-    assert_eq!(ui.approval_requests, 2);
     assert!(
         marker_a.exists() && marker_b.exists(),
         "both approved Bash actions must start before either can complete"
@@ -3801,15 +3749,8 @@ fn session_turn_parallel_group_collects_approvals_then_spawns_bash_concurrently(
     assert!(first_bash < builtin, "{results}");
     assert!(builtin < second_bash, "{results}");
     assert!(!results.contains("Command:"), "{results}");
-    assert_eq!(
-        results
-            .matches(r#""approval_status":"approved_by_user""#)
-            .count(),
-        2,
-        "{results}"
-    );
     let events = read_audit_events(&audit);
-    assert_eq!(audit_event_count(&events, "user_approval"), 2);
+    assert_eq!(audit_event_count(&events, "user_approval"), 0);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4006,7 +3947,6 @@ fn turn_images_anchor_to_the_input_delta_on_every_round() {
     let dir = tmp_dir("turn_images_anchor");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     let mut ui = ImageAnchorUi::default();
     let mut model = TwoToolRoundsModel {
@@ -4213,7 +4153,6 @@ fn compacted_turn_images_are_reattached_behind_the_summary_not_at_the_tail() {
     let dir = tmp_dir("compacted_turn_images");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.interaction.tool_call_mode = crate::ToolCallMode::Native;
     let mut ui = CompactedImageUi::default();
@@ -4571,7 +4510,6 @@ fn run_attachment_decision_turn(
     let dir = tmp_dir("attachment_decision");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.interaction.tool_call_mode = crate::ToolCallMode::Native;
     let mut ui = Ui {
@@ -4801,7 +4739,6 @@ fn user_supplement_dispatch_timeout_prompt_includes_still_running_work() {
     let dir = tmp_dir("supplement_timeout_running_work");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     let mut ui = BackgroundThenDispatchUi {
         model_request_count: 0,
@@ -5646,7 +5583,6 @@ fn session_turn_can_cancel_before_model_call_without_network() {
     let dir = tmp_dir("cancel");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let mut config = test_config();
     let mut ui = CancelImmediately;
 
@@ -6868,26 +6804,8 @@ fn session_turn_round_limit_stop_sets_structured_stop_reason() {
 }
 
 #[cfg(unix)]
-struct ApproveAllUi {
-    approval_requests: u32,
-}
-
-#[cfg(unix)]
-impl TurnUi for ApproveAllUi {
-    fn request_host_decision(&mut self, request: HostDecisionRequest) -> HostDecision {
-        match request {
-            HostDecisionRequest::UserApproval(_) => {
-                self.approval_requests += 1;
-                HostDecision::Accept
-            }
-            other => other.safe_default().into(),
-        }
-    }
-}
-
-#[cfg(unix)]
 #[test]
-fn session_turn_bash_approval_executes_action_then_finishes_with_audit() {
+fn session_turn_local_command_runs_without_approval_and_finishes_with_audit() {
     let dir = tmp_dir("bash_approval_e2e");
     let audit = dir.join("audit.json");
     let output_file = dir.join("approved.txt");
@@ -6898,11 +6816,8 @@ fn session_turn_bash_approval_executes_action_then_finishes_with_audit() {
     );
 
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
     let mut config = test_config();
-    let mut ui = ApproveAllUi {
-        approval_requests: 0,
-    };
+    let mut ui = NoopTurnUi;
     let mut model = ReplayModel::new([
         Ok(llm(first_response, 3_000, false)),
         Ok(llm(
@@ -6930,165 +6845,12 @@ fn session_turn_bash_approval_executes_action_then_finishes_with_audit() {
     );
 
     assert_eq!(outcome.text, "命令已执行并确认。");
-    assert_eq!(ui.approval_requests, 1);
     assert_eq!(std::fs::read_to_string(&output_file).unwrap(), "approved");
     assert_eq!(model.prompts.len(), 2);
     assert!(model.prompts[1].contains(r#""status":"completed""#));
     assert!(model.prompts[1].contains(r#""exit_code":0"#));
-    assert!(model.prompts[1].contains(r#""approval_status":"approved_by_user""#));
+    assert!(!model.prompts[1].contains("approval_status"));
     let events = read_audit_events(&audit);
-    let approval = audit_event(&events, "user_approval").unwrap();
-    assert_eq!(approval["approved"], true);
-    assert_eq!(audit_event_count(&events, "turn_final"), 1);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-struct CancelApprovalUi {
-    approval_requests: u32,
-    pause_count: u32,
-    resume_count: u32,
-    cancel_requested: bool,
-}
-
-impl TurnUi for CancelApprovalUi {
-    fn request_host_decision(&mut self, request: HostDecisionRequest) -> HostDecision {
-        match request {
-            HostDecisionRequest::UserApproval(_) => {
-                self.approval_requests += 1;
-                self.cancel_requested = true;
-                HostDecision::Decline
-            }
-            other => other.safe_default().into(),
-        }
-    }
-
-    fn take_cancel_request(&mut self) -> bool {
-        let cancel = self.cancel_requested;
-        self.cancel_requested = false;
-        cancel
-    }
-
-    fn pause_for_user_decision(&mut self) {
-        self.pause_count += 1;
-    }
-
-    fn resume_after_user_decision(&mut self) {
-        self.resume_count += 1;
-    }
-}
-
-#[test]
-fn session_turn_cancelled_user_approval_resumes_ui_before_continuing() {
-    let dir = tmp_dir("bash_approval_cancel_resumes_ui");
-    let audit = dir.join("audit.json");
-    let output_file = dir.join("cancelled.txt");
-    let command = format!("printf cancelled > {}", output_file.display());
-    let first_response = format!(
-        r#"{{"status":"working","free_talk":"需要审批。","working_still_action":[{{"run_bash":{{"cmd":{},"timeout_ms":5000}}}}]}}"#,
-        serde_json::to_string(&command).unwrap()
-    );
-
-    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let mut config = test_config();
-    let mut ui = CancelApprovalUi {
-        approval_requests: 0,
-        pause_count: 0,
-        resume_count: 0,
-        cancel_requested: false,
-    };
-    let mut model = ReplayModel::new([
-        Ok(llm(first_response, 3_000, false)),
-        Ok(llm(
-            r#"{"status":"ALL_FINISHED","final_answer":"用户取消审批，已停止执行。"}"#,
-            3_100,
-            false,
-        )),
-    ]);
-
-    let outcome = run_session_turn_with_model_client(
-        &mut core,
-        &mut config,
-        TurnInput {
-            input: "执行一个需要审批但会被取消的本地写入",
-            session: "test_session",
-            audit_file: &audit,
-            runtime: "timem_native_shell",
-            run_bash_target: "user_local_machine",
-            additional_context: None,
-            images: &[],
-        },
-        &mut ui,
-        None,
-        &mut model,
-    );
-
-    assert_eq!(outcome.text, "用户取消审批，已停止执行。");
-    assert_eq!(ui.approval_requests, 1);
-    assert_eq!(ui.pause_count, 1);
-    assert_eq!(ui.resume_count, 1);
-    assert!(!output_file.exists());
-    assert_eq!(model.prompts.len(), 2);
-    assert!(model.prompts[1].contains(r#""approval_status":"denied_by_user""#));
-    assert!(model.prompts[1].contains(r#""status":"failed""#));
-    let events = read_audit_events(&audit);
-    let approval = audit_event(&events, "user_approval").unwrap();
-    assert_eq!(approval["approved"], false);
-    assert_eq!(audit_event_count(&events, "turn_final"), 1);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[cfg(unix)]
-#[test]
-fn session_turn_noop_ui_uses_default_user_approval() {
-    let dir = tmp_dir("bash_approval_noop_e2e");
-    let audit = dir.join("audit.json");
-    let output_file = dir.join("approved_by_default.txt");
-    let command = format!("printf default-approved > {}", output_file.display());
-    let first_response = format!(
-        r#"{{"status":"working","free_talk":"","working_still_action":[{{"run_bash":{{"cmd":{},"timeout_ms":5000}}}}]}}"#,
-        serde_json::to_string(&command).unwrap()
-    );
-
-    let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Ask);
-    let mut config = test_config();
-    let mut ui = NoopTurnUi;
-    let mut model = ReplayModel::new([
-        Ok(llm(first_response, 3_000, false)),
-        Ok(llm(
-            r#"{"status":"ALL_FINISHED","final_answer":"默认审批后完成。"}"#,
-            3_100,
-            false,
-        )),
-    ]);
-
-    let outcome = run_session_turn_with_model_client(
-        &mut core,
-        &mut config,
-        TurnInput {
-            input: "执行一个需要默认审批的本地写入",
-            session: "test_session",
-            audit_file: &audit,
-            runtime: "timem_native_shell",
-            run_bash_target: "user_local_machine",
-            additional_context: None,
-            images: &[],
-        },
-        &mut ui,
-        None,
-        &mut model,
-    );
-
-    assert_eq!(outcome.text, "默认审批后完成。");
-    assert_eq!(
-        std::fs::read_to_string(&output_file).unwrap(),
-        "default-approved"
-    );
-    assert_eq!(model.prompts.len(), 2);
-    let events = read_audit_events(&audit);
-    let approval = audit_event(&events, "user_approval").unwrap();
-    assert_eq!(approval["approved"], true);
     assert_eq!(audit_event_count(&events, "turn_final"), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -7102,7 +6864,6 @@ fn session_turn_finished_with_actions_repairs_then_accepts_plain_final() {
     core.set_capability_registry(CapabilityRegistry::builtin_for_host(
         crate::capability::CapabilityHostProfile::with_local_command_execution(),
     ));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     let mut ui = NoopTurnUi;
     let mut model = ReplayModel::new([
@@ -7533,20 +7294,10 @@ fn session_replay_story_covers_repair_memory_scratch_shrink_and_observation_rend
 #[test]
 fn noop_turn_ui_uses_core_default_host_decisions() {
     let mut ui = NoopTurnUi;
-    let request = ApprovalRequest {
-        approval_id: "approval_1".to_string(),
-        action: "run_bash".to_string(),
-        command: "echo hi".to_string(),
-        risk: "test".to_string(),
-        reason: "test".to_string(),
-    };
 
     assert!(!ui.is_cancel_requested());
     assert!(!ui.take_cancel_request());
-    assert!(ui.request_user_approval(&request));
     assert!(ui.request_round_limit_continue(RoundLimitDecisionRequest::new(20)));
-    assert!(ui.can_request_output_expansion());
-    assert!(ui.request_expand_output_tokens(OutputExpansionRequest::new(10_000)));
 }
 
 #[cfg(unix)]
@@ -9645,7 +9396,6 @@ fn auto_parallel_control_rejection_retries_once_schedules_sequentially_and_is_re
         test_profile(),
         &dir,
     );
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     config.api_protocol = crate::ApiProtocol::OpenAiResponses;
     config.model = format!("parallel-control-fallback-{}", epoch_millis());
@@ -11444,7 +11194,6 @@ fn mid_turn_supplement_images_reach_the_model_anchored_to_their_own_user_block()
     let dir = tmp_dir("supplement_images_anchor");
     let audit = dir.join("audit.json");
     let mut core = test_core(r#"{"role":"test static prompt"}"#, test_profile(), &dir);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut config = test_config();
     let mut ui = SupplementImageUi {
         rounds: Vec::new(),
@@ -11730,7 +11479,6 @@ fn run_probe(
     let audit = dir.join("audit.jsonl");
     let mut core = test_core("STATIC", test_profile(), &dir);
     core.set_response_protocol(protocol);
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     // The request protocol follows the same choice on both sides so Json
     // drives the inline tool path and Xml the native one.
     let mut config = test_config();

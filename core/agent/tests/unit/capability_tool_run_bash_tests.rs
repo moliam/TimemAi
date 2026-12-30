@@ -1138,16 +1138,13 @@ fn successful_run_bash_status_is_independent_of_output_words() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
         &mut NeverCancelRuntime,
     );
 
-    let ActionExecution::Completed(outcome) = result else {
-        panic!("approve mode should execute directly");
-    };
+    let ActionExecution::Completed(outcome) = result;
     assert_eq!(outcome.status, ActionStatus::Completed);
     assert!(
         outcome.text.contains("timeout documentation"),
@@ -1167,7 +1164,6 @@ fn normal_run_bash_rejects_long_sleep_commands() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
@@ -1190,9 +1186,6 @@ fn normal_run_bash_rejects_long_sleep_commands() {
             assert_eq!(evidence.signal, None);
             assert_eq!(evidence.pid, None);
         }
-        ActionExecution::NeedsApproval(_) => {
-            panic!("long sleep should be rejected before approval")
-        }
     }
 }
 
@@ -1208,7 +1201,6 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
@@ -1218,7 +1210,6 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         ActionExecution::Completed(outcome) => {
             assert_ne!(outcome.status, ActionStatus::Failed, "{}", outcome.text);
         }
-        ActionExecution::NeedsApproval(_) => panic!("fixture write should pass the sleep scan"),
     }
     // A real long sleep in executable position is still rejected.
     let rejected = execute_run_bash(
@@ -1226,7 +1217,6 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
@@ -1240,7 +1230,6 @@ fn sleep_scan_treats_heredoc_and_quoted_text_as_data() {
                 outcome.text
             );
         }
-        ActionExecution::NeedsApproval(_) => panic!("long sleep should be rejected"),
     }
 }
 
@@ -1253,7 +1242,6 @@ fn normal_run_bash_allows_short_sleep_commands() {
         &cwd,
         false,
         3000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
@@ -1265,7 +1253,6 @@ fn normal_run_bash_allows_short_sleep_commands() {
             assert!(outcome.text.contains("Exit code: 0"));
             assert!(outcome.text.contains("done"));
         }
-        ActionExecution::NeedsApproval(_) => panic!("approve mode should not request approval"),
     }
 }
 
@@ -1853,15 +1840,12 @@ fn completed_job_waits_for_its_owned_setsid_descendant() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
         &mut NeverCancelRuntime,
     );
-    let ActionExecution::Completed(outcome) = result else {
-        panic!("setsid command must complete under per-job containment");
-    };
+    let ActionExecution::Completed(outcome) = result;
     assert_ne!(outcome.status, ActionStatus::Failed, "{}", outcome.text);
     assert!(
         started.elapsed() >= Duration::from_millis(250),
@@ -2032,7 +2016,6 @@ fn run_bash_blocks_dangerous_delete_before_spawning_or_approval() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Ask,
         &store,
         "session_a",
         "turn_a",
@@ -2051,50 +2034,7 @@ fn run_bash_blocks_dangerous_delete_before_spawning_or_approval() {
                 "blocked command must not execute follow-up"
             );
         }
-        ActionExecution::NeedsApproval(_) => {
-            panic!("dangerous command should be blocked before approval")
-        }
     }
-}
-
-#[test]
-fn approved_bash_rechecks_safety_before_execution() {
-    let store = ShellJobManager::new(&tmp_memory_dir("approved_dangerous_guard"));
-    let cwd = tmp_cwd("approved_dangerous_guard");
-    let marker = cwd.join("marker.txt");
-    let request = ApprovalRequest {
-        approval_id: "approval_test".to_string(),
-        action: "run_bash".to_string(),
-        command: "rm -rf /".to_string(),
-        reason: "test".to_string(),
-        risk: "local_command_execution".to_string(),
-    };
-    let command = format!("rm -rf /; printf should_not_run > {}", marker.display());
-    let result = execute_approved_bash(
-        &command,
-        &cwd,
-        false,
-        5000,
-        "session_a",
-        "turn_a",
-        &request,
-        &store,
-        &mut NeverCancelRuntime,
-    );
-    assert_eq!(result.status, ActionStatus::Failed);
-    assert!(
-        result.text.contains("blocked by Timem safety policy"),
-        "{}",
-        result.text
-    );
-    assert_eq!(
-        result.runtime_metadata.get("approval_status"),
-        Some(&serde_json::json!("approved_by_user"))
-    );
-    assert!(
-        !marker.exists(),
-        "blocked approved command must not execute"
-    );
 }
 
 #[test]
@@ -2109,7 +2049,6 @@ fn run_bash_allows_safe_tmp_delete() {
         &cwd,
         false,
         5000,
-        BashApprovalMode::Approve,
         &store,
         "session_a",
         "turn_a",
@@ -2121,7 +2060,6 @@ fn run_bash_allows_safe_tmp_delete() {
             assert!(outcome.text.contains("Exit code: 0"), "{}", outcome.text);
             assert!(!target.exists(), "safe temp dir should be removable");
         }
-        other => panic!("expected safe command to run, got {other:?}"),
     }
 }
 
@@ -2146,7 +2084,6 @@ fn run_bash_action_defaults_capture_to_tail_and_false_overrides_to_head() {
         core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
             crate::capability::CapabilityHostProfile::with_local_command_execution(),
         ));
-        core.set_bash_approval_mode(BashApprovalMode::Approve);
         let mut raw_input = serde_json::json!({"cmd": command, "timeout_ms": 10_000});
         if let Some(tail_out) = tail_out {
             raw_input["tail_out"] = serde_json::json!(tail_out);
@@ -2158,10 +2095,7 @@ fn run_bash_action_defaults_capture_to_tail_and_false_overrides_to_head() {
             raw_input,
         };
         let ActionExecution::Completed(outcome) =
-            execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
-        else {
-            panic!("approve mode should execute directly");
-        };
+            execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime);
         let evidence = outcome.bash_result.expect("structured shell evidence");
         assert!(evidence.stdout.contains(expected_marker));
         assert!(!evidence.stdout.contains(absent_marker));
@@ -2190,7 +2124,6 @@ fn foreground_run_bash_preserves_raw_output_and_tail_policy_for_the_gate() {
         false,
         5000,
         Vec::new(),
-        BashApprovalMode::Approve,
         &store,
         "session_tail",
         "turn_tail",
@@ -2198,9 +2131,7 @@ fn foreground_run_bash_preserves_raw_output_and_tail_policy_for_the_gate() {
         true,
         &mut NeverCancelRuntime,
     );
-    let ActionExecution::Completed(outcome) = result else {
-        panic!("approve mode should execute directly");
-    };
+    let ActionExecution::Completed(outcome) = result;
 
     assert_eq!(outcome.status, ActionStatus::Completed);
     let rendered_output = outcome
@@ -2266,35 +2197,7 @@ fn background_tail_out_retains_bounded_tail_until_exit_refresh() {
 }
 
 #[test]
-fn approval_pending_action_preserves_tail_out() {
-    let store = ShellJobManager::new(&tmp_memory_dir("approval_tail_out"));
-    let cwd = tmp_cwd("approval_tail_out");
-    let result = execute_run_bash_with_tail(
-        "printf approved",
-        &cwd,
-        false,
-        5000,
-        Vec::new(),
-        BashApprovalMode::Ask,
-        &store,
-        "session_approval_tail",
-        "turn_approval_tail",
-        "test_call",
-        true,
-        &mut NeverCancelRuntime,
-    );
-
-    let ActionExecution::NeedsApproval(pending) = result else {
-        panic!("ask mode should return an approval request");
-    };
-    match pending.approved_action {
-        PendingApprovedAction::RunBash { tail_out, .. } => assert!(tail_out),
-        other => panic!("unexpected pending action: {other:?}"),
-    }
-}
-
-#[test]
-fn edited_files_declaration_reaches_outcome_and_pending_approval() {
+fn edited_files_declaration_reaches_outcome() {
     let store = ShellJobManager::new(&tmp_memory_dir("edited_files"));
     let cwd = tmp_cwd("edited_files");
     let edited = vec!["/tmp/edited_files/target.txt".to_string()];
@@ -2304,8 +2207,7 @@ fn edited_files_declaration_reaches_outcome_and_pending_approval() {
         &cwd,
         false,
         5000,
-        edited.clone(),
-        BashApprovalMode::Approve,
+        edited,
         &store,
         "session_edited",
         "turn_edited",
@@ -2313,43 +2215,11 @@ fn edited_files_declaration_reaches_outcome_and_pending_approval() {
         false,
         &mut NeverCancelRuntime,
     );
-    let ActionExecution::Completed(outcome) = result else {
-        panic!("approve mode should execute directly");
-    };
+    let ActionExecution::Completed(outcome) = result;
     assert!(outcome
         .text
         .contains("edited_files: /tmp/edited_files/target.txt"));
 
-    let pending_result = execute_run_bash_with_tail(
-        "printf hi > target.txt",
-        &cwd,
-        false,
-        5000,
-        edited,
-        BashApprovalMode::Ask,
-        &store,
-        "session_edited",
-        "turn_edited",
-        "test_call",
-        false,
-        &mut NeverCancelRuntime,
-    );
-    let ActionExecution::NeedsApproval(pending) = pending_result else {
-        panic!("ask mode should return an approval request");
-    };
-    match &pending.approved_action {
-        PendingApprovedAction::RunBash { edited_files, .. } => {
-            assert_eq!(
-                edited_files,
-                &vec!["/tmp/edited_files/target.txt".to_string()]
-            );
-        }
-        other => panic!("unexpected pending action: {other:?}"),
-    }
-    assert!(pending
-        .approved_action
-        .audit_input("approval_x", "risk", "reason")["edit"]
-        .is_array());
     let _ = std::fs::remove_dir_all(cwd);
 }
 
@@ -2732,7 +2602,6 @@ fn run_bash_accepts_command_as_cmd_alias() {
     core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
         crate::capability::CapabilityHostProfile::with_local_command_execution(),
     ));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let action = ParsedAction {
         action: "run_bash".to_string(),
         name: None,
@@ -2740,10 +2609,7 @@ fn run_bash_accepts_command_as_cmd_alias() {
         raw_input: serde_json::json!({"command": "printf command_alias_ok"}),
     };
     let ActionExecution::Completed(outcome) =
-        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
-    else {
-        panic!("approve mode should execute directly");
-    };
+        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime);
     let evidence = outcome.bash_result.expect("structured shell evidence");
     assert!(
         evidence.stdout.contains("command_alias_ok"),
@@ -2765,7 +2631,6 @@ fn run_bash_rejects_conflicting_cmd_and_command() {
     core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
         crate::capability::CapabilityHostProfile::with_local_command_execution(),
     ));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let action = ParsedAction {
         action: "run_bash".to_string(),
         name: None,
@@ -2773,10 +2638,7 @@ fn run_bash_rejects_conflicting_cmd_and_command() {
         raw_input: serde_json::json!({"cmd": "printf one", "command": "printf two"}),
     };
     let ActionExecution::Completed(outcome) =
-        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
-    else {
-        panic!("approve mode should return an invalid-input outcome, not approval");
-    };
+        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime);
     assert_eq!(outcome.status, ActionStatus::Failed);
     assert!(
         outcome.text.contains("both cmd and command"),
@@ -2792,23 +2654,19 @@ fn run_bash_attaches_file_edit_evidence_for_declared_paths() {
     let cwd = tmp_cwd("edit_evidence");
     let existing = cwd.join("modified.txt");
     fs::write(&existing, "one\ntwo\n").expect("seed file");
-    let outcome = match execute_run_bash_with_tail(
+    let ActionExecution::Completed(outcome) = execute_run_bash_with_tail(
         "printf 'one\\nCHANGED\\n' > modified.txt; printf 'new\\n' > created.txt",
         &cwd,
         false,
         5000,
         vec!["modified.txt".to_string(), "created.txt".to_string()],
-        BashApprovalMode::Approve,
         &store,
         "session_edits",
         "turn_edits",
         "call_edits",
         true,
         &mut NeverCancelRuntime,
-    ) {
-        ActionExecution::Completed(outcome) => outcome,
-        other => panic!("approve mode should execute directly, got {other:?}"),
-    };
+    );
     let evidence = outcome.edits.expect("edit evidence");
     assert_eq!(evidence.edits.len(), 2);
     let modified = &evidence.edits[0];
@@ -2836,23 +2694,19 @@ fn run_bash_attaches_file_edit_evidence_for_declared_paths() {
 fn run_bash_validation_failure_does_not_attach_edit_evidence() {
     let store = ShellJobManager::new(&tmp_memory_dir("edit_evidence_invalid"));
     let cwd = tmp_cwd("edit_evidence_invalid");
-    let outcome = match execute_run_bash_with_tail(
+    let ActionExecution::Completed(outcome) = execute_run_bash_with_tail(
         "",
         &cwd,
         false,
         5000,
         vec!["whatever.txt".to_string()],
-        BashApprovalMode::Approve,
         &store,
         "session_edits_invalid",
         "turn_edits_invalid",
         "call_edits_invalid",
         true,
         &mut NeverCancelRuntime,
-    ) {
-        ActionExecution::Completed(outcome) => outcome,
-        other => panic!("expected completed outcome, got {other:?}"),
-    };
+    );
     assert!(outcome.edits.is_none());
 }
 
@@ -2873,7 +2727,6 @@ fn run_bash_empty_stringified_edit_array_is_not_a_path() {
     core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
         crate::capability::CapabilityHostProfile::with_local_command_execution(),
     ));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let action = ParsedAction {
         action: "run_bash".to_string(),
         name: None,
@@ -2881,10 +2734,7 @@ fn run_bash_empty_stringified_edit_array_is_not_a_path() {
         raw_input: serde_json::json!({"command": "printf empty_edit_guard", "edit": "[]"}),
     };
     let ActionExecution::Completed(outcome) =
-        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime)
-    else {
-        panic!("approve mode should execute directly");
-    };
+        execute_run_bash_action(&mut core, &action, &mut NeverCancelRuntime);
     assert_eq!(outcome.status, ActionStatus::Completed);
     assert!(outcome.edits.is_none());
     assert!(!outcome.text.contains("edited_files"), "{}", outcome.text);
@@ -3057,7 +2907,6 @@ fn run_bash_with_preview_runtime(
     core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
         crate::capability::CapabilityHostProfile::with_local_command_execution(),
     ));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     let mut raw_input = serde_json::json!({ "cmd": command, "timeout_ms": 12_000 });
     if let serde_json::Value::Object(map) = extra {
         for (key, value) in map {
@@ -3072,10 +2921,7 @@ fn run_bash_with_preview_runtime(
     };
     let mut runtime = PreviewCaptureRuntime::default();
     let ActionExecution::Completed(outcome) =
-        execute_run_bash_action(&mut core, &action, &mut runtime)
-    else {
-        panic!("approve mode should execute directly");
-    };
+        execute_run_bash_action(&mut core, &action, &mut runtime);
     let _ = fs::remove_dir_all(memory_dir);
     (outcome, runtime)
 }
@@ -3186,7 +3032,6 @@ fn run_bash_ships_ledger_turn_edits_alongside_per_call_edits() {
     core.set_capability_registry(crate::CapabilityRegistry::builtin_for_host(
         crate::capability::CapabilityHostProfile::with_local_command_execution(),
     ));
-    core.set_bash_approval_mode(BashApprovalMode::Approve);
     core.change_prompt_cwd(cwd.to_string_lossy().as_ref())
         .expect("set cwd");
     // 轮循环在执行动作前设置当前 turn id；维护表按它判重与重置。
@@ -3207,9 +3052,7 @@ fn run_bash_ships_ledger_turn_edits_alongside_per_call_edits() {
     let ActionExecution::Completed(outcome) = core.execute_action(
         action("printf 'a\\nb\\n' > gen.txt", &["gen.txt"], "call-1"),
         &mut runtime,
-    ) else {
-        panic!("call-1 should complete directly in approve mode");
-    };
+    );
     assert!(outcome.edits.is_some(), "per-call evidence stays");
     let rows = last_turn_edits(&runtime);
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -3219,10 +3062,7 @@ fn run_bash_ships_ledger_turn_edits_alongside_per_call_edits() {
 
     // 轮内删除：净结果清空。
     let ActionExecution::Completed(_) =
-        core.execute_action(action("rm gen.txt", &["gen.txt"], "call-2"), &mut runtime)
-    else {
-        panic!("call-2 should complete directly in approve mode");
-    };
+        core.execute_action(action("rm gen.txt", &["gen.txt"], "call-2"), &mut runtime);
     let rows = last_turn_edits(&runtime);
     assert!(
         rows.is_empty(),
@@ -3234,9 +3074,7 @@ fn run_bash_ships_ledger_turn_edits_alongside_per_call_edits() {
     let ActionExecution::Completed(outcome) = core.execute_action(
         action("printf 'fresh\\n' > gen.txt", &["gen.txt"], "call-3"),
         &mut runtime,
-    ) else {
-        panic!("call-3 should complete directly in approve mode");
-    };
+    );
     assert!(outcome.edits.is_some());
     let rows = last_turn_edits(&runtime);
     assert_eq!(rows.len(), 1, "{rows:?}");

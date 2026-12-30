@@ -1,25 +1,24 @@
 use crate::{
-    append_audit, apply_workspace_command_to_path, bash_approval_mode_from_sources,
-    capabilities_dir_from_sources, combine_additional_contexts, create_memory_dir,
-    default_config_root, estimate_prompt_context_tokens, format_token_count,
-    host_start_audit_event, load_reminder_tips_config, load_workspace_dirs_from_path,
-    local_datetime_label, local_time_label, model_service_config_from_env,
-    observation_events_from_core_topic_events, observation_panel_width_for_terminal,
-    parse_cli_args, render_final_response_at, render_prof_report_data, render_shell_status_bar,
-    render_stream_preview, render_stream_tool_fold, render_thinking_view_at,
-    render_turn_outcome_text, resolve_memory_dir, resolve_ui_mode, resume_in_process_turn,
-    run_in_process_turn, runtime_active_elapsed_secs, runtime_profile_report, select_ui_mode,
-    shell_status_message_from_core_topic, stale_context_decision_request, topic_event_status_hint,
-    validate_cli_value_args, work_instruction_load_report, work_instruction_load_request,
-    work_instruction_load_topic_event, work_instruction_mode_from_sources, workspace_config_file,
-    workspace_reference_context, CoreMemoryActivity, CoreTopicEvent, HostDecision,
-    HostDecisionRequest, HostStatusMessage, ModelDirection, NoopTurnUi, ObservationEvent,
-    ObservationPanel, OutputExpansionRequest, RoundLimitDecisionRequest, RuntimeConfigApplyError,
-    RuntimeConfigApplyMessageKind, RuntimeConfigApplyReport, RuntimeConfigField, RuntimeProfiler,
-    RuntimeRetryStatus, ShellStatusSnapshot, ShellUiMode, StaleContextDecisionRequest,
-    StreamPreviewState, StreamPreviewUpdate, StreamToolFoldState, StreamToolFoldUpdate,
-    ThinkingViewSnapshot, TurnInput, TurnUi, UiModeResolution, WorkInstructionLoadMessageKind,
-    WorkInstructionLoadMode, WorkInstructionLoadReport, WorkInstructionLoadRequest,
+    append_audit, apply_workspace_command_to_path, capabilities_dir_from_sources,
+    combine_additional_contexts, create_memory_dir, default_config_root,
+    estimate_prompt_context_tokens, format_token_count, host_start_audit_event,
+    load_reminder_tips_config, load_workspace_dirs_from_path, local_datetime_label,
+    local_time_label, model_service_config_from_env, observation_events_from_core_topic_events,
+    observation_panel_width_for_terminal, parse_cli_args, render_final_response_at,
+    render_prof_report_data, render_shell_status_bar, render_stream_preview,
+    render_stream_tool_fold, render_thinking_view_at, render_turn_outcome_text, resolve_memory_dir,
+    resolve_ui_mode, resume_in_process_turn, run_in_process_turn, runtime_active_elapsed_secs,
+    runtime_profile_report, select_ui_mode, shell_status_message_from_core_topic,
+    stale_context_decision_request, topic_event_status_hint, validate_cli_value_args,
+    work_instruction_load_report, work_instruction_load_topic_event,
+    work_instruction_mode_from_sources, workspace_config_file, workspace_reference_context,
+    CoreMemoryActivity, CoreTopicEvent, HostDecision, HostDecisionRequest, HostStatusMessage,
+    ModelDirection, NoopTurnUi, ObservationEvent, ObservationPanel, RoundLimitDecisionRequest,
+    RuntimeConfigApplyError, RuntimeConfigApplyMessageKind, RuntimeConfigApplyReport,
+    RuntimeConfigField, RuntimeProfiler, RuntimeRetryStatus, ShellStatusSnapshot, ShellUiMode,
+    StaleContextDecisionRequest, StreamPreviewState, StreamPreviewUpdate, StreamToolFoldState,
+    StreamToolFoldUpdate, ThinkingViewSnapshot, TurnInput, TurnUi, UiModeResolution,
+    WorkInstructionLoadMessageKind, WorkInstructionLoadMode, WorkInstructionLoadReport,
     WorkspaceCommand, WorkspaceCommandMessageKind, WorkspaceCommandOutcome, WorkspaceCommandReport,
     WorkspaceMenuReport, ANSI_DIM, CORE_TOPIC_ACTION, SPINNER_ICONS, TIMEM_LOGO,
 };
@@ -43,12 +42,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use timem_in_process::agent_api::capability::CapabilityRegistry;
 use timem_in_process::agent_api::self_tool::SelfToolPaths;
 use timem_in_process::agent_api::session_store::{
-    ChatHistoryRecord, ChatHistoryRole, SessionResumeNotice, SessionStore, StoredSession,
-    StoredSessionProfile, StoredSessionState,
+    is_explicit_legacy_ask, ChatHistoryRecord, ChatHistoryRole, SessionResumeNotice, SessionStore,
+    StoredSession, StoredSessionProfile, StoredSessionState, LEGACY_BASH_APPROVAL_ENV,
+    LEGACY_BASH_APPROVAL_NOTICE,
 };
 use timem_in_process::agent_api::{
-    AgentCore, ApprovalRequest, BashApprovalMode, ResponseProtocolKind, TurnProjection,
-    TurnProjectionOutcome, TurnToken, UsageStats,
+    AgentCore, ResponseProtocolKind, TurnProjection, TurnProjectionOutcome, TurnToken, UsageStats,
 };
 use timem_ui_contract::preferences::InterfacePreferences;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -151,7 +150,15 @@ pub fn run(args: Vec<String>) {
     let audit_file = layout.api_audit_file();
     let action_audit_file = layout.action_audit_file();
     let session_store = SessionStore::new(&memory_dir);
-    let (restored_session, mem_diagnostics) = load_resumable_shell_session(&session_store);
+    let explicit_legacy_ask = options
+        .legacy_bash_approval
+        .as_deref()
+        .is_some_and(is_explicit_legacy_ask)
+        || env
+            .get(LEGACY_BASH_APPROVAL_ENV)
+            .is_some_and(|value| is_explicit_legacy_ask(value));
+    let (restored_session, mem_diagnostics) =
+        load_resumable_shell_session(&session_store, Some(explicit_legacy_ask));
     let session_env = restored_session
         .as_ref()
         .map(|session| shell_session_effective_env(&env, session))
@@ -164,8 +171,6 @@ pub fn run(args: Vec<String>) {
         }
     };
     let workspace_config = workspace_config_file(&data_root);
-    let mut bash_approval_mode =
-        bash_approval_mode_from_sources(options.bash_approval.as_deref(), &session_env);
     let mut work_instruction_mode =
         work_instruction_mode_from_sources(options.work_instructions.as_deref(), &session_env);
     let mut include_reasoning_in_context = parse_include_reasoning_in_context(
@@ -178,7 +183,6 @@ pub fn run(args: Vec<String>) {
         new_shell_session(
             &session_store,
             &config,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             &current_work_dir,
@@ -199,7 +203,6 @@ pub fn run(args: Vec<String>) {
     cache_shell_session_runtime(
         &mut stored_session,
         &config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
         &session_work_dir,
@@ -208,9 +211,9 @@ pub fn run(args: Vec<String>) {
         eprintln!("[session_cache_error] {error}");
     }
     let mut effective_session_env = session_env;
+    effective_session_env.remove(LEGACY_BASH_APPROVAL_ENV);
     effective_session_env.extend(shell_session_env_values(
         &config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
     ));
@@ -253,11 +256,11 @@ pub fn run(args: Vec<String>) {
     if let Err(error) = core.set_role_system_prompt(stored_session.role_system_prompt.clone()) {
         eprintln!("[session_config_warning] {error}");
     }
-    core.configure_runtime_from_host(&config, bash_approval_mode, include_reasoning_in_context);
+    core.configure_runtime_from_host(&config, include_reasoning_in_context);
     let _ = core.change_prompt_cwd(session_work_dir.to_string_lossy());
     let (mut work_instruction_context, work_instruction_notice) = match work_instruction_mode {
         WorkInstructionLoadMode::Silent => load_work_instructions_for_shell(&session_work_dir),
-        WorkInstructionLoadMode::Ask | WorkInstructionLoadMode::Off => (None, None),
+        WorkInstructionLoadMode::Off => (None, None),
     };
     let session = stored_session.session_id.clone();
     let mut resume_notice_pending = true;
@@ -325,7 +328,6 @@ pub fn run(args: Vec<String>) {
             &render_turn_outcome_text(&outcome),
             &outcome,
             &config,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             core.current_prompt_cwd(),
@@ -351,7 +353,6 @@ pub fn run(args: Vec<String>) {
             &config.api_protocol,
             &config.model,
             config.max_llm_input_tokens,
-            bash_approval_mode,
         ),
     );
 
@@ -363,7 +364,6 @@ pub fn run(args: Vec<String>) {
             &config,
             &audit_file,
             &action_audit_file,
-            bash_approval_mode,
             work_instruction_mode,
         )
     );
@@ -488,7 +488,6 @@ pub fn run(args: Vec<String>) {
             if run_settings_menu(
                 &mut config,
                 &mut core,
-                &mut bash_approval_mode,
                 &mut work_instruction_mode,
                 &mut include_reasoning_in_context,
                 &mut work_instruction_context,
@@ -497,7 +496,6 @@ pub fn run(args: Vec<String>) {
                 cache_shell_session_runtime(
                     &mut stored_session,
                     &config,
-                    bash_approval_mode,
                     work_instruction_mode,
                     include_reasoning_in_context,
                     &prompt_cwd,
@@ -512,7 +510,6 @@ pub fn run(args: Vec<String>) {
                         &config,
                         &audit_file,
                         &action_audit_file,
-                        bash_approval_mode,
                         work_instruction_mode,
                     )
                 );
@@ -654,7 +651,6 @@ pub fn run(args: Vec<String>) {
             &render_turn_outcome_text(&outcome),
             &outcome,
             &config,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             core.current_prompt_cwd(),
@@ -682,18 +678,16 @@ fn absolute_path(path: PathBuf) -> PathBuf {
 fn load_or_create_shell_session(
     session_store: &SessionStore,
     config: &timem_in_process::agent_api::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     current_dir: &Path,
 ) -> StoredSession {
-    if let Some(session) = load_resumable_shell_session(session_store).0 {
+    if let Some(session) = load_resumable_shell_session(session_store, None).0 {
         return session;
     }
     new_shell_session(
         session_store,
         config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
         current_dir,
@@ -714,12 +708,43 @@ pub(crate) struct ShellMemDiagnostic {
     pub(crate) message: String,
 }
 
+fn shell_startup_notice(store: &SessionStore, explicit_ask: bool) -> bool {
+    match store.claim_legacy_bash_approval_notice(explicit_ask) {
+        Ok(claimed) => {
+            if claimed {
+                eprintln!("[{LEGACY_BASH_APPROVAL_NOTICE}] Local commands now run automatically; the legacy Bash approval setting is ignored.");
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("[legacy_bash_approval_marker_error] {error}");
+            false
+        }
+    }
+}
+
 fn load_resumable_shell_session(
     session_store: &SessionStore,
+    startup_explicit_legacy_ask: Option<bool>,
 ) -> (Option<StoredSession>, Vec<ShellMemDiagnostic>) {
     let mut diagnostics = Vec::new();
     match session_store.list_sessions_resilient() {
-        Ok(recovery) => {
+        Ok(mut recovery) => {
+            if let Some(external_ask) = startup_explicit_legacy_ask {
+                let any_ask = external_ask
+                    || recovery
+                        .sessions
+                        .iter()
+                        .any(StoredSession::has_legacy_bash_ask);
+                let remove_bash_approval = shell_startup_notice(session_store, any_ask);
+                for stored in &mut recovery.sessions {
+                    if let Err(error) =
+                        session_store.migrate_retired_startup_settings(stored, remove_bash_approval)
+                    {
+                        eprintln!("[legacy_startup_settings_migration_error] session_id={:?} reason={error}", stored.session_id);
+                    }
+                }
+            }
             if let Some(backup) = recovery.backup_path.as_ref() {
                 eprintln!(
                     "[session_recovery_warning] repaired Agent index by removing {} invalid record(s); original preserved at {}",
@@ -743,6 +768,9 @@ fn load_resumable_shell_session(
             )
         }
         Err(error) => {
+            if startup_explicit_legacy_ask == Some(true) {
+                shell_startup_notice(session_store, true);
+            }
             eprintln!(
                 "[session_recovery_error] could not load or repair the Agent index: {error}. Timem will start a new Agent without deleting the existing Agent data. Inspect {} and its sibling backup files, fix permissions/free disk space, then restart to recover old Agents.",
                 session_store.index_path().display()
@@ -872,7 +900,6 @@ fn shell_mem_recovery_hint(index_path: &Path) -> String {
 fn new_shell_session(
     session_store: &SessionStore,
     config: &timem_in_process::agent_api::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     current_dir: &Path,
@@ -899,12 +926,7 @@ fn new_shell_session(
         updated_at_ms: now_ms_i64(),
         current_dir: current_dir.display().to_string(),
         profile: shell_session_profile(config),
-        env: shell_session_env_values(
-            config,
-            bash_approval_mode,
-            work_instruction_mode,
-            include_reasoning_in_context,
-        ),
+        env: shell_session_env_values(config, work_instruction_mode, include_reasoning_in_context),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
         // The shell keeps its explicit empty selection; it has no MCP panel.
@@ -936,7 +958,11 @@ fn shell_session_effective_env(
     session: &StoredSession,
 ) -> HashMap<String, String> {
     let mut merged = launch_env.clone();
+    merged.remove(LEGACY_BASH_APPROVAL_ENV);
     for (key, value) in &session.env {
+        if key == LEGACY_BASH_APPROVAL_ENV {
+            continue;
+        }
         let launch_has_non_empty_value = launch_env
             .get(key)
             .is_some_and(|launch_value| !launch_value.trim().is_empty());
@@ -959,7 +985,6 @@ fn shell_session_profile(
 
 fn shell_session_env_values(
     config: &timem_in_process::agent_api::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
 ) -> BTreeMap<String, String> {
@@ -982,10 +1007,6 @@ fn shell_session_env_values(
         (
             "TIMEM_MAX_LLM_OUTPUT".to_string(),
             config.max_llm_output_tokens.to_string(),
-        ),
-        (
-            "TIMEM_BASH_APPROVAL".to_string(),
-            timem_in_process::agent_api::bash_approval_mode_label(bash_approval_mode).to_string(),
         ),
         (
             "TIMEM_WORK_INSTRUCTIONS".to_string(),
@@ -1043,7 +1064,6 @@ fn shell_session_env_values(
 fn cache_shell_session_runtime(
     stored_session: &mut StoredSession,
     config: &timem_in_process::agent_api::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     current_dir: &Path,
@@ -1051,12 +1071,16 @@ fn cache_shell_session_runtime(
     stored_session.updated_at_ms = now_ms_i64();
     stored_session.current_dir = current_dir.display().to_string();
     stored_session.profile = shell_session_profile(config);
-    stored_session.env = shell_session_env_values(
+    // Refresh owned effective values only. In particular a marker failure
+    // must not erase the cached explicit Ask evidence before another launch.
+    for optional in ["TIMEM_ENABLE_THINKING", "TIMEM_REASONING_EFFORT"] {
+        stored_session.env.remove(optional);
+    }
+    stored_session.env.extend(shell_session_env_values(
         config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
-    );
+    ));
 }
 
 fn take_shell_resume_notice(
@@ -1110,7 +1134,6 @@ fn append_shell_turn_result(
     assistant_text: &str,
     outcome: &crate::TurnOutcome,
     config: &timem_in_process::agent_api::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     current_dir: &Path,
@@ -1146,7 +1169,6 @@ fn append_shell_turn_result(
     cache_shell_session_runtime(
         stored_session,
         config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
         current_dir,
@@ -1358,27 +1380,17 @@ impl TurnUi for CliTurnUi<'_> {
         }
     }
 
-    fn can_request_output_expansion(&mut self) -> bool {
-        self.interactive_approval
-    }
-
     fn request_host_decision(&mut self, request: HostDecisionRequest) -> HostDecision {
         if !self.interactive_approval {
             return request.safe_default().into();
         }
         let accepted = match request {
-            HostDecisionRequest::UserApproval(request) => request_user_approval(&request),
             HostDecisionRequest::RoundLimitContinue(request) => {
                 request_round_limit_continue(request)
             }
-            HostDecisionRequest::OutputExpansion(request) => request_expand_output_tokens(request),
             HostDecisionRequest::StaleContextContinue(request) => {
                 request_stale_context_continue(request)
             }
-            HostDecisionRequest::WorkInstructionLoad(request) => {
-                choose_work_instructions_load(&request) == ApprovalChoice::Allow
-            }
-            HostDecisionRequest::LongRunningCommandContinue(_) => true,
         };
         if accepted {
             HostDecision::Accept
@@ -1723,22 +1735,8 @@ fn active_elapsed_secs(started_at: Instant, paused_total: &Arc<Mutex<Duration>>)
     runtime_active_elapsed_secs(started_at.elapsed(), paused)
 }
 
-fn request_user_approval(request: &ApprovalRequest) -> bool {
-    match choose_user_approval(request) {
-        ApprovalChoice::Allow => true,
-        ApprovalChoice::Deny => false,
-    }
-}
-
 fn request_round_limit_continue(request: RoundLimitDecisionRequest) -> bool {
     match choose_round_limit_continue(request) {
-        ApprovalChoice::Allow => true,
-        ApprovalChoice::Deny => false,
-    }
-}
-
-fn request_expand_output_tokens(request: OutputExpansionRequest) -> bool {
-    match choose_expand_output_tokens(request) {
         ApprovalChoice::Allow => true,
         ApprovalChoice::Deny => false,
     }
@@ -1800,22 +1798,6 @@ fn choose_direct_resume() -> ApprovalChoice {
     choose_with_keyboard(render_direct_resume_choices, ApprovalChoice::Deny)
 }
 
-fn render_user_approval_prompt(request: &ApprovalRequest) -> String {
-    format!(
-        "\n需要确认执行这个命令（超出低风险自动执行范围）。\n  command: {}\n使用 ←/→ 或 ↑/↓ 选择，回车确认。\n",
-        request.command
-    )
-}
-
-fn render_approval_choices(selected: ApprovalChoice) -> String {
-    let allow_label = "执行一次";
-    let deny_label = "取消";
-    match selected {
-        ApprovalChoice::Allow => format!("\x1b[7m[ {} ]\x1b[0m   {}", allow_label, deny_label),
-        ApprovalChoice::Deny => format!("  {}   \x1b[7m[ {} ]\x1b[0m", allow_label, deny_label),
-    }
-}
-
 fn render_round_limit_prompt(request: RoundLimitDecisionRequest) -> String {
     let context_text = if request.keep_task_context {
         "当前任务上下文保持不变"
@@ -1830,29 +1812,6 @@ fn render_round_limit_prompt(request: RoundLimitDecisionRequest) -> String {
 
 fn render_round_limit_choices(selected: ApprovalChoice) -> String {
     let allow_label = "继续";
-    let deny_label = "停止";
-    match selected {
-        ApprovalChoice::Allow => format!("\x1b[7m[ {} ]\x1b[0m   {}", allow_label, deny_label),
-        ApprovalChoice::Deny => format!("  {}   \x1b[7m[ {} ]\x1b[0m", allow_label, deny_label),
-    }
-}
-
-fn render_expand_output_prompt(request: OutputExpansionRequest) -> String {
-    let retry_text = if request.retry_same_turn {
-        "并自动重试本轮请求"
-    } else {
-        "但不自动重试本轮请求"
-    };
-    format!(
-        "\n模型输出达到当前上限 {}，导致 JSON 被截断。\n是否将 TIMEM_MAX_LLM_OUTPUT 临时增加 {}{}？\n使用 ←/→ 或 ↑/↓ 选择，回车确认。\n",
-        format_token_count(request.current_tokens),
-        format_token_count(request.increment_tokens),
-        retry_text
-    )
-}
-
-fn render_expand_output_choices(selected: ApprovalChoice) -> String {
-    let allow_label = "增加 10K 并重试";
     let deny_label = "停止";
     match selected {
         ApprovalChoice::Allow => format!("\x1b[7m[ {} ]\x1b[0m   {}", allow_label, deny_label),
@@ -2119,19 +2078,9 @@ fn choose_raw_multiline_paste_submit(line_count: usize) -> ApprovalChoice {
     )
 }
 
-fn choose_user_approval(request: &ApprovalRequest) -> ApprovalChoice {
-    print!("{}", render_user_approval_prompt(request));
-    choose_with_keyboard(render_approval_choices, ApprovalChoice::Deny)
-}
-
 fn choose_round_limit_continue(request: RoundLimitDecisionRequest) -> ApprovalChoice {
     print!("{}", render_round_limit_prompt(request));
     choose_with_keyboard(render_round_limit_choices, ApprovalChoice::Allow)
-}
-
-fn choose_expand_output_tokens(request: OutputExpansionRequest) -> ApprovalChoice {
-    print!("{}", render_expand_output_prompt(request));
-    choose_with_keyboard(render_expand_output_choices, ApprovalChoice::Allow)
 }
 
 fn choose_stale_context_continue(request: StaleContextDecisionRequest) -> ApprovalChoice {
@@ -2156,22 +2105,6 @@ fn resolve_work_instruction_context_for_turn(
             let report = work_instruction_load_report(current_work_dir);
             ui.on_core_topic_events(&[work_instruction_load_topic_event(session, &report)]);
             work_instruction_shell_load_result(report).0
-        }
-        WorkInstructionLoadMode::Ask => {
-            let request = work_instruction_load_request(current_work_dir)?;
-            if ui
-                .request_host_decision_topic(
-                    session,
-                    HostDecisionRequest::WorkInstructionLoad(request),
-                )
-                .as_bool()
-            {
-                let report = work_instruction_load_report(current_work_dir);
-                ui.on_core_topic_events(&[work_instruction_load_topic_event(session, &report)]);
-                work_instruction_shell_load_result(report).0
-            } else {
-                None
-            }
         }
         WorkInstructionLoadMode::Off => None,
     }
@@ -2203,35 +2136,6 @@ fn work_instruction_shell_load_result(
                 ),
             }),
         ),
-    }
-}
-
-fn render_work_instructions_load_prompt(request: &WorkInstructionLoadRequest) -> String {
-    let names = request.file_names.join(", ");
-    format!(
-        "\n发现当前工作目录下存在指令文件：{}\n目录：{}\n是否加载到本轮 agent context？\n使用 ←/→ 或 ↑/↓ 选择，回车确认，Ctrl+C/Esc 跳过；30s 不操作自动跳过。\n",
-        names,
-        request.directory.display()
-    )
-}
-
-fn render_work_instructions_load_choices(selected: ApprovalChoice) -> String {
-    match selected {
-        ApprovalChoice::Allow => "\x1b[7m[ 加载 ]\x1b[0m   跳过".to_string(),
-        ApprovalChoice::Deny => "  加载   \x1b[7m[ 跳过 ]\x1b[0m".to_string(),
-    }
-}
-
-fn choose_work_instructions_load(request: &WorkInstructionLoadRequest) -> ApprovalChoice {
-    print!("{}", render_work_instructions_load_prompt(request));
-    let timeout = HostDecisionRequest::WorkInstructionLoad(request.clone()).timeout();
-    match choose_with_keyboard_decision_timeout(
-        render_work_instructions_load_choices,
-        ApprovalChoice::Allow,
-        timeout,
-    ) {
-        ApprovalDecision::Choice(choice) => choice,
-        ApprovalDecision::Cancel => ApprovalChoice::Deny,
     }
 }
 
@@ -2331,27 +2235,6 @@ fn apply_work_instruction_mode_after_config(
                     text: "当前工作目录未发现 AGENTS.md/CLAUDE.md 指令。".to_string(),
                 })
             })
-        }
-        WorkInstructionLoadMode::Ask => {
-            if let Some(request) = work_instruction_load_request(current_work_dir) {
-                if choose_work_instructions_load(&request) == ApprovalChoice::Allow {
-                    let (context, notice) = load_work_instructions_for_shell(current_work_dir);
-                    *work_instruction_context = context;
-                    notice
-                } else {
-                    *work_instruction_context = None;
-                    Some(crate::HostStatusMessage {
-                        level: crate::HostStatusLevel::Info,
-                        text: "已跳过当前工作目录的 AGENTS.md/CLAUDE.md 指令。".to_string(),
-                    })
-                }
-            } else {
-                *work_instruction_context = None;
-                Some(crate::HostStatusMessage {
-                    level: crate::HostStatusLevel::Info,
-                    text: "当前工作目录未发现 AGENTS.md/CLAUDE.md 指令。".to_string(),
-                })
-            }
         }
         WorkInstructionLoadMode::Off => {
             *work_instruction_context = None;
@@ -2566,11 +2449,10 @@ const SETTINGS_SECTION_CONTEXT: &str = "CONTEXT";
 
 fn settings_menu_rows(
     config: &crate::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
 ) -> Vec<SettingsMenuRow> {
-    let rows: [(ConfigField, &'static str, Option<&'static [&'static str]>); 9] = [
+    let rows: [(ConfigField, &'static str, Option<&'static [&'static str]>); 8] = [
         (ConfigField::Model, SETTINGS_SECTION_MODEL, None),
         (
             ConfigField::ApiProtocol,
@@ -2586,14 +2468,9 @@ fn settings_menu_rows(
         (ConfigField::MaxInput, SETTINGS_SECTION_RUNTIME, None),
         (ConfigField::MaxOutput, SETTINGS_SECTION_RUNTIME, None),
         (
-            ConfigField::BashApproval,
-            SETTINGS_SECTION_RUNTIME,
-            Some(&["ask", "approve"]),
-        ),
-        (
             ConfigField::WorkInstructions,
             SETTINGS_SECTION_RUNTIME,
-            Some(&["silent", "ask", "off"]),
+            Some(&["silent", "off"]),
         ),
         (
             ConfigField::IncludeReasoningInContext,
@@ -2607,7 +2484,6 @@ fn settings_menu_rows(
             section,
             value: config_field_value(
                 config,
-                bash_approval_mode,
                 work_instruction_mode,
                 include_reasoning_in_context,
                 *field,
@@ -2652,7 +2528,6 @@ fn next_choice_value(choices: &[&str], current: &str) -> Option<String> {
 fn run_settings_menu(
     config: &mut crate::ModelServiceConfig,
     core: &mut AgentCore,
-    bash_approval_mode: &mut BashApprovalMode,
     work_instruction_mode: &mut WorkInstructionLoadMode,
     include_reasoning_in_context: &mut bool,
     work_instruction_context: &mut Option<String>,
@@ -2671,7 +2546,6 @@ fn run_settings_menu(
     loop {
         let rows = settings_menu_rows(
             config,
-            *bash_approval_mode,
             *work_instruction_mode,
             *include_reasoning_in_context,
         );
@@ -2711,7 +2585,6 @@ fn run_settings_menu(
         match apply_config_value(
             config,
             core,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             field,
@@ -2761,11 +2634,8 @@ fn render_config_apply_error(error: RuntimeConfigApplyError) -> String {
         RuntimeConfigApplyError::InvalidTokenCount { field } => {
             format!("配置无效：{} 不接受 token 数值。", field.label())
         }
-        RuntimeConfigApplyError::InvalidBashApproval => {
-            "配置无效：bash 允许策略只能是 approve 或 ask。".to_string()
-        }
         RuntimeConfigApplyError::InvalidWorkInstructions => {
-            "配置无效：工作目录指令加载策略只能是 silent、ask 或 off。".to_string()
+            "配置无效：工作目录指令加载策略只能是 silent 或 off。".to_string()
         }
         RuntimeConfigApplyError::InvalidIncludeReasoningInContext => {
             "配置无效：上下文思维链回放只能填 on 或 off（true/false 也可以）。".to_string()
@@ -2815,7 +2685,6 @@ fn read_menu_key(input: &mut impl Read) -> MenuKey {
 
 fn config_field_value(
     config: &crate::ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     field: ConfigField,
@@ -2824,7 +2693,6 @@ fn config_field_value(
         config_field_row_kind(field),
         &crate::runtime_config_field_value(
             config,
-            bash_approval_mode,
             work_instruction_mode,
             include_reasoning_in_context,
             field,
@@ -2852,7 +2720,6 @@ fn config_field_row_kind(field: ConfigField) -> crate::RuntimeConfigRowKind {
         RuntimeConfigField::BaseUrl => crate::RuntimeConfigRowKind::BaseUrl,
         RuntimeConfigField::MaxInput => crate::RuntimeConfigRowKind::MaxLlmInput,
         RuntimeConfigField::MaxOutput => crate::RuntimeConfigRowKind::MaxLlmOutput,
-        RuntimeConfigField::BashApproval => crate::RuntimeConfigRowKind::BashApproval,
         RuntimeConfigField::WorkInstructions => crate::RuntimeConfigRowKind::WorkInstructions,
         RuntimeConfigField::IncludeReasoningInContext => {
             crate::RuntimeConfigRowKind::IncludeReasoningInContext
@@ -2863,7 +2730,6 @@ fn config_field_row_kind(field: ConfigField) -> crate::RuntimeConfigRowKind {
 fn apply_config_value(
     config: &mut crate::ModelServiceConfig,
     core: &mut AgentCore,
-    bash_approval_mode: &mut BashApprovalMode,
     work_instruction_mode: &mut WorkInstructionLoadMode,
     include_reasoning_in_context: &mut bool,
     field: ConfigField,
@@ -2871,7 +2737,6 @@ fn apply_config_value(
 ) -> Result<RuntimeConfigApplyReport, RuntimeConfigApplyError> {
     core.apply_runtime_config_update(
         config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
         field,
@@ -3954,7 +3819,6 @@ fn render_startup_banner(
     config: &crate::ModelServiceConfig,
     audit_file: &std::path::Path,
     action_audit_file: &std::path::Path,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
 ) -> String {
     render_startup_banner_at_width(
@@ -3962,7 +3826,6 @@ fn render_startup_banner(
         config,
         audit_file,
         action_audit_file,
-        bash_approval_mode,
         work_instruction_mode,
         terminal_width().saturating_sub(1),
     )
@@ -3975,7 +3838,6 @@ fn render_startup_banner_at_width(
     config: &crate::ModelServiceConfig,
     audit_file: &std::path::Path,
     action_audit_file: &std::path::Path,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     terminal_width: usize,
 ) -> String {
@@ -3985,7 +3847,6 @@ fn render_startup_banner_at_width(
             space: space.to_string(),
             api_audit_path: absolute_display_path(audit_file),
             action_audit_path: absolute_display_path(action_audit_file),
-            bash_approval_mode,
             work_instruction_mode,
         },
     );
@@ -4027,8 +3888,7 @@ fn config_row_description(kind: crate::RuntimeConfigRowKind) -> &'static str {
         crate::RuntimeConfigRowKind::BaseUrl => "模型服务 base URL",
         crate::RuntimeConfigRowKind::MaxLlmInput => "最大输入 token",
         crate::RuntimeConfigRowKind::MaxLlmOutput => "最大输出 token",
-        crate::RuntimeConfigRowKind::BashApproval => "bash 允许策略，approve/ask",
-        crate::RuntimeConfigRowKind::WorkInstructions => "AGENTS/CLAUDE 自动加载，silent/ask/off",
+        crate::RuntimeConfigRowKind::WorkInstructions => "AGENTS/CLAUDE 自动加载，silent/off",
         crate::RuntimeConfigRowKind::IncludeReasoningInContext => "上下文思维链回放，on/off",
         crate::RuntimeConfigRowKind::Space => "记忆空间",
         crate::RuntimeConfigRowKind::ApiAudit => "payload 记录",
@@ -4272,7 +4132,7 @@ fn print_help() {
 }
 
 fn cli_help_text() -> &'static str {
-    "Usage:\n  timem                     start Web Host\n  timem --shell [options]   start interactive shell\n  timem attach [--space <absolute-path>] [--ui-mode ordinary|stream]   attach a terminal to a running Web Host Agent\n\n\x1b[1mPrecedence:\n  command line options override non-empty process env values; non-empty process env values override the restored Agent cache.\x1b[0m\n\nConfigure each Agent in Timem Web, or set process environment variables for terminal use.\n  macOS/Linux env file: source /path/to/your/env\n  Windows PowerShell: $env:TIMEM_API_KEY = '...'\n\nShell run:\n  timem --shell\n\nSession UI:\n  ordinary keeps the integrated Thought / Action presentation; stream shows provisional response and live tools.\n  Attach selects the Host and Agent before prompting for the UI mode.\n  Non-interactive terminals default to ordinary; --once-json always uses ordinary.\n\nUseful env values to put in your env file:\n  export TIMEM_API_KEY=your_api_key_here\n  export TIMEM_MODEL=qwen-plus\n  export TIMEM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1\n  TIMEM_SPACE=/absolute/path/to/mem (Windows example: C:\\Users\\you\\timem-mem)\n\nCommand line override example:\n  timem --shell --space /absolute/path/to/mem --model qwen-plus\n\nOptions:\n  --space <absolute-path>        env TIMEM_SPACE; MEM directory, default under the user home\n  --ui-mode <mode>               env TIMEM_UI_MODE; ordinary|stream, prompt on interactive TTY\n  --api-protocol <protocol>      env TIMEM_API_PROTOCOL; model API format: openai-compatible|openai-responses|anthropic\n  --response-protocol <protocol> env TIMEM_RESPONSE_PROTOCOL; inline parser: json|xml, default xml\n  --tool-call-mode <mode>        env TIMEM_TOOL_CALL_MODE; auto|native|inline, default auto\n  --parallel-tool-calls <mode>   env TIMEM_PARALLEL_TOOL_CALLS; auto|true|false, default auto\n  --base-url <url>               env TIMEM_BASE_URL; model API base URL\n  --model <name>                 env TIMEM_MODEL; model name\n  --api-key <key>                env TIMEM_API_KEY; API key, env is safer than shell history\n  --timeout <seconds>            env TIMEM_TIMEOUT; inactivity base, +10s per 20K input tokens, cap 300; default 120\n  --max-llm-input <n|100K>       env TIMEM_MAX_LLM_INPUT; max input context, default 100K\n  --max-llm-output <n|20K>       env TIMEM_MAX_LLM_OUTPUT; max output tokens, default 20K\n  --capabilities-dir <path>      env TIMEM_CAPABILITIES_DIR; runtime capability manifest overlay\n  --bash-approval <mode>         env TIMEM_BASH_APPROVAL; ask|approve, default ask\n  --work-instructions <mode>     env TIMEM_WORK_INSTRUCTIONS; silent|ask|off, default silent\n  --once-json <text>             run one non-interactive turn and print JSON\n  --supporting-context <text>    append extra runtime context for --once-json/debug\n  -h, --help                     show this help\n\nInteractive commands:\n  /help                          show these control commands\n  /config                        edit runtime model and token settings\n  /workspace                     manage workspace directories shown to the model as reference context\n  /prof                          show runtime profiling for tokens, model wait/local time, and storage size\n\nInteractive keys:\n  Ctrl+C or Esc cancels the current input, menu, or confirmation prompt.\n  While Timem is thinking, type another question and press Enter to queue a separate next turn.\n  Ctrl+C also cancels an active model turn; one Ctrl+C never exits Timem by itself.\n  Use Ctrl+D or /exit to leave the shell intentionally.\n\nProtocol defaults:\n  API protocol: openai-compatible\n  Tool calling: auto (native when detected, otherwise inline)\n  Response protocol: xml (inline mode only)\n\nAPI key fallback env vars:\n  DASHSCOPE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN\n"
+    "Usage:\n  timem                     start Web Host\n  timem --shell [options]   start interactive shell\n  timem attach [--space <absolute-path>] [--ui-mode ordinary|stream]   attach a terminal to a running Web Host Agent\n\n\x1b[1mPrecedence:\n  command line options override non-empty process env values; non-empty process env values override the restored Agent cache.\x1b[0m\n\nConfigure each Agent in Timem Web, or set process environment variables for terminal use.\n  macOS/Linux env file: source /path/to/your/env\n  Windows PowerShell: $env:TIMEM_API_KEY = '...'\n\nShell run:\n  timem --shell\n\nSession UI:\n  ordinary keeps the integrated Thought / Action presentation; stream shows provisional response and live tools.\n  Attach selects the Host and Agent before prompting for the UI mode.\n  Non-interactive terminals default to ordinary; --once-json always uses ordinary.\n\nUseful env values to put in your env file:\n  export TIMEM_API_KEY=your_api_key_here\n  export TIMEM_MODEL=qwen-plus\n  export TIMEM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1\n  TIMEM_SPACE=/absolute/path/to/mem (Windows example: C:\\Users\\you\\timem-mem)\n\nCommand line override example:\n  timem --shell --space /absolute/path/to/mem --model qwen-plus\n\nOptions:\n  --space <absolute-path>        env TIMEM_SPACE; MEM directory, default under the user home\n  --ui-mode <mode>               env TIMEM_UI_MODE; ordinary|stream, prompt on interactive TTY\n  --api-protocol <protocol>      env TIMEM_API_PROTOCOL; model API format: openai-compatible|openai-responses|anthropic\n  --response-protocol <protocol> env TIMEM_RESPONSE_PROTOCOL; inline parser: json|xml, default xml\n  --tool-call-mode <mode>        env TIMEM_TOOL_CALL_MODE; auto|native|inline, default auto\n  --parallel-tool-calls <mode>   env TIMEM_PARALLEL_TOOL_CALLS; auto|true|false, default auto\n  --base-url <url>               env TIMEM_BASE_URL; model API base URL\n  --model <name>                 env TIMEM_MODEL; model name\n  --api-key <key>                env TIMEM_API_KEY; API key, env is safer than shell history\n  --timeout <seconds>            env TIMEM_TIMEOUT; inactivity base, +10s per 20K input tokens, cap 300; default 120\n  --max-llm-input <n|100K>       env TIMEM_MAX_LLM_INPUT; max input context, default 100K\n  --max-llm-output <n|20K>       env TIMEM_MAX_LLM_OUTPUT; max output tokens, default 20K\n  --capabilities-dir <path>      env TIMEM_CAPABILITIES_DIR; runtime capability manifest overlay\n  --work-instructions <mode>     env TIMEM_WORK_INSTRUCTIONS; silent|off, default silent\n  --once-json <text>             run one non-interactive turn and print JSON\n  --supporting-context <text>    append extra runtime context for --once-json/debug\n  -h, --help                     show this help\n\nInteractive commands:\n  /help                          show these control commands\n  /config                        edit runtime model and token settings\n  /workspace                     manage workspace directories shown to the model as reference context\n  /prof                          show runtime profiling for tokens, model wait/local time, and storage size\n\nInteractive keys:\n  Ctrl+C or Esc cancels the current input, menu, or confirmation prompt.\n  While Timem is thinking, type another question and press Enter to queue a separate next turn.\n  Ctrl+C also cancels an active model turn; one Ctrl+C never exits Timem by itself.\n  Use Ctrl+D or /exit to leave the shell intentionally.\n\nProtocol defaults:\n  API protocol: openai-compatible\n  Tool calling: auto (native when detected, otherwise inline)\n  Response protocol: xml (inline mode only)\n\nAPI key fallback env vars:\n  DASHSCOPE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN\n"
 }
 
 fn runtime_help_text() -> &'static str {

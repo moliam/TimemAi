@@ -41,7 +41,6 @@ fn run(core: &mut AgentCore, op: &str, text: &str) -> String {
     let mut runtime = NoopRuntime;
     match super::execute_action(core, &memo_action(op, text), &mut runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("unexpected approval"),
     }
 }
 

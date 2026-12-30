@@ -149,7 +149,6 @@ fn run(core: &mut AgentCore, input: serde_json::Value) -> String {
     };
     match execute_action(core, &action, &mut runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
     }
 }
 
@@ -296,7 +295,6 @@ fn mailbox_send_reports_the_runtime_assigned_id() {
     };
     let text = match execute_action(&mut core, &action, &mut runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
     };
     assert!(text.contains("Mail sent to mailbox mb-999"), "{text}");
     assert!(
@@ -338,7 +336,6 @@ fn mailbox_send_folds_a_fast_read_receipt_into_the_result() {
     };
     let text = match execute_action(&mut core, &action, &mut runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
     };
     assert!(
         text.contains(
@@ -392,7 +389,6 @@ fn run_recording(
     };
     match execute_action(core, &action, runtime) {
         ActionExecution::Completed(outcome) => outcome.text,
-        ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
     }
 }
 
@@ -656,7 +652,6 @@ fn mailbox_retired_action_names_are_rejected_at_the_public_entry() {
         };
         let text = match core.execute_action(action, &mut runtime) {
             ActionExecution::Completed(outcome) => outcome.text,
-            ActionExecution::NeedsApproval(_) => panic!("mailbox never needs approval"),
         };
         assert!(
             text.contains("invalid_input") && text.contains(&format!("does not accept \"{name}\"")),

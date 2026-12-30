@@ -1,6 +1,6 @@
 use crate::{
     default_api_protocol, is_default_base_url, is_default_model, work_instruction_mode_label,
-    BashApprovalMode, ModelServiceConfig, WorkInstructionLoadMode,
+    ModelServiceConfig, WorkInstructionLoadMode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +29,6 @@ pub enum RuntimeConfigRowKind {
     BaseUrl,
     MaxLlmInput,
     MaxLlmOutput,
-    BashApproval,
     WorkInstructions,
     IncludeReasoningInContext,
     Space,
@@ -50,7 +49,6 @@ pub struct RuntimeConfigReportInput {
     pub space: String,
     pub api_audit_path: String,
     pub action_audit_path: String,
-    pub bash_approval_mode: BashApprovalMode,
     pub work_instruction_mode: WorkInstructionLoadMode,
 }
 
@@ -100,12 +98,6 @@ pub fn runtime_config_report(
                 false,
             ),
             row(
-                RuntimeConfigRowKind::BashApproval,
-                "TIMEM_BASH_APPROVAL",
-                bash_approval_mode_label(input.bash_approval_mode).to_string(),
-                false,
-            ),
-            row(
                 RuntimeConfigRowKind::WorkInstructions,
                 "TIMEM_WORK_INSTRUCTIONS",
                 work_instruction_mode_label(input.work_instruction_mode).to_string(),
@@ -131,13 +123,6 @@ pub fn runtime_config_report(
                 false,
             ),
         ],
-    }
-}
-
-pub fn bash_approval_mode_label(mode: BashApprovalMode) -> &'static str {
-    match mode {
-        BashApprovalMode::Ask => "ask",
-        BashApprovalMode::Approve => "approve",
     }
 }
 

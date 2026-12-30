@@ -263,7 +263,6 @@ pub(crate) fn probe(
     let cancelled = runtime.should_cancel();
     let reply = reply.filter(|r| {
         !cancelled
-            && !r.always_allow
             && crate::resolve_topic_reply(&event, None, r).is_ok()
             && valid_reply(r.decision, &r.payload)
     });

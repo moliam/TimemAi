@@ -50,7 +50,6 @@ fn progress_action(key: &str, reply: &str) -> ParsedAction {
 fn text_of(execution: ActionExecution) -> String {
     match execution {
         ActionExecution::Completed(ActionOutcome { text, .. }) => text,
-        other => panic!("unexpected execution: {other:?}"),
     }
 }
 

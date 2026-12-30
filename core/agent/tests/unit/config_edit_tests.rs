@@ -31,20 +31,11 @@ fn token_count_parser_accepts_suffixes_and_rejects_invalid_values() {
 #[test]
 fn runtime_option_sources_follow_option_env_default_precedence() {
     let mut env = HashMap::new();
-    env.insert("TIMEM_BASH_APPROVAL".to_string(), " APPROVE ".to_string());
     env.insert(
         "TIMEM_CAPABILITIES_DIR".to_string(),
         "/env/capabilities".to_string(),
     );
 
-    assert_eq!(
-        bash_approval_mode_from_sources(Some("ask"), &env),
-        BashApprovalMode::Ask
-    );
-    assert_eq!(
-        bash_approval_mode_from_sources(None, &env),
-        BashApprovalMode::Approve
-    );
     assert_eq!(
         capabilities_dir_from_sources(Some("/cli/capabilities"), &env).as_deref(),
         Some(std::path::Path::new("/cli/capabilities"))
@@ -56,38 +47,18 @@ fn runtime_option_sources_follow_option_env_default_precedence() {
 }
 
 #[test]
-fn stale_bash_approval_aliases_fall_back_to_ask() {
-    assert_eq!(
-        bash_approval_mode_from_sources(None, &HashMap::new()),
-        BashApprovalMode::Approve
-    );
-    assert_eq!(
-        bash_approval_mode_from_sources(Some("never"), &HashMap::new()),
-        BashApprovalMode::Ask
-    );
-    let mut env = HashMap::new();
-    env.insert("TIMEM_BASH_APPROVAL".to_string(), "approval".to_string());
-    assert_eq!(
-        bash_approval_mode_from_sources(None, &env),
-        BashApprovalMode::Ask
-    );
-}
-
-#[test]
-fn applies_model_token_and_bash_updates() {
+fn applies_model_token_and_work_instruction_updates() {
     let mut config = test_config();
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     assert_eq!(
-        runtime_config_field_value(&config, bash, work, false, RuntimeConfigField::MaxInput),
+        runtime_config_field_value(&config, work, false, RuntimeConfigField::MaxInput),
         "100000"
     );
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::MaxOutput,
@@ -99,7 +70,6 @@ fn applies_model_token_and_bash_updates() {
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::MaxInput,
@@ -111,43 +81,24 @@ fn applies_model_token_and_bash_updates() {
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::WorkInstructions,
-            "ask",
+            "off",
         )
         .unwrap(),
-        RuntimeConfigEffect::WorkInstructionsChanged(WorkInstructionLoadMode::Ask)
-    );
-    assert_eq!(
-        apply_runtime_config_value(
-            &mut config,
-            &mut bash,
-            &mut work,
-            &mut include_reasoning,
-            RuntimeConfigField::BashApproval,
-            "approve",
-        )
-        .unwrap(),
-        RuntimeConfigEffect::BashApprovalChanged(BashApprovalMode::Approve)
+        RuntimeConfigEffect::WorkInstructionsChanged(WorkInstructionLoadMode::Off)
     );
 
     assert_eq!(config.max_llm_output_tokens, 20_000);
     assert_eq!(config.max_llm_input_tokens, 120_000);
-    assert_eq!(bash, BashApprovalMode::Approve);
-    assert_eq!(work, WorkInstructionLoadMode::Ask);
+    assert_eq!(work, WorkInstructionLoadMode::Off);
 }
 
 #[test]
 fn config_menu_report_is_ui_neutral_command_data() {
     let config = test_config();
-    let report = runtime_config_menu_report(
-        &config,
-        BashApprovalMode::Approve,
-        WorkInstructionLoadMode::Ask,
-        false,
-    );
+    let report = runtime_config_menu_report(&config, WorkInstructionLoadMode::Off, false);
     let debug = format!("{report:?}");
     for forbidden in ["\x1b[", "▶", "Add..."] {
         assert!(
@@ -159,11 +110,10 @@ fn config_menu_report_is_ui_neutral_command_data() {
     assert_eq!(report.items[0].field, RuntimeConfigField::Model);
     assert_eq!(report.items[0].key, "TIMEM_MODEL");
     assert_eq!(report.items[0].value, "qwen-plus");
-    assert!(report.items.iter().any(|item| {
-        item.field == RuntimeConfigField::BashApproval
-            && item.key == "TIMEM_BASH_APPROVAL"
-            && item.value == "approve"
-    }));
+    assert!(!report
+        .items
+        .iter()
+        .any(|item| item.key == "TIMEM_BASH_APPROVAL"));
     assert!(report.items.iter().any(|item| {
         item.field == RuntimeConfigField::MaxInput
             && item.key == "TIMEM_MAX_LLM_INPUT"
@@ -172,33 +122,25 @@ fn config_menu_report_is_ui_neutral_command_data() {
     assert!(report.items.iter().any(|item| {
         item.field == RuntimeConfigField::WorkInstructions
             && item.key == "TIMEM_WORK_INSTRUCTIONS"
-            && item.value == "ask"
+            && item.value == "off"
     }));
 }
 
 #[test]
 fn config_apply_report_is_ui_neutral_command_data() {
     let mut config = test_config();
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
     let effect = apply_runtime_config_value(
         &mut config,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         RuntimeConfigField::MaxInput,
         "120K",
     )
     .unwrap();
-    let report = runtime_config_apply_report(
-        &config,
-        bash,
-        work,
-        false,
-        RuntimeConfigField::MaxInput,
-        effect,
-    );
+    let report =
+        runtime_config_apply_report(&config, work, false, RuntimeConfigField::MaxInput, effect);
 
     assert_eq!(report.field, RuntimeConfigField::MaxInput);
     assert_eq!(report.key, "TIMEM_MAX_LLM_INPUT");
@@ -226,14 +168,12 @@ fn config_apply_report_is_ui_neutral_command_data() {
 #[test]
 fn config_apply_errors_are_structured_and_ui_neutral() {
     let mut config = test_config();
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::ApiProtocol,
@@ -244,7 +184,6 @@ fn config_apply_errors_are_structured_and_ui_neutral() {
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::MaxInput,
@@ -257,24 +196,12 @@ fn config_apply_errors_are_structured_and_ui_neutral() {
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::WorkInstructions,
             "maybe",
         ),
         Err(RuntimeConfigApplyError::InvalidWorkInstructions)
-    );
-    assert_eq!(
-        apply_runtime_config_value(
-            &mut config,
-            &mut bash,
-            &mut work,
-            &mut include_reasoning,
-            RuntimeConfigField::BashApproval,
-            "always",
-        ),
-        Err(RuntimeConfigApplyError::InvalidBashApproval)
     );
 
     let debug = format!(
@@ -284,7 +211,6 @@ fn config_apply_errors_are_structured_and_ui_neutral() {
             RuntimeConfigApplyError::InvalidTokenCount {
                 field: RuntimeConfigField::MaxOutput,
             },
-            RuntimeConfigApplyError::InvalidBashApproval,
             RuntimeConfigApplyError::InvalidWorkInstructions,
         ]
     );
@@ -299,13 +225,11 @@ fn config_apply_errors_are_structured_and_ui_neutral() {
 #[test]
 fn api_protocol_update_changes_only_a_default_base_url() {
     let mut config = test_config();
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     apply_runtime_config_value(
         &mut config,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         RuntimeConfigField::ApiProtocol,
@@ -317,7 +241,6 @@ fn api_protocol_update_changes_only_a_default_base_url() {
 
     apply_runtime_config_value(
         &mut config,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         RuntimeConfigField::BaseUrl,
@@ -327,7 +250,6 @@ fn api_protocol_update_changes_only_a_default_base_url() {
 
     apply_runtime_config_value(
         &mut config,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         RuntimeConfigField::ApiProtocol,
@@ -341,12 +263,10 @@ fn api_protocol_update_changes_only_a_default_base_url() {
 #[test]
 fn response_protocol_is_a_runtime_config_field() {
     let mut config = test_config();
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Off;
     let mut include_reasoning = false;
     let effect = apply_runtime_config_value(
         &mut config,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         RuntimeConfigField::ResponseProtocol,
@@ -364,7 +284,6 @@ fn response_protocol_is_a_runtime_config_field() {
 #[test]
 fn include_reasoning_field_parses_on_off_and_reports_labels() {
     let mut config = test_config();
-    let mut bash = BashApprovalMode::Approve;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
@@ -375,7 +294,6 @@ fn include_reasoning_field_parses_on_off_and_reports_labels() {
     assert_eq!(
         runtime_config_field_value(
             &config,
-            bash,
             work,
             include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -386,7 +304,6 @@ fn include_reasoning_field_parses_on_off_and_reports_labels() {
     for value in ["on", "true", "1", "enabled", " ON "] {
         let effect = apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -403,7 +320,6 @@ fn include_reasoning_field_parses_on_off_and_reports_labels() {
     for value in ["off", "false", "0", "disabled", " OFF "] {
         let effect = apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -420,7 +336,6 @@ fn include_reasoning_field_parses_on_off_and_reports_labels() {
     assert_eq!(
         apply_runtime_config_value(
             &mut config,
-            &mut bash,
             &mut work,
             &mut include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -432,7 +347,6 @@ fn include_reasoning_field_parses_on_off_and_reports_labels() {
     assert_eq!(
         runtime_config_field_value(
             &config,
-            bash,
             work,
             include_reasoning,
             RuntimeConfigField::IncludeReasoningInContext,
@@ -444,12 +358,7 @@ fn include_reasoning_field_parses_on_off_and_reports_labels() {
 #[test]
 fn config_menu_report_exposes_the_include_reasoning_option() {
     let config = test_config();
-    let report = runtime_config_menu_report(
-        &config,
-        BashApprovalMode::Approve,
-        WorkInstructionLoadMode::Silent,
-        true,
-    );
+    let report = runtime_config_menu_report(&config, WorkInstructionLoadMode::Silent, true);
     let item = report
         .items
         .iter()

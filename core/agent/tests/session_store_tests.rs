@@ -1172,6 +1172,81 @@ fn history_page_limit_counts_complete_turns_instead_of_records() {
 }
 
 #[test]
+fn legacy_approval_claim_is_scoped_to_a_mem_and_requires_an_exact_marker() {
+    use agent_core::session_store::is_explicit_legacy_ask;
+    let root = tmp_dir("legacy_approval_notice");
+    let shared = SessionStore::new(root.join("shared"));
+    for value in ["", "approve", "never", "ask me"] {
+        assert!(!shared
+            .claim_legacy_bash_approval_notice(is_explicit_legacy_ask(value))
+            .unwrap());
+    }
+    assert!(!shared.root().join(".legacy-bash-approval-retired").exists());
+    assert!(shared
+        .claim_legacy_bash_approval_notice(is_explicit_legacy_ask("  aSk\n"))
+        .unwrap());
+    assert!(!SessionStore::new(shared.root())
+        .claim_legacy_bash_approval_notice(true)
+        .unwrap());
+    let other = SessionStore::new(root.join("other"));
+    assert!(other.claim_legacy_bash_approval_notice(true).unwrap());
+    let marker = other.root().join(".legacy-bash-approval-retired");
+    fs::write(&marker, b"0\n").unwrap();
+    assert!(other.claim_legacy_bash_approval_notice(true).is_err());
+    assert_eq!(fs::read(marker).unwrap(), b"0\n");
+}
+
+#[test]
+fn legacy_approval_migration_preserves_unrelated_metadata_and_work_off() {
+    use agent_core::session_store::LEGACY_BASH_APPROVAL_ENV as BASH;
+    let root = tmp_dir("legacy_approval_migration");
+    let store = SessionStore::new(&root);
+    let mut row = new_stored_session(
+        "retiredfixture",
+        "Agent",
+        "/tmp/project",
+        profile(),
+        store.history_path_for_session("retiredfixture"),
+    );
+    row.env = BTreeMap::from([
+        (BASH.into(), "ASK".into()),
+        ("TIMEM_WORK_INSTRUCTIONS".into(), "ask".into()),
+        ("UNRELATED".into(), "kept".into()),
+    ]);
+    row.env_overrides = Some(BTreeMap::from([
+        (BASH.into(), "approve".into()),
+        ("TIMEM_WORK_INSTRUCTIONS".into(), "off".into()),
+    ]));
+    let modified_at = row.updated_at_ms;
+    store.upsert_session(&row).unwrap();
+    let path = store.metadata_path_for_session(&row.session_id);
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["future_field"] = serde_json::json!({ "values": [1, 2] });
+    fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(row.has_legacy_bash_ask());
+    store
+        .migrate_retired_startup_settings(&mut row, false)
+        .unwrap();
+    assert_eq!(row.env[BASH], "ASK");
+    assert_eq!(row.env["TIMEM_WORK_INSTRUCTIONS"], "silent");
+    assert_eq!(
+        row.env_overrides.as_ref().unwrap()["TIMEM_WORK_INSTRUCTIONS"],
+        "off"
+    );
+    assert!(!row.env_overrides.as_ref().unwrap().contains_key(BASH));
+    store
+        .migrate_retired_startup_settings(&mut row, true)
+        .unwrap();
+    assert!(!row.has_legacy_bash_ask());
+    assert!(!row.env.contains_key(BASH));
+    assert_eq!(row.env["UNRELATED"], "kept");
+    assert_eq!(row.updated_at_ms, modified_at);
+    let after: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(after["future_field"], raw["future_field"]);
+    assert_eq!(store.load_session(&row.session_id).unwrap(), Some(row));
+}
+
+#[test]
 fn stored_sessions_are_host_agnostic_and_sorted_by_recent_update() {
     let root = tmp_dir("stored_sessions");
     let store = SessionStore::new(&root);

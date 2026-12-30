@@ -10,19 +10,16 @@ use super::{
     random_spinner_tick, raw_multiline_paste_display, raw_multiline_paste_needs_confirmation,
     read_approval_key, read_approval_key_until, read_menu_key, read_paste_recovery_key,
     read_shell_mem_degraded_action, reedline_keyboard_protocol_enter_sequence,
-    reedline_keyboard_protocol_exit_sequence, render_approval_choices, render_config_apply_report,
-    render_direct_resume_choices, render_direct_resume_prompt, render_expand_output_choices,
-    render_expand_output_prompt, render_note_box_at_width, render_paste_recovery_choices,
-    render_paste_recovery_prompt, render_queued_user_line,
+    reedline_keyboard_protocol_exit_sequence, render_config_apply_report,
+    render_direct_resume_choices, render_direct_resume_prompt, render_note_box_at_width,
+    render_paste_recovery_choices, render_paste_recovery_prompt, render_queued_user_line,
     render_raw_multiline_paste_submit_choices, render_raw_multiline_paste_submit_prompt,
     render_round_limit_choices, render_round_limit_prompt, render_settings_menu,
     render_stale_context_choices, render_stale_context_prompt, render_startup_banner_at_width,
-    render_startup_status_block, render_submitted_user_line_rewrite, render_user_approval_prompt,
-    render_user_input_prompt, render_work_instructions_load_choices,
-    render_work_instructions_load_prompt, render_workspace_command_report,
-    render_workspace_delete_choices, render_workspace_menu, rendered_terminal_rows,
-    resolve_paste_markers, resolve_work_instruction_context_for_turn, runtime_help_text,
-    sanitize_user_input, settings_menu_rows, shell_mem_degraded_action_from_key,
+    render_startup_status_block, render_submitted_user_line_rewrite, render_user_input_prompt,
+    render_workspace_command_report, render_workspace_delete_choices, render_workspace_menu,
+    rendered_terminal_rows, resolve_paste_markers, resolve_work_instruction_context_for_turn,
+    runtime_help_text, sanitize_user_input, settings_menu_rows, shell_mem_degraded_action_from_key,
     shell_mem_degraded_details, shell_mem_degraded_status_line,
     shell_mem_degraded_status_line_passive, shell_mem_recovery_hint, shell_session_effective_env,
     shell_session_env_values, shell_session_profile, shell_session_work_dir, startup_control_hint,
@@ -65,12 +62,11 @@ use timem_in_process::agent_api::{
         ChatHistoryEventKind, ChatHistoryRecord, ChatHistoryRole, SessionStore, StoredSession,
         StoredSessionProfile, StoredSessionState,
     },
-    stale_context_prompt_needed, ActiveTurnProjection, AgentCore, ApprovalRequest,
-    BashApprovalMode, CoreProfile, FinishedTurnProjection, OutputExpansionRequest,
-    ResponseProtocolKind, RoundLimitDecisionRequest, StaleContextDecisionRequest, TurnActivity,
-    TurnInputAdmission, TurnProjection, TurnProjectionOutcome, TurnToken, WorkInstructionLoadMode,
-    WorkInstructionLoadReport, WorkInstructionLoadRequest, WorkInstructionLoadStatus,
-    WorkspaceChange, WorkspaceCommandOutcome, WorkspaceCommandReport,
+    stale_context_prompt_needed, ActiveTurnProjection, AgentCore, CoreProfile,
+    FinishedTurnProjection, ResponseProtocolKind, RoundLimitDecisionRequest,
+    StaleContextDecisionRequest, TurnActivity, TurnInputAdmission, TurnProjection,
+    TurnProjectionOutcome, TurnToken, WorkInstructionLoadMode, WorkInstructionLoadReport,
+    WorkInstructionLoadStatus, WorkspaceChange, WorkspaceCommandOutcome, WorkspaceCommandReport,
     DEFAULT_STALE_CONTEXT_IDLE as STALE_CONTEXT_IDLE,
     DEFAULT_STALE_CONTEXT_TOKEN_THRESHOLD as STALE_CONTEXT_TOKEN_THRESHOLD,
 };
@@ -581,16 +577,6 @@ fn cancelled_turn_message_does_not_look_like_model_failure() {
 }
 
 #[test]
-fn expand_output_prompt_is_keyboard_driven_and_mentions_retry() {
-    let prompt = render_expand_output_prompt(OutputExpansionRequest::new(10_000));
-    assert!(prompt.contains("10K"));
-    assert!(prompt.contains("TIMEM_MAX_LLM_OUTPUT"));
-    assert!(prompt.contains("自动重试"));
-    assert!(prompt.contains("←/→"));
-    assert!(render_expand_output_choices(ApprovalChoice::Allow).contains("\x1b[7m"));
-}
-
-#[test]
 fn stale_context_prompt_requires_three_hours_and_large_dynamic_context() {
     assert!(!stale_context_prompt_needed(
         STALE_CONTEXT_IDLE - Duration::from_secs(1),
@@ -740,13 +726,12 @@ fn config_menu_renders_effective_values_and_can_apply_updates() {
         },
         std::env::temp_dir().join(format!("timem_config_test_{}", epoch_millis())),
     );
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     // menuconfig-style menu: grouped rows, enumerated selects, highlighted row.
-    let rows = settings_menu_rows(&config, bash, work, include_reasoning);
-    assert_eq!(rows.len(), 9);
+    let rows = settings_menu_rows(&config, work, include_reasoning);
+    assert_eq!(rows.len(), 8);
     for section in ["MODEL", "RUNTIME", "CONTEXT"] {
         assert!(
             rows.iter().any(|row| row.section == section),
@@ -767,14 +752,13 @@ fn config_menu_renders_effective_values_and_can_apply_updates() {
     assert!(menu.contains("10K"));
     assert!(menu.contains("\x1b[7m"));
     assert_eq!(
-        config_field_value(&config, bash, work, false, ConfigField::MaxInput),
+        config_field_value(&config, work, false, ConfigField::MaxInput),
         "100K"
     );
 
     let output_report = apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::MaxOutput,
@@ -790,7 +774,6 @@ fn config_menu_renders_effective_values_and_can_apply_updates() {
     let input_report = apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::MaxInput,
@@ -802,27 +785,15 @@ fn config_menu_renders_effective_values_and_can_apply_updates() {
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::WorkInstructions,
         "off",
     )
     .unwrap();
-    apply_config_value(
-        &mut config,
-        &mut core,
-        &mut bash,
-        &mut work,
-        &mut include_reasoning,
-        ConfigField::BashApproval,
-        "approve",
-    )
-    .unwrap();
 
     assert_eq!(config.max_llm_output_tokens, 20_000);
     assert_eq!(config.max_llm_input_tokens, 120_000);
-    assert_eq!(bash, BashApprovalMode::Approve);
     assert_eq!(work, WorkInstructionLoadMode::Off);
 }
 
@@ -853,14 +824,12 @@ fn config_response_protocol_update_is_supported_by_terminal_host() {
             epoch_millis()
         )),
     );
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::ResponseProtocol,
@@ -899,14 +868,12 @@ fn config_protocol_update_keeps_endpoint_defaults_consistent() {
         },
         std::env::temp_dir().join(format!("timem_config_protocol_test_{}", epoch_millis())),
     );
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::ApiProtocol,
@@ -920,7 +887,6 @@ fn config_protocol_update_keeps_endpoint_defaults_consistent() {
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::BaseUrl,
@@ -930,7 +896,6 @@ fn config_protocol_update_keeps_endpoint_defaults_consistent() {
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::ApiProtocol,
@@ -968,14 +933,12 @@ fn config_protocol_update_preserves_explicit_endpoint() {
             epoch_millis()
         )),
     );
-    let mut bash = BashApprovalMode::Ask;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
 
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::ApiProtocol,
@@ -1032,7 +995,6 @@ fn startup_banner_lists_env_overrides_on_separate_lines() {
         &config,
         std::path::Path::new("/api_audit.json"),
         std::path::Path::new("/action_audit.json"),
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         200,
     );
@@ -1072,8 +1034,7 @@ fn startup_banner_lists_env_overrides_on_separate_lines() {
     assert!(banner.contains("TIMEM_MAX_LLM_OUTPUT"));
     assert!(!banner.contains("TIMEM_MAX_LLM_INPUT / TIMEM_MAX_LLM_OUTPUT"));
     assert!(banner.contains("100K"));
-    assert!(banner.contains("TIMEM_BASH_APPROVAL"));
-    assert!(banner.contains("approve"));
+    assert!(!banner.contains("TIMEM_BASH_APPROVAL"));
     assert!(banner.contains("local_audit"));
     assert!(banner.contains("api_audit.json"));
     assert!(banner.contains("payload 记录"));
@@ -1091,12 +1052,10 @@ fn startup_banner_lists_env_overrides_on_separate_lines() {
     let model_idx = banner.find("TIMEM_MODEL").unwrap();
     let protocol_idx = banner.find("TIMEM_API_PROTOCOL").unwrap();
     let runtime_idx = banner.find("TIMEM_MAX_LLM_INPUT").unwrap();
-    let bash_idx = banner.find("TIMEM_BASH_APPROVAL").unwrap();
     let space_idx = banner.find("TIMEM_SPACE").unwrap();
     assert!(model_idx < protocol_idx);
     assert!(protocol_idx < runtime_idx);
-    assert!(runtime_idx < bash_idx);
-    assert!(bash_idx < space_idx);
+    assert!(runtime_idx < space_idx);
 }
 
 #[test]
@@ -1174,7 +1133,6 @@ fn startup_banner_highlights_values_outside_protocol_defaults() {
         &default_config,
         std::path::Path::new(".test_mem/audit/api_audit.json"),
         std::path::Path::new(".test_mem/audit/action_audit.json"),
-        BashApprovalMode::Ask,
         WorkInstructionLoadMode::Silent,
         200,
     );
@@ -1200,7 +1158,6 @@ fn startup_banner_highlights_values_outside_protocol_defaults() {
         &override_config,
         std::path::Path::new(".test_mem/audit/api_audit.json"),
         std::path::Path::new(".test_mem/audit/action_audit.json"),
-        BashApprovalMode::Ask,
         WorkInstructionLoadMode::Silent,
         200,
     );
@@ -1239,7 +1196,6 @@ fn startup_banner_highlights_custom_model_and_base_url() {
         &config,
         std::path::Path::new(".test_mem/audit/api_audit.json"),
         std::path::Path::new(".test_mem/audit/action_audit.json"),
-        BashApprovalMode::Ask,
         WorkInstructionLoadMode::Silent,
         200,
     );
@@ -1277,8 +1233,6 @@ fn cli_help_lists_all_env_backed_options() {
         "TIMEM_MAX_LLM_INPUT",
         "--capabilities-dir",
         "TIMEM_CAPABILITIES_DIR",
-        "--bash-approval",
-        "TIMEM_BASH_APPROVAL",
         "--work-instructions",
         "TIMEM_WORK_INSTRUCTIONS",
         "Interactive commands:",
@@ -1383,7 +1337,6 @@ fn env_template_exports_values_for_plain_source() {
         "TIMEM_MAX_LLM_OUTPUT",
         "TIMEM_MAX_LLM_INPUT",
         "TIMEM_CAPABILITIES_DIR",
-        "TIMEM_BASH_APPROVAL",
         "TIMEM_WORK_INSTRUCTIONS",
         "DASHSCOPE_API_KEY",
         "OPENAI_API_KEY",
@@ -1474,12 +1427,7 @@ fn shell_and_session_env_keep_openai_thinking_stream_options() {
     );
     assert!(config.openai_compatible.stream);
 
-    let stored = shell_session_env_values(
-        &config,
-        BashApprovalMode::Ask,
-        WorkInstructionLoadMode::Silent,
-        false,
-    );
+    let stored = shell_session_env_values(&config, WorkInstructionLoadMode::Silent, false);
     assert_eq!(
         stored.get("TIMEM_ENABLE_THINKING").map(String::as_str),
         Some("true")
@@ -1492,92 +1440,6 @@ fn shell_and_session_env_keep_openai_thinking_stream_options() {
     assert_eq!(
         stored.get("TIMEM_OPENAI_CACHE_MODE").map(String::as_str),
         Some("ephemeral")
-    );
-}
-
-#[test]
-fn bash_approval_mode_accepts_only_current_documented_values() {
-    let options = timem_shell::CliOptions::default();
-    let empty = HashMap::new();
-    assert_eq!(
-        timem_shell::bash_approval_mode_from_sources(options.bash_approval.as_deref(), &empty),
-        BashApprovalMode::Approve
-    );
-
-    let mut approve_env = HashMap::new();
-    approve_env.insert("TIMEM_BASH_APPROVAL".to_string(), " APPROVE ".to_string());
-    assert_eq!(
-        timem_shell::bash_approval_mode_from_sources(
-            options.bash_approval.as_deref(),
-            &approve_env
-        ),
-        BashApprovalMode::Approve
-    );
-
-    let mut stale_env = HashMap::new();
-    stale_env.insert("TIMEM_BASH_APPROVAL".to_string(), "approval".to_string());
-    assert_eq!(
-        timem_shell::bash_approval_mode_from_sources(options.bash_approval.as_deref(), &stale_env),
-        BashApprovalMode::Ask
-    );
-
-    let stale_option = timem_shell::CliOptions {
-        bash_approval: Some("never".to_string()),
-        ..timem_shell::CliOptions::default()
-    };
-    assert_eq!(
-        timem_shell::bash_approval_mode_from_sources(stale_option.bash_approval.as_deref(), &empty),
-        BashApprovalMode::Ask
-    );
-}
-
-#[test]
-fn approval_prompt_shows_risk_command_and_keyboard_choices() {
-    let prompt = render_user_approval_prompt(&ApprovalRequest {
-        approval_id: "approval_test".to_string(),
-        action: "run_bash".to_string(),
-        command: "uname -s".to_string(),
-        reason: "run_bash_requires_user_approval".to_string(),
-        risk: "local_command_execution".to_string(),
-    });
-
-    assert!(prompt.contains("需要确认执行这个命令"));
-    assert!(prompt.contains("command: uname -s"));
-    assert!(prompt.contains("使用 ←/→ 或 ↑/↓ 选择"));
-    assert!(!prompt.contains("输入 yes"));
-    assert!(!prompt.contains("action: run_bash"));
-    assert!(!prompt.contains("risk: local_command_execution"));
-    assert!(!prompt.contains("read_back_command"));
-}
-
-#[test]
-fn approval_choices_highlight_current_selection() {
-    assert_eq!(
-        render_approval_choices(ApprovalChoice::Deny),
-        "  执行一次   \x1b[7m[ 取消 ]\x1b[0m"
-    );
-    assert_eq!(
-        render_approval_choices(ApprovalChoice::Allow),
-        "\x1b[7m[ 执行一次 ]\x1b[0m   取消"
-    );
-}
-
-#[test]
-fn work_instruction_prompt_and_choices_are_keyboard_driven() {
-    let prompt = render_work_instructions_load_prompt(&WorkInstructionLoadRequest {
-        directory: "/tmp/project".into(),
-        file_names: vec!["AGENTS.md".to_string(), "CLAUDE.md".to_string()],
-    });
-    assert!(prompt.contains("AGENTS.md, CLAUDE.md"));
-    assert!(prompt.contains("/tmp/project"));
-    assert!(prompt.contains("30s 不操作自动跳过"));
-    assert_eq!(
-        render_work_instructions_load_choices(ApprovalChoice::Allow),
-        "\x1b[7m[ 加载 ]\x1b[0m   跳过"
-    );
-    assert_eq!(
-        render_work_instructions_load_choices(ApprovalChoice::Deny),
-        "  加载   \x1b[7m[ 跳过 ]\x1b[0m"
     );
 }
 
@@ -1609,7 +1471,6 @@ fn work_instruction_shell_adapter_renders_core_report() {
 }
 
 struct WorkInstructionDecisionUi {
-    accept: bool,
     topics: Vec<String>,
     requests: usize,
 }
@@ -1620,83 +1481,19 @@ impl TurnUi for WorkInstructionDecisionUi {
             .extend(events.iter().map(|event| event.topic.name.clone()));
     }
 
-    fn request_host_decision(&mut self, request: HostDecisionRequest) -> HostDecision {
-        assert!(matches!(
-            request,
-            HostDecisionRequest::WorkInstructionLoad(_)
-        ));
+    fn request_host_decision(&mut self, _request: HostDecisionRequest) -> HostDecision {
         self.requests += 1;
-        if self.accept {
-            HostDecision::Accept
-        } else {
-            HostDecision::Decline
-        }
+        HostDecision::Decline
     }
 }
 
 #[test]
-fn work_instruction_context_for_turn_ask_uses_core_request_topic() {
-    let dir = std::env::temp_dir().join(format!("timem_work_instruction_turn_{}", epoch_millis()));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("AGENTS.md"),
-        "Run the focused tests before final answer.\n",
-    )
-    .unwrap();
-    let mut ui = WorkInstructionDecisionUi {
-        accept: true,
-        topics: Vec::new(),
-        requests: 0,
-    };
-
-    let context = resolve_work_instruction_context_for_turn(
-        WorkInstructionLoadMode::Ask,
-        &dir,
-        "session_test",
-        &mut ui,
-    )
-    .unwrap();
-
-    assert_eq!(ui.requests, 1);
-    assert_eq!(
-        ui.topics,
-        vec![
-            "core.work_instruction_load".to_string(),
-            "core.work_instruction_load".to_string()
-        ]
-    );
-    assert!(context.contains("Run the focused tests before final answer."));
-    assert!(context.contains("AGENTS.md"));
-
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn work_instruction_context_for_turn_respects_decline_silent_and_off_modes() {
+fn work_instruction_context_for_turn_respects_silent_and_off_modes() {
     let dir = std::env::temp_dir().join(format!("timem_work_instruction_modes_{}", epoch_millis()));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("CLAUDE.md"), "Prefer small commits.\n").unwrap();
 
-    let mut decline_ui = WorkInstructionDecisionUi {
-        accept: false,
-        topics: Vec::new(),
-        requests: 0,
-    };
-    let declined = resolve_work_instruction_context_for_turn(
-        WorkInstructionLoadMode::Ask,
-        &dir,
-        "session_test",
-        &mut decline_ui,
-    );
-    assert!(declined.is_none());
-    assert_eq!(decline_ui.requests, 1);
-    assert_eq!(
-        decline_ui.topics,
-        vec!["core.work_instruction_load".to_string()]
-    );
-
     let mut silent_ui = WorkInstructionDecisionUi {
-        accept: false,
         topics: Vec::new(),
         requests: 0,
     };
@@ -1715,7 +1512,6 @@ fn work_instruction_context_for_turn_respects_decline_silent_and_off_modes() {
     assert_eq!(silent_ui.requests, 0);
 
     let mut off_ui = WorkInstructionDecisionUi {
-        accept: true,
         topics: Vec::new(),
         requests: 0,
     };
@@ -2392,12 +2188,7 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
         updated_at_ms: 2,
         current_dir: workspace.display().to_string(),
         profile: shell_session_profile(&config),
-        env: shell_session_env_values(
-            &config,
-            BashApprovalMode::Approve,
-            WorkInstructionLoadMode::Silent,
-            false,
-        ),
+        env: shell_session_env_values(&config, WorkInstructionLoadMode::Silent, false),
         env_overrides: None,
         mcp_server_ids: Vec::new(),
         mcp_selection_customized: false,
@@ -2418,7 +2209,6 @@ fn shell_session_resume_uses_shared_store_and_notice_format() {
     let loaded = load_or_create_shell_session(
         &store,
         &config,
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         false,
         &workspace,
@@ -2508,7 +2298,6 @@ fn shell_start_recovers_valid_session_from_partially_corrupt_index() {
     let loaded = load_or_create_shell_session(
         &store,
         &config,
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         false,
         &workspace,
@@ -2569,12 +2358,7 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
             updated_at_ms: 2,
             current_dir: restored_dir.display().to_string(),
             profile: shell_session_profile(&config),
-            env: shell_session_env_values(
-                &config,
-                BashApprovalMode::Approve,
-                WorkInstructionLoadMode::Silent,
-                false,
-            ),
+            env: shell_session_env_values(&config, WorkInstructionLoadMode::Silent, false),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
             mcp_selection_customized: false,
@@ -2595,7 +2379,6 @@ fn shell_resume_uses_stored_session_cwd_for_core_prompt_context() {
     let loaded = load_or_create_shell_session(
         &store,
         &config,
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         false,
         &launch_dir,
@@ -2788,7 +2571,6 @@ fn shell_resume_selects_the_most_recent_valid_session() {
     let mut older = new_shell_session(
         &store,
         &config,
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         false,
         &workspace,
@@ -2810,7 +2592,6 @@ fn shell_resume_selects_the_most_recent_valid_session() {
     let restored = load_or_create_shell_session(
         &store,
         &config,
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         false,
         &workspace,
@@ -2844,23 +2625,21 @@ fn shell_runtime_config_changes_are_cached_before_another_turn_runs() {
         openai_compatible: timem_in_process::agent_api::OpenAiCompatibleOptions::default(),
         http_transport: Default::default(),
     };
-    let mut bash = BashApprovalMode::Approve;
     let mut work = WorkInstructionLoadMode::Silent;
     let mut include_reasoning = false;
     let mut core = AgentCore::new(STATIC_PROMPT, config.core_profile(), root.join("memory"));
-    let mut stored = new_shell_session(&store, &config, bash, work, false, &workspace);
+    let mut stored = new_shell_session(&store, &config, work, false, &workspace);
 
     apply_config_value(
         &mut config,
         &mut core,
-        &mut bash,
         &mut work,
         &mut include_reasoning,
         ConfigField::Model,
         "new-model",
     )
     .unwrap();
-    cache_shell_session_runtime(&mut stored, &config, bash, work, false, &workspace);
+    cache_shell_session_runtime(&mut stored, &config, work, false, &workspace);
     store.upsert_session(&stored).unwrap();
 
     let restored = store.load_session(&stored.session_id).unwrap().unwrap();
@@ -2915,12 +2694,7 @@ fn shell_can_resume_web_style_session_history() {
             updated_at_ms: 4,
             current_dir: workspace.display().to_string(),
             profile: shell_session_profile(&config),
-            env: shell_session_env_values(
-                &config,
-                BashApprovalMode::Approve,
-                WorkInstructionLoadMode::Silent,
-                false,
-            ),
+            env: shell_session_env_values(&config, WorkInstructionLoadMode::Silent, false),
             env_overrides: None,
             mcp_server_ids: Vec::new(),
             mcp_selection_customized: false,
@@ -2987,7 +2761,6 @@ fn shell_can_resume_web_style_session_history() {
     let loaded = load_or_create_shell_session(
         &store,
         &config,
-        BashApprovalMode::Approve,
         WorkInstructionLoadMode::Silent,
         false,
         &workspace,

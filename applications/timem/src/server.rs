@@ -54,8 +54,9 @@ use agent_core::chat_library::{
 use agent_core::diagram;
 use agent_core::mcp::{McpRuntime, McpServerConfig, McpServerReport, McpStore, McpTool};
 use agent_core::session_store::{
-    ChatCommandDeliveryState, ChatHistoryEventKind, ChatHistoryRecord, ChatHistoryRole,
-    SessionResumeNotice, SessionStore, StoredSession, StoredSessionProfile, StoredSessionState,
+    is_explicit_legacy_ask, ChatCommandDeliveryState, ChatHistoryEventKind, ChatHistoryRecord,
+    ChatHistoryRole, SessionResumeNotice, SessionStore, StoredSession, StoredSessionProfile,
+    StoredSessionState, LEGACY_BASH_APPROVAL_ENV, LEGACY_BASH_APPROVAL_NOTICE,
 };
 use agent_core::{
     apply_runtime_config_value, combine_additional_contexts,
@@ -63,16 +64,14 @@ use agent_core::{
     discover_work_instruction_candidates, is_model_rate_limited_error,
     load_workspace_dirs_from_path, model_service_config_from_sources_allow_missing_api_key,
     resolve_memory_dir, runtime_config_menu_report, validate_api_key,
-    work_instruction_load_report_selected, work_instruction_load_request_selected,
-    work_instruction_mode_from_sources, AgentCore, BashApprovalMode, CoreSessionWorkerWorkspace,
-    HostDecision, HostDecisionRequest, HttpModelClient, InterfacePreferences, ModelClient,
+    work_instruction_load_report_selected, work_instruction_mode_from_sources, AgentCore,
+    CoreSessionWorkerWorkspace, HostDecision, HttpModelClient, InterfacePreferences, ModelClient,
     ModelServiceConfig, ModelServiceConfigSource, ResponseProtocolKind, RuntimeDataLayout,
     SessionToolRepo, TeamMembership, TimerSpec, ToolDetail, ToolSummary, TopicReply,
     TurnProjection, WorkInstructionLoadMode, WorkInstructionLoadStatus, CORE_TOPIC_ACTION,
     CORE_TOPIC_CONTEXT_COMPRESS, CORE_TOPIC_MAILBOX, CORE_TOPIC_MODEL_ENDPOINT_FAILOVER,
     CORE_TOPIC_MODEL_REPAIR, CORE_TOPIC_MODEL_RESPONSE, CORE_TOPIC_RUNTIME_ROOT_REPAIR_HELP,
-    CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN, CORE_TOPIC_USER_APPROVAL_REQUEST,
-    CORE_TOPIC_WORK_INSTRUCTION_LOAD,
+    CORE_TOPIC_TIMER, CORE_TOPIC_TOOLGEN,
 };
 use agent_core::{
     capability::CapabilityRegistry, rolling_file_store::RollingCapacity, self_tool::SelfToolPaths,
@@ -239,7 +238,6 @@ const ENDPOINT_OWNED_ENV_KEYS: [&str; 11] = [
 /// Host replaces its value with a stable per-Session key so one conversation
 /// keeps the same upstream route across rounds and model upgrades.
 const SESSION_STICKY_HEADER: &str = "X-Sticky-Key";
-const WORK_INSTRUCTION_DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTANCE_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 const INSTANCE_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const INSTANCE_HEALTH_TIMEOUT: Duration = Duration::from_millis(250);
@@ -248,8 +246,20 @@ static NEXT_WEB_ID: AtomicU64 = AtomicU64::new(1);
 
 type SemanticEventDelivery = OrderedEventDelivery<WireEvent>;
 
+#[derive(Default)]
+struct StartupBashNotice {
+    memory_dir: String,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+type ScopedPreEnqueueHook = Box<dyn FnOnce(&str, &WebTurn) + Send>;
+
 #[derive(Clone)]
 struct AppState {
+    startup_bash_notice: Arc<StartupBashNotice>,
+    #[cfg(test)]
+    scoped_pre_enqueue: Arc<Mutex<Option<ScopedPreEnqueueHook>>>,
     token: String,
     listen_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
     session_restore_in_progress: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -959,7 +969,6 @@ fn worker_role_error_is_recoverable(error: &str) -> bool {
 #[derive(Debug, Clone)]
 struct RuntimeSettings {
     config: ModelServiceConfig,
-    bash_approval_mode: BashApprovalMode,
     work_instruction_mode: WorkInstructionLoadMode,
     include_reasoning_in_context: bool,
     max_rounds: u32,
@@ -1172,9 +1181,6 @@ struct WebSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     restored_context_prompt_tokens: Option<u32>,
     #[serde(skip)]
-    work_instruction_allowed: Option<bool>,
-    #[serde(skip)]
-    pending_work_instruction_turn: Option<PendingWorkInstructionTurn>,
     /// Host-authoritative per-file resident selection over discovered
     /// ecosystem instruction candidates. `None` keeps every discovered file,
     /// preserving the pre-selection loading behavior; an explicit selection
@@ -1265,7 +1271,6 @@ struct WebSessionRuntimeProfile {
     max_llm_output_tokens: u32,
     stream: bool,
     max_rounds: String,
-    bash_approval: String,
     work_instructions: String,
     include_reasoning_in_context: bool,
     /// True when the Agent pins its own choice: the system switch is only the
@@ -1660,21 +1665,6 @@ fn next_turn_timeline_seq(turn: &WebTurn) -> u64 {
         )
         .max()
         .map_or(0, |value| value.saturating_add(1))
-}
-
-#[derive(Debug, Clone)]
-struct PendingWorkInstructionTurn {
-    turn_id: String,
-    request_id: String,
-    text: String,
-    attachments: Vec<WebAttachment>,
-    command_id: Option<String>,
-    worker_roles: Vec<WorkerRole>,
-    direct_resume: bool,
-    external_key: Option<String>,
-    legacy_external: bool,
-    /// Preserves the runtime origin across the Host decision delay.
-    entry_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2240,6 +2230,8 @@ struct WebSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 struct ServerInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    startup_notices: Option<[&'static str; 1]>,
     version: String,
     protocol_version: u8,
     supports_skill_count: bool,
@@ -4133,6 +4125,15 @@ pub async fn run(
         }
     };
     align_owned_settings(&mut initial_mem, launch.debug)?;
+    let external_legacy_ask = launch
+        .legacy_bash_approval
+        .as_deref()
+        .is_some_and(is_explicit_legacy_ask)
+        || std::env::var(LEGACY_BASH_APPROVAL_ENV)
+            .is_ok_and(|value| is_explicit_legacy_ask(&value));
+    let startup_bash_notice_pending =
+        claim_web_startup_notice(&initial_mem.session_store, external_legacy_ask).unwrap_or(false);
+
     // Offer a one-shot root repair before the caps apply, so the web URL is
     // only served after the instance's caps are as enforced as the user
     // allowed. Unattended starts skip the prompt and keep degrading loudly.
@@ -4159,6 +4160,9 @@ pub async fn run(
             .iter()
             .any(endpoint_is_locally_usable))
     .then(|| initial_mem.layout.memory_dir());
+    let startup_memory_dir = absolute_path(initial_mem.layout.memory_dir())
+        .display()
+        .to_string();
     let mem = Arc::new(Mutex::new(initial_mem));
     let diagnostic_root = if launch.debug {
         Some(Arc::new(TemporaryDebugRoot::create()?))
@@ -4198,6 +4202,12 @@ pub async fn run(
         .map(|mem| mem.layout.memory_dir())
         .unwrap_or_default();
     let state = AppState {
+        startup_bash_notice: Arc::new(StartupBashNotice {
+            memory_dir: startup_memory_dir,
+            pending: std::sync::atomic::AtomicBool::new(startup_bash_notice_pending),
+        }),
+        #[cfg(test)]
+        scoped_pre_enqueue: Default::default(),
         token: token.clone().unwrap_or_default(),
         listen_port: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
         session_restore_in_progress: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -7697,13 +7707,6 @@ fn handle_command_with_external_access(
                     return Err("turn_cancel_target_mismatch".to_string());
                 }
             }
-            if cancel_pending_work_instruction_turn(
-                state,
-                &session_id,
-                target_command_id.as_deref(),
-            )? {
-                return Ok(None);
-            }
             // Host UI projection and Core execution are separate channels.
             // Record and publish the authoritative user-visible state first;
             // Core cancellation then proceeds without participating in rendering.
@@ -8041,9 +8044,8 @@ fn handle_command_with_external_access(
             if topic_name == agent_core::CORE_TOPIC_EXTERNAL_REPLY {
                 return Err("private_topic".into());
             }
-            let always_allow = decision == "always_allow";
             let decision = match decision.as_str() {
-                "accept" | "always_allow" => HostDecision::Accept,
+                "accept" => HostDecision::Accept,
                 "decline" => HostDecision::Decline,
                 _ => return Err("invalid_topic_reply_decision".to_string()),
             };
@@ -8051,7 +8053,7 @@ fn handle_command_with_external_access(
                 let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
                     return Err("endpoint_confirmation_missing_scope".into());
                 };
-                if always_allow || !is_primary_worker(state, &session_id, worker) {
+                if !is_primary_worker(state, &session_id, worker) {
                     return Err("invalid_endpoint_confirmation".into());
                 }
                 let pending = {
@@ -8093,7 +8095,7 @@ fn handle_command_with_external_access(
                 let Some((id, worker)) = request_id.as_deref().zip(worker_id.as_deref()) else {
                     return Err("diagram_reply_missing_scope".into());
                 };
-                if always_allow || !diagram::valid_reply(decision, &payload) {
+                if !diagram::valid_reply(decision, &payload) {
                     return Err("invalid_diagram_reply".into());
                 }
                 let pending = {
@@ -8127,31 +8129,12 @@ fn handle_command_with_external_access(
                 return Ok(None);
             }
             let approval_summary = decision_summary(&topic_name, decision, &payload);
-            if topic_name == CORE_TOPIC_WORK_INSTRUCTION_LOAD {
-                if resolve_work_instruction_decision(
-                    state,
-                    &session_id,
-                    request_id.as_deref(),
-                    decision,
-                )? {
-                    let turn =
-                        append_turn_user_entry(state, &session_id, "approval", approval_summary)?;
-                    let event = WireEvent::TurnUpdated { session_id, turn };
-                    publish_semantic(state, event.clone());
-                    return Ok(Some(event));
-                }
-                return Ok(None);
-            }
             if !session_has_active_turn(state, &session_id)? {
                 return Ok(None);
             }
-            let is_user_approval = topic_name == CORE_TOPIC_USER_APPROVAL_REQUEST;
             let mut reply = TopicReply::new(session_id.clone(), topic_name, decision, payload);
             if let Some(request_id) = request_id {
                 reply = reply.with_request_id(request_id);
-            }
-            if always_allow && is_user_approval {
-                reply = reply.with_always_allow();
             }
             relay_topic_reply_to_requesting_worker(
                 state,
@@ -8159,9 +8142,6 @@ fn handle_command_with_external_access(
                 worker_id.as_deref(),
                 reply,
             )?;
-            if always_allow && is_user_approval {
-                switch_session_bash_approval(state, &session_id, BashApprovalMode::Approve)?;
-            }
             return match append_turn_user_entry(state, &session_id, "approval", approval_summary) {
                 Ok(turn) => {
                     let event = WireEvent::TurnUpdated { session_id, turn };
@@ -9256,7 +9236,6 @@ fn session_has_live_work_for_mem_switch(session: &WebSession) -> bool {
             .iter()
             .any(|worker| worker.state == "working")
         || !session.pending_unconsumed_supplements.is_empty()
-        || session.pending_work_instruction_turn.is_some()
         || !session.message_queue.is_empty()
 }
 
@@ -9386,7 +9365,6 @@ fn interrupt_old_mem_sessions_after_worker_shutdown(
             session.cancelling_turn_id = None;
             session.pending_turn_id = None;
             session.pending_unconsumed_supplements.clear();
-            session.pending_work_instruction_turn = None;
         }
     }
     for live in live_sessions {
@@ -10974,8 +10952,6 @@ fn create_session_in_group(
                 pending_unconsumed_supplements: Vec::new(),
                 reported_session_working_worker_count: None,
                 restored_context_prompt_tokens: None,
-                work_instruction_allowed: None,
-                pending_work_instruction_turn: None,
                 work_instruction_selection: None,
                 work_instruction,
                 runtime,
@@ -11058,6 +11034,14 @@ fn finish_session_restore(state: &AppState) {
     if restored_sessions > 0 {
         external_access::prepare_recovery(state);
     }
+    publish_startup_restore_baseline(state);
+    let _ = schedule_selected_session_mcp_refreshes(state);
+    // The restore join has returned: the startup phase is over and the
+    // background threads may run.
+    spawn_startup_background_threads_after_restore(state.clone());
+}
+
+fn publish_startup_restore_baseline(state: &AppState) {
     state
         .session_restore_in_progress
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -11069,10 +11053,6 @@ fn finish_session_restore(state: &AppState) {
             event_cursor,
             event_replay_floor: event_cursor,
         });
-    let _ = schedule_selected_session_mcp_refreshes(state);
-    // The restore join has returned: the startup phase is over and the
-    // background threads may run.
-    spawn_startup_background_threads_after_restore(state.clone());
 }
 
 fn restore_stored_sessions(state: &AppState) -> Result<usize, String> {
@@ -11377,12 +11357,54 @@ fn migrate_legacy_session_ids(
     Ok(())
 }
 
+fn claim_web_startup_notice(store: &SessionStore, explicit_ask: bool) -> Result<bool, ()> {
+    match store.claim_legacy_bash_approval_notice(explicit_ask) {
+        Ok(claimed) => {
+            if claimed {
+                eprintln!("[{LEGACY_BASH_APPROVAL_NOTICE}] Local commands now run automatically; the legacy Bash approval setting is ignored.");
+            }
+            Ok(claimed)
+        }
+        Err(error) => {
+            eprintln!("[legacy_bash_approval_marker_error] {error}");
+            Err(())
+        }
+    }
+}
+
 fn restore_stored_sessions_with_runtime_restart_marker(
     state: &AppState,
     record_runtime_restart: bool,
 ) -> Result<usize, String> {
     let store = current_session_store(state)?;
     let mut stored_sessions = list_stored_sessions_resilient(&store)?;
+    if record_runtime_restart {
+        let cached_ask = stored_sessions
+            .iter()
+            .any(StoredSession::has_legacy_bash_ask);
+        let remove_bash_approval = match claim_web_startup_notice(&store, cached_ask) {
+            Ok(claimed) => {
+                if claimed {
+                    state
+                        .startup_bash_notice
+                        .pending
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                true
+            }
+            Err(()) => false,
+        };
+        for stored in &mut stored_sessions {
+            if let Err(error) = store.migrate_retired_startup_settings(stored, remove_bash_approval)
+            {
+                eprintln!(
+                    "[legacy_startup_settings_migration_error] session_id={:?} reason={error}",
+                    stored.session_id
+                );
+            }
+        }
+    }
+
     migrate_legacy_session_ids(state, &store, &mut stored_sessions)?;
     // One-time spool sweep, strictly after identity migration: a legacy
     // session's acquired address (mb-{compact}) looks identical to a compact
@@ -11854,14 +11876,19 @@ fn restore_stored_session(
             stored.session_id
         );
     }
-    let explicit_overrides = stored.env_overrides.clone().unwrap_or_default();
+    let mut explicit_overrides = stored.env_overrides.clone().unwrap_or_default();
+    normalize_legacy_session_env(&mut explicit_overrides);
     let stored_env = if stored.env.is_empty() {
         explicit_overrides.clone()
     } else {
         stored.env.clone()
     };
-    let forward_compatible_cache =
+    let mut forward_compatible_cache =
         forward_compatible_session_cache(&stored_env, &explicit_overrides);
+    // Runtime MEM switches must not erase the cold-start notice source.
+    if stored.has_legacy_bash_ask() {
+        forward_compatible_cache.insert(LEGACY_BASH_APPROVAL_ENV.into(), "ask".into());
+    }
     let cached_env = sanitize_restored_session_env(stored_env, &explicit_overrides);
     let mut settings = state.template.restored_session_settings(&cached_env)?;
     apply_session_sticky_key(&mut settings.config, &stored.session_id);
@@ -11876,7 +11903,7 @@ fn restore_stored_session(
         endpoint_max_input_tokens: stored.endpoint_max_input_tokens.clone(),
         settings,
         env: session_env,
-        env_overrides: stored.env_overrides.clone().unwrap_or_default(),
+        env_overrides: explicit_overrides,
         forward_compatible_cache,
     };
     let mut runtime = runtime;
@@ -12123,8 +12150,6 @@ fn restore_stored_session(
                 pending_unconsumed_supplements: Vec::new(),
                 reported_session_working_worker_count: None,
                 restored_context_prompt_tokens: None,
-                work_instruction_allowed: None,
-                pending_work_instruction_turn: None,
                 work_instruction_selection: stored
                     .work_instruction_selected_files
                     .as_ref()
@@ -19391,26 +19416,6 @@ fn submit_turn_with_kind_and_scope_with_mail_card(
         ensure_session_primary_worker(state, session_id)?;
     }
     apply_pending_session_mcp(state, session_id)?;
-    let request = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned")?;
-        let session = sessions
-            .get(session_id)
-            .ok_or_else(|| "session_not_found".to_string())?;
-        if session.runtime.settings.work_instruction_mode == WorkInstructionLoadMode::Ask
-            && session.work_instruction_allowed.is_none()
-        {
-            work_instruction_load_request_selected(
-                Path::new(&session.current_dir),
-                work_instruction_home().as_deref(),
-                session.work_instruction_selection.as_ref(),
-            )
-        } else {
-            None
-        }
-    };
     let turn = start_web_turn_with_native_attachments(
         state,
         session_id,
@@ -19436,76 +19441,16 @@ fn submit_turn_with_kind_and_scope_with_mail_card(
         // the matching entry when they receive the failure completion.
         if let Some(key) = external_key {
             agent_api::bind_turn(state, session_id, &turn.turn_id, key)?;
-        }
-        if let Some(request) = request {
-            let attachments = turn.user_entries[0].attachments.clone();
-            let event = HostDecisionRequest::WorkInstructionLoad(request).topic_event(session_id);
-            let request_id = event.payload["request_id"]
-                .as_str()
-                .ok_or_else(|| "work_instruction_request_id_missing".to_string())?
-                .to_string();
+            #[cfg(test)]
             {
-                let mut sessions = state
-                    .sessions
-                    .lock()
-                    .map_err(|_| "session_store_poisoned")?;
-                let session = sessions
-                    .get_mut(session_id)
-                    .ok_or_else(|| "session_not_found".to_string())?;
-                // Waiting for a Host decision is not evidence of Core execution.
-                session.pending_work_instruction_turn = Some(PendingWorkInstructionTurn {
-                    turn_id: turn.turn_id.clone(),
-                    request_id: request_id.clone(),
-                    text,
-                    attachments,
-                    command_id: command_id.map(str::to_string),
-                    worker_roles,
-                    external_key: external_key.map(str::to_owned),
-                    legacy_external,
-                    direct_resume: entry_kind == "resume_directly",
-                    entry_kind: entry_kind.to_string(),
-                });
-            }
-            let wire_payload = event.wire_payload();
-            let turn_ref =
-                append_active_turn_event(state, session_id, "core_topic", wire_payload.clone());
-            publish_semantic(
-                state,
-                WireEvent::CoreTopic {
-                    session_id: session_id.to_string(),
-                    turn_id: turn_ref.as_ref().map(|value| value.turn_id.clone()),
-                    timeline_seq: turn_ref.as_ref().map(|value| value.timeline_seq),
-                    created_at_ms: turn_ref.as_ref().map(|value| value.created_at_ms),
-                    turn_event_id: turn_ref.map(|value| value.event_id),
-                    event: wire_payload,
-                },
-            );
-            let timeout_state = state.clone();
-            let timeout_session = session_id.to_string();
-            tokio::spawn(async move {
-                sleep(WORK_INSTRUCTION_DECISION_TIMEOUT).await;
-                if resolve_work_instruction_decision(
-                    &timeout_state,
-                    &timeout_session,
-                    Some(&request_id),
-                    HostDecision::Decline,
-                )
-                .unwrap_or(false)
-                {
-                    if let Ok((context_id, worker_id)) =
-                        primary_worker_scope(&timeout_state, &timeout_session)
-                    {
-                        emit_worker_activity(
-                            &timeout_state,
-                            &timeout_session,
-                            &context_id,
-                            &worker_id,
-                            json!({ "kind": "work_instruction_request_timeout" }),
-                        );
-                    }
+                let hook = state.scoped_pre_enqueue.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook(key, &turn);
                 }
-            });
-            return Ok(());
+            }
+            if !agent_api::can_start(state, session_id, key) {
+                return Err("external_access_disabled".into());
+            }
         }
         let attachments = turn.user_entries[0].attachments.clone();
         state.runtime_log.record(
@@ -19647,13 +19592,6 @@ fn finish_failed_scoped_start(state: &AppState, session_id: &str, turn_id: &str)
         if session.cancelling_turn_id.as_deref() == Some(turn_id) {
             session.cancelling_turn_id = None;
         }
-        if session
-            .pending_work_instruction_turn
-            .as_ref()
-            .is_some_and(|p| p.turn_id == turn_id)
-        {
-            session.pending_work_instruction_turn = None;
-        }
         session.state = aggregate_web_session_state(&session.workers, "ready");
         agent_api::close_turn(state, session_id, Some(turn_id));
     }
@@ -19680,183 +19618,6 @@ fn finish_failed_scoped_start(state: &AppState, session_id: &str, turn_id: &str)
             created_at_ms: Some(finished_at_ms.max(0) as u128),
         },
     );
-}
-
-fn cancel_pending_work_instruction_turn(
-    state: &AppState,
-    session_id: &str,
-    target_command_id: Option<&str>,
-) -> Result<bool, String> {
-    // One Host clock reading for the whole terminal fact: the Turn's
-    // completion projection, the persisted `stats` record, and the wire
-    // `turn_finished` are all this single value.
-    let finished_at_ms = now_ms_i64();
-    let mut completion = pre_dispatch_completion("CancelledByUser");
-    completion["finished_at_ms"] = json!(finished_at_ms);
-    let turn_id = {
-        let mut sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned")?;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| "session_not_found".to_string())?;
-        let Some(pending) = session.pending_work_instruction_turn.as_ref() else {
-            return Ok(false);
-        };
-        if target_command_id.is_some() && pending.command_id.as_deref() != target_command_id {
-            return Err("turn_cancel_target_mismatch".to_string());
-        }
-        let turn_id = session
-            .pending_turn_id
-            .clone()
-            .ok_or_else(|| "pending_turn_missing".to_string())?;
-        let turn = session
-            .turns
-            .iter_mut()
-            .find(|turn| turn.turn_id == turn_id)
-            .ok_or_else(|| "pending_turn_not_found".to_string())?;
-        turn.state = "finished".to_string();
-        turn.completion = Some(completion.clone());
-        session.pending_work_instruction_turn = None;
-        session.pending_turn_id = None;
-        session.active_turn_id = None;
-        session.cancelling_turn_id = None;
-        session.state = aggregate_web_session_state(&session.workers, "ready");
-        agent_api::close_turn(state, session_id, Some(&turn_id));
-        turn_id
-    };
-    let mut extra = BTreeMap::new();
-    extra.insert("completion".to_string(), completion.clone());
-    append_history_record(
-        state,
-        session_id,
-        &ChatHistoryRecord::Event {
-            role: ChatHistoryRole::System,
-            turn_id: turn_id.clone(),
-            created_at_ms: finished_at_ms,
-            kind: ChatHistoryEventKind::Stats,
-            content: "Turn completed.".to_string(),
-            extra,
-        },
-    )?;
-    persist_web_session(state, session_id)?;
-    publish_core_semantic(
-        state,
-        session_id,
-        WireEvent::TurnFinished {
-            session_id: session_id.to_string(),
-            turn_id: Some(turn_id),
-            outcome: json!({ "text": "", "message_id": Value::Null, "completion": completion }),
-            created_at_ms: Some(finished_at_ms.max(0) as u128),
-        },
-    );
-    Ok(true)
-}
-
-fn resolve_work_instruction_decision(
-    state: &AppState,
-    session_id: &str,
-    request_id: Option<&str>,
-    decision: HostDecision,
-) -> Result<bool, String> {
-    let pending = {
-        let mut sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned")?;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| "session_not_found".to_string())?;
-        let Some(pending) = session.pending_work_instruction_turn.as_ref() else {
-            return Ok(false);
-        };
-        if request_id != Some(pending.request_id.as_str()) {
-            return Err("topic_reply_request_id_mismatch".to_string());
-        }
-        session.work_instruction_allowed = Some(decision.as_bool());
-        session.pending_work_instruction_turn.take()
-    };
-    let Some(pending) = pending else {
-        return Ok(false);
-    };
-    if decision.as_bool() {
-        if let Some(event) = work_instruction_notice_event(state, session_id) {
-            publish_semantic(state, event);
-        }
-    }
-    if let Some(key) = pending.external_key {
-        // Ask reserves the Web turn before the worker has accepted it. Every
-        // pre-dispatch failure must compensate exactly that reservation.
-        let enqueue = (|| {
-            if !agent_api::can_start(state, session_id, &key) {
-                return Err("external_access_disabled".into());
-            }
-            let worker = refresh_worker_residents(state, session_id)?;
-            let context = external_files_context(
-                &pending.attachments,
-                &session_prompt_boundaries(state, session_id)?,
-            );
-            let images = turn_image_parts_for(state, session_id, &pending.attachments)?;
-            let token = agent_api::revocation_token(state, session_id, &key)?;
-            let mut supplement =
-                agent_core::UserSupplement::runtime(pending.text, context).with_images(images);
-            supplement.external_request_id = Some(key.clone());
-            worker.run_external_request_turn_with_revocation_tokens_and_host_turn_id(
-                vec![(supplement, pending.command_id.clone())],
-                &[token],
-                Some(pending.turn_id.clone()),
-            )
-        })();
-        if let Err(error) = enqueue {
-            finish_failed_scoped_start(state, session_id, &pending.turn_id);
-            return Err(error);
-        }
-        return Ok(true);
-    }
-    let worker = refresh_worker_residents(state, session_id)?;
-    let additional_context = session_context_with_roles(
-        state,
-        session_id,
-        &pending.attachments,
-        &pending.worker_roles,
-    )?;
-    let host_turn_id = Some(pending.turn_id.clone());
-    if pending.legacy_external {
-        worker.run_system_turn_with_command_id_and_host_turn_id(
-            format!(
-                "{}\n{}",
-                agent_core::EXTERNAL_LEGACY_REQUEST_FRAME,
-                pending.text
-            ),
-            additional_context,
-            pending.command_id,
-            host_turn_id,
-        )?;
-    } else if pending.direct_resume {
-        worker.resume_turn_directly_with_command_id_and_host_turn_id(
-            additional_context,
-            pending.command_id,
-            host_turn_id,
-        )?;
-    } else if entry_kind_is_system_input(&pending.entry_kind) {
-        worker.run_system_turn_with_command_id_and_host_turn_id(
-            pending.text,
-            additional_context,
-            pending.command_id,
-            host_turn_id,
-        )?;
-    } else {
-        let images = turn_image_parts_for(state, session_id, &pending.attachments)?;
-        worker.run_turn_with_command_id_images_and_host_turn_id(
-            pending.text,
-            additional_context,
-            pending.command_id,
-            images,
-            host_turn_id,
-        )?;
-    }
-    Ok(true)
 }
 
 fn update_all_worker_context_compress_threshold_percent(
@@ -20248,43 +20009,6 @@ fn session_worker_handle(
         .ok_or_else(|| "session_worker_not_found".to_string())
 }
 
-fn switch_session_bash_approval(
-    state: &AppState,
-    session_id: &str,
-    mode: BashApprovalMode,
-) -> Result<(), String> {
-    // Update session runtime settings
-    {
-        let mut sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned")?;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| "session_not_found".to_string())?;
-        session.runtime.settings.bash_approval_mode = mode;
-        session.runtime.env.insert(
-            "TIMEM_BASH_APPROVAL".to_string(),
-            agent_core::bash_approval_mode_label(mode).to_string(),
-        );
-        session.runtime_profile.bash_approval =
-            agent_core::bash_approval_mode_label(mode).to_string();
-    }
-    // Notify all workers in the session
-    let worker_ids = session_worker_ids(state, session_id)?;
-    let manager = state
-        .manager
-        .lock()
-        .map_err(|_| "worker_manager_poisoned")?;
-    for worker_id in &worker_ids {
-        if let Some(handle) = manager.handle(worker_id) {
-            let _ = handle.update_bash_approval(mode);
-        }
-    }
-    drop(manager);
-    persist_web_session(state, session_id)
-}
-
 // Share the local authoring validation; do not check a default binding,
 // require a key for a keyless service, or make any request to the provider.
 fn endpoint_is_locally_usable(endpoint: &ModelEndpointConfig) -> bool {
@@ -20420,7 +20144,6 @@ fn normalize_model_endpoint_input(
         let field = runtime_config_field_from_key(key)?;
         apply_runtime_config_value(
             &mut settings.config,
-            &mut settings.bash_approval_mode,
             &mut settings.work_instruction_mode,
             &mut settings.include_reasoning_in_context,
             field,
@@ -20503,7 +20226,6 @@ fn testable_endpoint_validation_settings() -> RuntimeSettings {
             openai_compatible: agent_core::OpenAiCompatibleOptions::default(),
             http_transport: Default::default(),
         },
-        bash_approval_mode: BashApprovalMode::Ask,
         work_instruction_mode: WorkInstructionLoadMode::Silent,
         include_reasoning_in_context: false,
         max_rounds: 50,
@@ -22725,7 +22447,6 @@ fn update_session_runtime_setting(
     };
     let effect = apply_runtime_config_value(
         &mut settings.config,
-        &mut settings.bash_approval_mode,
         &mut settings.work_instruction_mode,
         &mut settings.include_reasoning_in_context,
         field,
@@ -22734,7 +22455,6 @@ fn update_session_runtime_setting(
     .map_err(|error| format!("invalid_session_runtime_config:{error:?}"))?;
     let report = agent_core::runtime_config_apply_report(
         &settings.config,
-        settings.bash_approval_mode,
         settings.work_instruction_mode,
         settings.include_reasoning_in_context,
         field,
@@ -22825,7 +22545,6 @@ fn propagate_runtime_config_to_sessions(
                 let settings = &mut session.runtime.settings;
                 let _ = agent_core::apply_runtime_config_value(
                     &mut settings.config,
-                    &mut settings.bash_approval_mode,
                     &mut settings.work_instruction_mode,
                     &mut settings.include_reasoning_in_context,
                     field,
@@ -24051,15 +23770,6 @@ fn work_instruction_home() -> Option<PathBuf> {
     agent_core::work_instruction_home_from_env()
 }
 
-/// Whether resident instructions are loaded for this session right now.
-fn work_instruction_mode_allows(mode: WorkInstructionLoadMode, allowed: Option<bool>) -> bool {
-    match mode {
-        WorkInstructionLoadMode::Silent => true,
-        WorkInstructionLoadMode::Ask => allowed == Some(true),
-        WorkInstructionLoadMode::Off => false,
-    }
-}
-
 /// Slots survive compaction by themselves. Refresh from disk here too:
 /// the active turn can span hours without another turn-start context. Copy the
 /// selection first; filesystem reads must not hold the Session registry lock.
@@ -24071,16 +23781,14 @@ fn refresh_resident_instructions_after_compaction(state: &AppState, session_id: 
         let Some(session) = sessions.get(session_id) else {
             return;
         };
-        work_instruction_mode_allows(
-            session.runtime.settings.work_instruction_mode,
-            session.work_instruction_allowed,
+        (session.runtime.settings.work_instruction_mode == WorkInstructionLoadMode::Silent).then(
+            || {
+                (
+                    session.current_dir.clone(),
+                    session.work_instruction_selection.clone(),
+                )
+            },
         )
-        .then(|| {
-            (
-                session.current_dir.clone(),
-                session.work_instruction_selection.clone(),
-            )
-        })
     };
     let instructions = selection.and_then(|(dir, selected)| {
         work_instruction_resident_context(Path::new(&dir), selected.as_ref())
@@ -24435,22 +24143,20 @@ fn session_context_with_roles(
             agent_core::os::local_shell_tool_name()
         ))
     };
-    // Silent mode (or an approved Ask) loads the resident instructions. A
+    // Silent mode loads the resident instructions. A
     // load failure is never silent: the marker reaches the model and tells
     // Core this is not a removal, so the last accepted block stays anchored
-    // until refreshed. Off / unapproved Ask are explicit removals.
-    let instructions = work_instruction_mode_allows(
-        session.runtime.settings.work_instruction_mode,
-        session.work_instruction_allowed,
-    )
-    .then(|| {
-        work_instruction_resident_context(
-            Path::new(&current_dir),
-            session.work_instruction_selection.as_ref(),
-        )
-    })
-    .flatten()
-    .map(|(_, context)| context);
+    // until refreshed. Off is an explicit removal.
+    let instructions = (session.runtime.settings.work_instruction_mode
+        == WorkInstructionLoadMode::Silent)
+        .then(|| {
+            work_instruction_resident_context(
+                Path::new(&current_dir),
+                session.work_instruction_selection.as_ref(),
+            )
+        })
+        .flatten()
+        .map(|(_, context)| context);
     let uploaded_files = uploaded_files_context(attachments, spec);
     let image_note = image_attachments_note(attachments);
     let worker_roles = worker_roles_context(worker_roles);
@@ -24907,16 +24613,14 @@ fn work_instruction_notice_event(state: &AppState, session_id: &str) -> Option<W
     let (current_dir, selection) = {
         let sessions = state.sessions.lock().ok()?;
         let session = sessions.get(session_id)?;
-        work_instruction_mode_allows(
-            session.runtime.settings.work_instruction_mode,
-            session.work_instruction_allowed,
-        )
-        .then(|| {
-            (
-                PathBuf::from(&session.current_dir),
-                session.work_instruction_selection.clone(),
-            )
-        })?
+        (session.runtime.settings.work_instruction_mode == WorkInstructionLoadMode::Silent).then(
+            || {
+                (
+                    PathBuf::from(&session.current_dir),
+                    session.work_instruction_selection.clone(),
+                )
+            },
+        )?
     };
     let report = work_instruction_load_report_selected(
         &current_dir,
@@ -27233,7 +26937,6 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
         .map(|settings| {
             runtime_config_menu_report(
                 &settings.config,
-                settings.bash_approval_mode,
                 settings.work_instruction_mode,
                 settings.include_reasoning_in_context,
             )
@@ -27296,6 +26999,7 @@ fn snapshot_for(state: &AppState, port: u16) -> WebSnapshot {
     WebSnapshot {
         choices: choice::snapshot(state),
         server: ServerInfo {
+            startup_notices: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             protocol_version: 1,
             supports_skill_count: true,
@@ -27414,14 +27118,12 @@ fn update_runtime_setting(
         .map_err(|_| "runtime_settings_poisoned")?;
     let RuntimeSettings {
         config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
         ..
     } = &mut *settings;
     let effect = apply_runtime_config_value(
         config,
-        bash_approval_mode,
         work_instruction_mode,
         include_reasoning_in_context,
         field,
@@ -27430,7 +27132,6 @@ fn update_runtime_setting(
     .map_err(|error| format!("invalid_runtime_config:{error:?}"))?;
     Ok(agent_core::runtime_config_apply_report(
         config,
-        *bash_approval_mode,
         *work_instruction_mode,
         *include_reasoning_in_context,
         field,
@@ -27446,7 +27147,6 @@ fn runtime_config_field_from_key(key: &str) -> Result<agent_core::RuntimeConfigF
         "TIMEM_BASE_URL" => agent_core::RuntimeConfigField::BaseUrl,
         "TIMEM_MAX_LLM_INPUT" => agent_core::RuntimeConfigField::MaxInput,
         "TIMEM_MAX_LLM_OUTPUT" => agent_core::RuntimeConfigField::MaxOutput,
-        "TIMEM_BASH_APPROVAL" => agent_core::RuntimeConfigField::BashApproval,
         "TIMEM_WORK_INSTRUCTIONS" => agent_core::RuntimeConfigField::WorkInstructions,
         "TIMEM_INCLUDE_REASONING_IN_CONTEXT" => {
             agent_core::RuntimeConfigField::IncludeReasoningInContext
@@ -27458,6 +27158,7 @@ fn runtime_config_field_from_key(key: &str) -> Result<agent_core::RuntimeConfigF
 impl WorkerTemplate {
     fn from_environment(launch: &WebLaunchOptions) -> Result<Self, String> {
         let mut env = std::env::vars().collect::<HashMap<_, _>>();
+        env.remove(LEGACY_BASH_APPROVAL_ENV);
         for key in RETIRED_SESSION_ENV_KEYS {
             env.remove(*key);
         }
@@ -27507,10 +27208,6 @@ impl WorkerTemplate {
                     response_protocol,
                     ..config
                 },
-                bash_approval_mode: agent_core::bash_approval_mode_from_sources(
-                    launch.bash_approval.as_deref(),
-                    &env,
-                ),
                 work_instruction_mode: work_instruction_mode_from_sources(
                     launch.work_instructions.as_deref(),
                     &env,
@@ -27568,11 +27265,7 @@ impl WorkerTemplate {
         core.set_context_compress_threshold_percent(
             mem.settings.context_compress_threshold_percent,
         )?;
-        core.configure_runtime_from_host(
-            &settings.config,
-            settings.bash_approval_mode,
-            settings.include_reasoning_in_context,
-        );
+        core.configure_runtime_from_host(&settings.config, settings.include_reasoning_in_context);
         core.set_max_rounds(settings.max_rounds);
         core.set_reminder_tips_config(self.reminder_tips_config.clone());
         core.configure_self_tool_runtime(
@@ -27688,7 +27381,6 @@ impl WorkerTemplate {
             "TIMEM_API_PROTOCOL",
             "TIMEM_MAX_LLM_INPUT",
             "TIMEM_MAX_LLM_OUTPUT",
-            "TIMEM_BASH_APPROVAL",
             "TIMEM_WORK_INSTRUCTIONS",
             "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
         ] {
@@ -27931,7 +27623,6 @@ const SESSION_ENV_KEYS: &[&str] = &[
     "TIMEM_MAX_LLM_INPUT",
     "TIMEM_MAX_LLM_OUTPUT",
     "TIMEM_MAX_ROUNDS",
-    "TIMEM_BASH_APPROVAL",
     "TIMEM_WORK_INSTRUCTIONS",
     "TIMEM_INCLUDE_REASONING_IN_CONTEXT",
     "TIMEM_MODEL_CATALOG_ID",
@@ -28003,10 +27694,20 @@ fn forward_compatible_session_cache(
         .collect()
 }
 
+fn normalize_legacy_session_env(env: &mut BTreeMap<String, String>) {
+    env.remove(LEGACY_BASH_APPROVAL_ENV);
+    if let Some(value) = env.get_mut("TIMEM_WORK_INSTRUCTIONS") {
+        if is_explicit_legacy_ask(value) {
+            *value = "silent".into();
+        }
+    }
+}
+
 fn sanitize_restored_session_env(
     mut env: BTreeMap<String, String>,
     explicit_overrides: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    normalize_legacy_session_env(&mut env);
     for key in RETIRED_SESSION_ENV_KEYS {
         env.remove(*key);
     }
@@ -28034,7 +27735,6 @@ fn apply_session_runtime_field(
 ) -> Result<(), String> {
     apply_runtime_config_value(
         &mut settings.config,
-        &mut settings.bash_approval_mode,
         &mut settings.work_instruction_mode,
         &mut settings.include_reasoning_in_context,
         field,
@@ -28078,8 +27778,6 @@ impl WebSessionRuntimeProfile {
             max_llm_output_tokens: settings.config.max_llm_output_tokens,
             stream: settings.config.openai_compatible.stream,
             max_rounds: round_budget_value(settings.max_rounds),
-            bash_approval: agent_core::bash_approval_mode_label(settings.bash_approval_mode)
-                .to_string(),
             work_instructions: agent_core::work_instruction_mode_label(
                 settings.work_instruction_mode,
             )
@@ -28121,10 +27819,6 @@ fn session_env_values(settings: &RuntimeSettings) -> BTreeMap<String, String> {
         (
             "TIMEM_MAX_ROUNDS".to_string(),
             round_budget_value(settings.max_rounds),
-        ),
-        (
-            "TIMEM_BASH_APPROVAL".to_string(),
-            agent_core::bash_approval_mode_label(settings.bash_approval_mode).to_string(),
         ),
         (
             "TIMEM_WORK_INSTRUCTIONS".to_string(),
@@ -28258,7 +27952,7 @@ struct WebLaunchOptions {
     timeout_secs: Option<u64>,
     max_llm_input_tokens: Option<u32>,
     max_llm_output_tokens: Option<u32>,
-    bash_approval: Option<String>,
+    legacy_bash_approval: Option<String>,
     work_instructions: Option<String>,
     include_reasoning_in_context: Option<String>,
     debug: bool,
@@ -28281,7 +27975,7 @@ impl Default for WebLaunchOptions {
             timeout_secs: None,
             max_llm_input_tokens: None,
             max_llm_output_tokens: None,
-            bash_approval: None,
+            legacy_bash_approval: None,
             work_instructions: None,
             include_reasoning_in_context: None,
             debug: false,
@@ -28360,7 +28054,7 @@ impl WebLaunchOptions {
                 "--api-key" => string(&mut options.api_key)?,
                 "--model" => string(&mut options.model)?,
                 "--base-url" => string(&mut options.base_url)?,
-                "--bash-approval" => string(&mut options.bash_approval)?,
+                "--bash-approval" => string(&mut options.legacy_bash_approval)?,
                 "--work-instructions" => string(&mut options.work_instructions)?,
                 "--include-reasoning-in-context" => {
                     string(&mut options.include_reasoning_in_context)?
@@ -28610,7 +28304,7 @@ pub(crate) fn print_version() {
 }
 
 pub(crate) fn print_help() {
-    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n       timem feishu --help        bundled Feishu gateway\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --bash-approval <mode>       ask|approve\n  --work-instructions <mode>   silent|ask|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
+    println!("Timem Web\n\nUsage: timem [options]\n       timem diagram --help       built-in diagram Skill CLI\n       timem feishu --help        bundled Feishu gateway\n\nOptions:\n  --port <n>                   web port in {PORT_START}..={PORT_END}; default MEM prefers {DEFAULT_MEM_PREFERRED_PORT}\n  --public                     bind to 0.0.0.0; remote access requires the token, loopback access needs none\n  --public-host <host>         advertised browser host; env TIMEM_PUBLIC_HOST; auto-detected when omitted\n  --no-open                    do not open the browser automatically\n  --agent-api                  expose /api/agent/v1 for external Agents (same access rules as the WebUI)\n  --space <absolute-path>      MEM directory; default under the user home\n  --api-protocol <protocol>    model API wire protocol\n  --response-protocol <name>   model response protocol\n  --model <name>               model\n  --api-key <key>              API key (environment is safer)\n  --base-url <url>             model API base URL\n  --timeout <seconds>          model inactivity base; grows with input, cap 300s\n  --max-llm-input <n>          input context limit\n  --max-llm-output <n>         output limit\n  --work-instructions <mode>   silent|off\n  --include-reasoning-in-context <mode>  replay model reasoning into the context: on|off (default on)\n  --debug                      keep up to 512 MiB of audit data for debugging\n  -V, --version                print version and exit\n  -h, --help                   print this help and exit\n");
     println!("Offline diagnostic: timem --codex-guide");
 }
 

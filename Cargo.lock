@@ -2440,6 +2440,7 @@ dependencies = [
  "timem_session",
  "timem_shell",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "two-face",
 ]
