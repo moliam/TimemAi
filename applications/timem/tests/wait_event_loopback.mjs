@@ -334,11 +334,15 @@ try {
   }
   const finished = turn => find(turn.start, e => e.type === 'turn_finished' && e.session_id === turn.session_id && e.turn_id === turn.id, 'Turn terminal');
   async function executeWait(turn, request, reply, nativeId, expected) {
-    const start = inbox.length;
-    reply();
-    const began = await find(start, e => e.type === 'core_topic' && e.session_id === turn.session_id && e.turn_id === turn.id &&
-      e.event.topic?.name === 'core.action' && e.event.payload?.action === 'wait_event' && e.event.payload.event === 'execution_start',
-    'execution_start wait_event');
+  const start = inbox.length;
+  reply();
+  // The start of THIS call is identified by the input the model asked for
+  // (known here), never by arrival order: the generic execution_start of a
+  // previously refused attempt may still be in flight on the WebSocket.
+  const isWaitStart = e => e.type === 'core_topic' && e.session_id === turn.session_id && e.turn_id === turn.id &&
+    e.event.topic?.name === 'core.action' && e.event.payload?.action === 'wait_event' && e.event.payload.event === 'execution_start';
+  const sameInput = e => !expected || (e.event.payload.input?.timeout_secs === expected.timeout && e.event.payload.input?.expect_event === expected.reason);
+  const began = await find(start, e => isWaitStart(e) && sameInput(e), 'execution_start wait_event');
     const callId = began.event.payload.action_id;
     assert.match(callId, /^[A-Za-z0-9_-]{1,80}$/);
     const known = waitIdsByLane.get(request.lane) ?? new Set();

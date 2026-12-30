@@ -402,21 +402,24 @@ example_json:",
         .split("example_json: |")
         .nth(1)
         .expect("example_json present");
-    assert!(example.contains("\"timeout_secs\":600"), "{example}");
     let example_input: serde_json::Value =
         serde_json::from_str(example.trim()).expect("example_json is valid JSON");
-    assert_eq!(example_input["wait_event"]["timeout_secs"], 600);
-    assert_eq!(
-        crate::validated_expect_event(example_input["wait_event"]["expect_event"].as_str())
-            .as_deref(),
-        Ok("Waiting for the reviewer's reply by mail")
-    );
-    // The model-facing description names the new argument and its rule.
-    assert!(
-        yaml.contains("expect_event") && yaml.contains("user's language"),
-        "description must explain expect_event"
-    );
-    assert!(!yaml.contains("reason"), "manifest must not mention reason");
+    let args = example_input["wait_event"].as_object().unwrap();
+    assert_eq!(args["timeout_secs"], 600);
+    assert!(args
+        .keys()
+        .all(|key| schema["properties"].get(key).is_some()));
+    crate::validated_expect_event(args["expect_event"].as_str())
+        .expect("the documented example must be an accepted user-facing wait");
+    // The closed schema above excludes a `reason` argument, not English prose.
+    for description in [
+        yaml.split("input_schema:").next().unwrap(),
+        schema["properties"]["expect_event"]["description"]
+            .as_str()
+            .unwrap(),
+    ] {
+        assert!(description.contains("user's language") && description.contains("nontechnical"));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
