@@ -311,6 +311,7 @@ It may contain:
   `src/mem_switch_confirm_dialog.tsx`: it renders the Host boundary and emits user intent only;
   Session inspection, pending state, command delivery, and failure handling remain in the parent
   composition.
+- The first authenticated hello may include `server.startup_notices` with `legacy_bash_approval_retired`. Show a localized dismissible status without taking focus, sending a reply or writing a client marker. The current document retains an unread notice across reconnects for that MEM. Host owns migration and delivery. No Bash approval setting or permanent permission action remains. Work instruction loading is `silent` or `off`; file selection is separate. Ordinary commands, long-running commands and output limits do not prompt here. Independent requests (including Agent settings, endpoint writes, round limits and stale contexts) still require explicit decisions.
 - MEM self-rescue (`src/mem_rescue.tsx`): the interface renders the Host's verdict and never
   judges files. A snapshot whose `server.mem_diagnostic` lists quarantined files — in the `ok`
   state too, since endpoint/MCP/role-library/single-record isolation happens there — mounts

@@ -108,7 +108,7 @@ function makePeer(socket, onJson) {
 async function startHost() {
   const commands = [];
   const peers = new Set();
-  let eventSeq = 0;
+  let eventSeq = 0, connections = 0, disconnect;
   const mime = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
@@ -134,12 +134,16 @@ async function startHost() {
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
     // The client requires contiguous event_seq after the hello cursor.
-    peer.send({ type: "hello", snapshot: makeSnapshot(), event_cursor: 0, event_replay_floor: 0 });
+    disconnect = () => socket.destroy();
+    const snapshot = makeSnapshot();
+    if (++connections === 1) snapshot.server.startup_notices = ["legacy_bash_approval_retired"];
+    snapshot.sessions[0].display_name = `Decision card ${connections}`;
+    peer.send({ type: "hello", snapshot, event_cursor: 0, event_replay_floor: 0 });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
-    commands,
+    commands, reconnect() { disconnect(); }, connections: () => connections,
     send(event) { const seq = ++eventSeq; for (const peer of peers) peer.send({ type: "semantic_event", event_seq: seq, event }); },
     close() { return new Promise((resolve) => server.close(resolve)); },
   };
@@ -244,13 +248,29 @@ async function main() {
     await waitFor(() => browser.evaluate(`!!document.querySelector('.turn-interaction.active .stream-continuous-process')`), "live stream renders for the working turn");
     assert((await browser.evaluate(cardState)).count === 0, "no decision card before a request arrives");
 
+    const notice = `document.querySelector('.startup-notice[role=status]')`;
+    await waitFor(() => browser.evaluate(`${notice}?.textContent.includes('Bash')`), "nonblocking startup notice");
+    for (const width of [320, 1280]) {
+      await browser.call("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+      assert(await browser.evaluate(`(() => {const el=${notice};return !el.closest('dialog') && el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().right<=innerWidth && !el.contains(document.activeElement)})()`), `notice fits without taking focus ${width}`);
+    }
+    for (const count of [2, 3]) {
+      if (count === 3) await browser.evaluate(`${notice}.querySelector('button').click()`);
+      host.reconnect();
+      await waitFor(() => host.connections() >= count, "reconnect hello");
+      await waitFor(() => browser.evaluate(`[...document.querySelectorAll('.session-name')].some(el => el.textContent === 'Decision card ${count}') && !!document.querySelector('.turn-interaction.active .stream-continuous-process')`), "ready after reconnect");
+      assert(await browser.evaluate(`document.querySelectorAll('.startup-notice').length === ${count === 2 ? 1 : 0}`), "reconnect preserves unread or dismissed state");
+    }
+    assert(!replies(host).length, "migration is not an approval");
+    console.log("PASS migration notice: no approval, mobile, unread and dismissed reconnect");
+
     // 1. A request for the working turn is visible without touching the work toggle.
-    host.send({ type: "core_topic", session_id: SESSION, turn_id: TURN, turn_event_id: "tev-1", event: { session_id: SESSION, worker_id: "worker-1", context_id: "context-1", topic: { name: "core.user.approval.request" }, state: { name: "waiting_user" }, payload: { request_id: REQUEST_ID, request: { message: "允许运行 cargo test 吗？" } } } });
+    host.send({ type: "core_topic", session_id: SESSION, turn_id: TURN, turn_event_id: "tev-1", event: { session_id: SESSION, worker_id: "worker-1", context_id: "context-1", topic: { name: "core.user.approval.request" }, state: { name: "waiting_user" }, payload: { request_id: REQUEST_ID, request: { message: "允许修改当前 Agent 的推理强度吗？" } } } });
     const shown = await waitFor(async () => { const state = await browser.evaluate(cardState); return state.visible && state; }, "decision card visible while the work panel is collapsed");
     assert(shown.count === 1, `exactly one card ${JSON.stringify(shown)}`);
     assert(shown.inDock, `the working turn's request is docked above the composer ${JSON.stringify(shown)}`);
     assert(shown.expanded === "false", `card must not depend on expanding the work panel ${JSON.stringify(shown)}`);
-    assert(shown.text.includes("允许运行 cargo test 吗？"), `card shows the request ${shown.text}`);
+    assert(shown.text.includes("允许修改当前 Agent 的推理强度吗？"), `card shows the request ${shown.text}`);
     assert(shown.busy === "false" && shown.enabled > 0, `card is actionable ${JSON.stringify(shown)}`);
 
     // 2. Allow locks the card and sends one reply; repeated clicks send nothing more.

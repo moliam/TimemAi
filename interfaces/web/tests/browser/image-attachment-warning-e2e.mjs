@@ -67,7 +67,7 @@ const profile = (endpointId, model) => ({
   model_endpoint_id: endpointId, model, api_protocol: "openai-responses",
   response_protocol: "xml", base_url: "https://open.bigmodel.cn/api/v1",
   timeout_secs: 120, max_llm_input_tokens: 100000, max_llm_output_tokens: 4096,
-  stream: true, max_rounds: "unlimited", bash_approval: "ask", api_key_configured: true,
+  stream: true, max_rounds: "unlimited", api_key_configured: true,
 });
 const attachment = (id, name, bytes) => ({ id, name, path: `/tmp/${name}`, bytes });
 

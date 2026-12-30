@@ -46,17 +46,19 @@ describe("session runtime settings", () => {
       max_llm_input_tokens: 64000,
       max_llm_output_tokens: 8000,
       max_rounds: "unlimited",
-      bash_approval: "ask",
-      work_instructions: "silent",
+      work_instructions: "off",
+      include_reasoning_in_context: false,
     }, [
       { key: "TIMEM_MODEL", value: "host-model" },
       { key: "TIMEM_BASE_URL", value: "https://host.example/v1" },
       { key: "TIMEM_MAX_ROUNDS", value: "50" },
+      { key: "TIMEM_WORK_INSTRUCTIONS", value: "silent" },
     ]);
     expect(options).toEqual([
       { key: "TIMEM_MODEL", value: "session-model" },
       { key: "TIMEM_BASE_URL", value: "https://session.example/v1" },
       { key: "TIMEM_MAX_ROUNDS", value: "unlimited" },
+      { key: "TIMEM_WORK_INSTRUCTIONS", value: "off" },
     ]);
   });
 });

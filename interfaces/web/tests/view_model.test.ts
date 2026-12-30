@@ -2978,7 +2978,6 @@ describe("web topic view model", () => {
       max_llm_input_tokens: 1_000_000,
       max_llm_output_tokens: 50_000,
       max_rounds: "50",
-      bash_approval: "ask",
       work_instructions: "silent",
       api_key_configured: true,
     };
@@ -4560,28 +4559,9 @@ describe("web topic view model", () => {
     expect(requestDecision(topic("core.request", {}, "running"))).toBeNull();
   });
 
-  it("explains elapsed time and timeout for a long-running command decision", () => {
-    const decision = requestDecision(
-      topic(
-        "core.user.long_running_command.request",
-        {
-          kind: "long_running_command_continue",
-          request: {
-            command:
-              "scripts/ci.sh 2>&1 | tee /tmp/ci_output.log; echo EXIT_CODE=$?",
-            elapsed_ms: 60_250,
-            timeout_ms: 600_000,
-          },
-        },
-        "waiting_user",
-      ),
-    );
-
-    expect(decision).toMatchObject({
-      title: "Long-running command",
-      detail:
-        "The command has been running for 1m00s; timeout is 10m00s.\nCommand: scripts/ci.sh 2>&1 | tee /tmp/ci_output.log; echo EXIT_CODE=$?",
-    });
+  it.each(["core.user.round_limit.request", "core.user.stale_context.request"])("preserves %s decisions", name => {
+    const decision = requestDecision(topic(name, { request_id: "limit", request: { message: "Continue?" } }, "waiting_user"));
+    expect(decision).toMatchObject({ title: "Decision required", detail: "Continue?" });
   });
 
   it("queues concurrent decisions by session and request id without cross-session replacement", () => {
@@ -4671,23 +4651,6 @@ describe("web topic view model", () => {
     expect(
       clearDecisionsForWorker([primary, child], "session_1", "worker_primary"),
     ).toEqual([child]);
-  });
-
-  it("renders a work-instruction decision using its shared structured fields", () => {
-    const decision = requestDecision(
-      topic(
-        "core.work_instruction_load",
-        {
-          request_id: "work_1",
-          request: {
-            directory: "/workspace",
-            file_names: ["AGENTS.md", "CLAUDE.md"],
-          },
-        },
-        "waiting_user_with_timeout",
-      ),
-    );
-    expect(decision?.detail).toBe("Load AGENTS.md, CLAUDE.md from /workspace?");
   });
 
   it("upserts newly created sessions without duplicating lifecycle replays", () => {

@@ -3723,6 +3723,11 @@ button.session-group-toggle:focus-visible { outline: 2px solid var(--management-
 .runtime-banner-retry:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 @media (max-width: 720px) { .runtime-banner-actions { margin-inline-start: 0; width: 100%; } }
 
+.startup-notice { display: flex; flex: none; align-items: center; gap: 9px; margin: 8px clamp(12px, 3vw, 26px) 0; padding: 6px 8px 6px 12px; border-radius: 8px; background: color-mix(in srgb, var(--management-accent) 10%, var(--management-card)); color: var(--management-text); font-size: 13px; line-height: 1.5; }
+.startup-notice > svg { flex: none; color: var(--management-accent); }
+.startup-notice span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.startup-notice .icon-button { flex: none; color: inherit; }
+
 /* MEM quarantine banner: a status surface below the runtime banner, never a
    modal — the interface stays fully usable. Palette = the existing danger
    variables (data could not be read), 12px like the banner above it. */

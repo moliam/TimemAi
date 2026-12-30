@@ -940,7 +940,7 @@ async function main() {
   });
   await new Promise(resolve => model.listen(0,"127.0.0.1",resolve));
   const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root,"../../target/debug/timem");
-  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",port,...(remote ? ["--public", "--public-host", "192.0.2.20"] : []),...(diagramFixture || selfFixture ? ["--bash-approval","approve"] : [])], {
+  const startHost = () => spawn(hostBinary, ["--no-open","--space",mem,"--port",port,...(remote ? ["--public", "--public-host", "192.0.2.20"] : [])], {
     ...(remote || diagramFixture || selfFixture ? {cwd:mem} : {}),
     env:{PATH:process.env.PATH,HOME:mem,USERPROFILE:mem,...(readerFixture ? {TIMEM_WORK_INSTRUCTION_HOME:join(mem,"home")} : {}),TIMEM_API_KEY:"dummy",TIMEM_API_PROTOCOL:responses ? "openai-responses" : "openai-compatible",TIMEM_RESPONSE_PROTOCOL:protocol === "native" ? "xml" : protocol,TIMEM_TOOL_CALL_MODE:protocol === "native" ? "native" : "inline",TIMEM_UPGRADE_BASE_URL:`http://127.0.0.1:${model.address().port}`,TIMEM_BASE_URL:`http://127.0.0.1:${model.address().port}/v1`,TIMEM_MODEL:"preview-test",TIMEM_WORK_INSTRUCTIONS:"off"}, stdio:["ignore","pipe","pipe"]
   });

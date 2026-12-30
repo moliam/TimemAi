@@ -316,8 +316,7 @@ export type Session = {
     max_llm_output_tokens: number;
     stream: boolean;
     max_rounds: string;
-    bash_approval: string;
-    work_instructions: string;
+    work_instructions: "silent" | "off";
     include_reasoning_in_context: boolean;
     /** True when the Agent pins its own choice; absent/false means it follows
      * the system switch. */
@@ -949,6 +948,7 @@ export type Snapshot = {
       system_mem_cap_enabled: boolean;
       resource_caps: ResourceCapsProjection;
     };
+    startup_notices?: string[];
     runtime_options: Array<{
       key: string;
       value: string;
@@ -1760,7 +1760,7 @@ export type ClientCommand =
       worker_id?: string;
       topic_name: string;
       request_id?: string;
-      decision: "accept" | "decline" | "always_allow";
+      decision: "accept" | "decline";
       payload?: Record<string, unknown>;
     };
 

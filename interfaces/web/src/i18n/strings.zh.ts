@@ -535,6 +535,7 @@ export const zh = {
     endpointMissing: "接入点已删除，请重新选择",
   },
   runtime: {
+    commandApprovalRetired: "已取消 Bash 命令逐次审批。普通命令现在自动执行，修改 Agent 设置等操作仍需确认。",
     statusConnecting: "正在连接运行时…",
     statusReconnecting: "连接中断，正在重连…",
     statusUnavailable: "运行时不可用，请重启 Timem。",

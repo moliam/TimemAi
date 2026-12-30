@@ -538,6 +538,7 @@ export const en: Strings = {
     endpointMissing: "Endpoint removed. Choose another option.",
   },
   runtime: {
+    commandApprovalRetired: "Per-command Bash approval has been removed. Ordinary commands now run automatically. Actions such as changing Agent settings still require confirmation.",
     statusConnecting: "Connecting to runtime…",
     statusReconnecting: "Connection lost. Reconnecting…",
     statusUnavailable: "Runtime unavailable. Restart timem.",

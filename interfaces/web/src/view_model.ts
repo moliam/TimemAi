@@ -3568,54 +3568,18 @@ export function requestDecision(
     payload.request && typeof payload.request === "object"
       ? (payload.request as Record<string, unknown>)
       : {};
-  const isLongRunningCommand =
-    event.topic.name === "core.user.long_running_command.request";
-  const workInstructionFiles = Array.isArray(request.file_names)
-    ? request.file_names.filter(
-        (name): name is string => typeof name === "string",
-      )
-    : [];
   const detail =
-    isLongRunningCommand && typeof request.command === "string"
-      ? formatLongRunningCommandDecision(request)
-      : typeof request.command === "string"
-        ? request.command
-        : workInstructionFiles.length > 0
-          ? `Load ${workInstructionFiles.join(", ")} from ${typeof request.directory === "string" ? request.directory : "this workspace"}?`
-          : typeof request.message === "string"
-            ? request.message
-            : typeof payload.kind === "string"
-              ? payload.kind
-              : "Timem needs your decision before it can continue.";
+    typeof request.message === "string" ? request.message :
+    typeof request.command === "string" ? request.command :
+    typeof payload.kind === "string" ? payload.kind :
+    "Timem needs your decision before it can continue.";
   return {
     event,
     turnId: turnId ?? undefined,
-    title: isLongRunningCommand ? "Long-running command" : event.topic.name === ENDPOINT_DECISION_REQUEST
+    title: event.topic.name === ENDPOINT_DECISION_REQUEST
       ? t("endpoints.confirmWrite") : "Decision required",
     detail,
   };
-}
-
-function formatLongRunningCommandDecision(
-  request: Record<string, unknown>,
-): string {
-  const elapsed =
-    typeof request.elapsed_ms === "number" &&
-    Number.isFinite(request.elapsed_ms)
-      ? formatDecisionDuration(request.elapsed_ms)
-      : "an extended period";
-  const timeout =
-    typeof request.timeout_ms === "number" &&
-    Number.isFinite(request.timeout_ms)
-      ? `; timeout is ${formatDecisionDuration(request.timeout_ms)}`
-      : "";
-  return `The command has been running for ${elapsed}${timeout}.\nCommand: ${request.command}`;
-}
-
-function formatDecisionDuration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 // 按需拉取的 turns（Host 发送时刻的快照）到达时，流式输出可能已通过

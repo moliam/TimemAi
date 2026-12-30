@@ -1198,6 +1198,8 @@ function TimemApp() {
   // attachment id (the Host's attachment list stays the only authority).
   const previewDraftRef = useRef<{ generation: number; pending: Map<string, File> | null }>({ generation: 0, pending: null });
   const [pendingMemSwitch, setPendingMemSwitch] = useState(false);
+  // The migration hello is one-shot. Ordinary snapshots must not clear an unread notice.
+  const [startupNoticeSpace, setStartupNoticeSpace] = useState<string>();
   // MEM self-rescue: the banner is dismissed for this run only; a reload or a
   // snapshot that still lists quarantined files shows it again.
   const [memDiagnosticHidden, setMemDiagnosticHidden] = useState(false);
@@ -2434,6 +2436,9 @@ function TimemApp() {
       ]),
     );
     setServer(snapshot.server);
+    if (snapshot.server.startup_notices?.includes("legacy_bash_approval_retired")) {
+      setStartupNoticeSpace(snapshot.server.mem.space_dir);
+    }
     applyBetaDebugDefault(snapshot.server.debug_mode);
     performanceTraceRef.current.setEnabled(snapshot.server.performance_trace);
     const authoritativeRoleLibrary = snapshot.role_library ?? {
@@ -5032,7 +5037,7 @@ function TimemApp() {
   const replyToDecision = useCallback(
     (
       decision: Decision,
-      decisionValue: "accept" | "decline" | "always_allow",
+      decisionValue: "accept" | "decline",
       review?: DiagramReply,
     ) => {
       if (runtimeLocked) return;
@@ -6789,6 +6794,14 @@ function TimemApp() {
           )}
           {runtimeBanner && (
             <RuntimeBanner banner={runtimeBanner} onRetry={() => reconnectNowRef.current?.()} />
+          )}
+          {startupNoticeSpace && startupNoticeSpace === server?.mem.space_dir && (
+            <div className="startup-notice" role="status">
+              <Info size={16} aria-hidden="true" />
+              <span>{t("runtime.commandApprovalRetired")}</span>
+              <button className="icon-button" type="button" aria-label={t("common.close")}
+                onClick={() => setStartupNoticeSpace(undefined)}><X size={16} /></button>
+            </div>
           )}
           {showMemDiagnosticBanner && server && (
             <MemDiagnosticBanner
@@ -11277,7 +11290,7 @@ const VisibleTurnList = memo(function VisibleTurnList({
   ) => boolean;
   onDecisionReply: (
     decision: Decision,
-    reply: "accept" | "decline" | "always_allow",
+    reply: "accept" | "decline",
     review?: DiagramReply,
   ) => void;
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
@@ -11370,7 +11383,7 @@ type SessionTimelinePaneProps = {
   ) => boolean;
   onDecisionReply: (
     decision: Decision,
-    reply: "accept" | "decline" | "always_allow",
+    reply: "accept" | "decline",
     review?: DiagramReply,
   ) => void;
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
@@ -11951,7 +11964,7 @@ function TimemThread({
   onRemoveAttachment: (attachmentId: string) => void;
   onDecisionReply: (
     decision: Decision,
-    reply: "accept" | "decline" | "always_allow",
+    reply: "accept" | "decline",
     review?: DiagramReply,
   ) => void;
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
@@ -15246,7 +15259,7 @@ type TurnInteractionProps = {
   ) => boolean;
   onDecisionReply: (
     decision: Decision,
-    reply: "accept" | "decline" | "always_allow",
+    reply: "accept" | "decline",
     review?: DiagramReply,
   ) => void;
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
@@ -24234,10 +24247,8 @@ function runtimeSelectOptions(key: string): readonly string[] | null {
       return ["openai-compatible", "openai-responses", "anthropic"];
     case "TIMEM_RESPONSE_PROTOCOL":
       return ["xml", "json"];
-    case "TIMEM_BASH_APPROVAL":
-      return ["approve", "ask"];
     case "TIMEM_WORK_INSTRUCTIONS":
-      return ["silent", "ask", "off"];
+      return ["silent", "off"];
     case "TIMEM_INCLUDE_REASONING_IN_CONTEXT":
       return ["off", "on"];
     case "TIMEM_MAX_ROUNDS":
@@ -25397,7 +25408,7 @@ function PendingInteractionDock({
   onChoiceReply: (choice: Choice, reply: ChoiceReply) => void;
   onDecisionReply: (
     decision: Decision,
-    reply: "accept" | "decline" | "always_allow",
+    reply: "accept" | "decline",
     review?: DiagramReply,
   ) => void;
 }) {
@@ -25516,22 +25527,17 @@ function InlineDecision({
   locked: boolean;
   position: number;
   total: number;
-  onReply: (decision: "accept" | "decline" | "always_allow") => void;
+  onReply: (decision: "accept" | "decline") => void;
 }) {
   const endpointWrite = decision.event.topic.name === ENDPOINT_DECISION_REQUEST;
   const disabled = locked || pending;
   const status = locked ? "Agent interaction is temporarily locked." : "";
-  const canAlwaysAllow =
-    decision.event.topic.name === "core.user.approval.request";
   const denyLabel = locked
     ? "Decision is locked while the Agent changes"
     : "Deny this runtime request";
   const allowLabel = locked
     ? "Decision is locked while the Agent changes"
     : "Allow this runtime request";
-  const alwaysAllowLabel = locked
-    ? "Decision is locked while the Agent changes"
-    : "Allow and stop asking for this Agent";
   return (
     <section
       className={endpointWrite ? "choice-card endpoint-write-decision" : "inline-decision"}
@@ -25582,18 +25588,6 @@ function InlineDecision({
         >
           Allow
         </button>
-        {canAlwaysAllow && (
-          <button
-            type="button"
-            className="primary always-allow"
-            title={alwaysAllowLabel}
-            aria-label={alwaysAllowLabel}
-            disabled={disabled}
-            onClick={() => onReply("always_allow")}
-          >
-            Always Allow
-          </button>
-        )}
       </div>
     </section>
   );
