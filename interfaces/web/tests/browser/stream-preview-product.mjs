@@ -661,6 +661,10 @@ async function verifyHtmlReader(browser, chatUrl) {
   const lineUrl = await click(true);
   assert(lineUrl.hash === "#L4" && lineUrl.searchParams.get("line") === "4", "HTML line link lost its anchor");
   assert(!readerUrl.searchParams.has("line"), "ordinary HTML link unexpectedly requested source");
+  // Bringing chat back to the foreground can start its upgrade-status poll.
+  // Unload chat before observing the reader, without exempting any URL.
+  await browser.call("Page.navigate", {url: "about:blank"});
+  await waitFor(() => browser.evaluate(`location.href === 'about:blank' && document.readyState === 'complete'`), "chat did not unload before HTML reader checks");
   for (const [theme, lang, width] of [["dark", "en", 1440], ["light", "zh", 390]]) {
     readerUrl.searchParams.set("theme", theme);
     readerUrl.searchParams.set("lang", lang);
