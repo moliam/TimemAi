@@ -434,6 +434,17 @@ Web host 持久化接入点 catalog_id，公开 Core 的 model_catalog 投影，
 
 `server/endpoint_authoring.rs` handles the private Worker event for the selected built-in timem-aboutme skill. It resolves the live MEM under the command mutation barrier, accepts only the active primary Worker, and runs the same endpoint normalization, store, report and binding refresh as the settings command. Read operations redact secrets; revision checks run again after single-use confirmation. AI saves never run deployment commands or invoke the save-time availability probe. `Command::ToggleSkill` is the ordinary-Skill write of the same channel: the preview `cwd` must equal the Host-owned session cwd and the previewed `path`/`enabled` must still match the live self catalog, otherwise `skill_stale`; the write then goes through the same `skills::execute` authority as the Skill panel (builtins stay `skill_builtin_managed`), publishes `SkillsChanged`, and reports `effective: next_turn`.
 
+The private `self endpoint use … --agent <mailbox-id>` preview resolves only
+an exact local mailbox identity, not a display name. The authenticated actor
+cannot choose its own identity or role. The Host derives the relation from
+live team manifests and returns the target's current route and candidate
+reasoning state together. Self and a verified same-team built-in Admin act
+directly; other active identities require the existing one-time approval.
+The write rechecks both identities and memberships, the target's route and
+the candidate revision and override under the mutation barrier. It reuses the
+normal atomic single-route commit and runtime projection, without starting a
+Turn or delivering mail to the target.
+
 ### Endpoint Base64 sharing adapter
 
 `server/model_endpoint_share.rs` owns the versioned `timem.endpoint` v1 wire

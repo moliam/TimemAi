@@ -2,6 +2,7 @@
 //! and this adapter commit through the same store and publish the same events.
 use super::*;
 use agent_core::endpoint::{Command, Draft};
+use agent_core::timem_aboutme_cli::{AgentFacts, AgentRelation, MembershipFact};
 use std::sync::atomic::AtomicBool;
 
 const PAGE: usize = 20;
@@ -260,6 +261,7 @@ pub(super) fn execute(state: &AppState, command: Command) -> Result<Value, Strin
         | Command::EditTimer { .. }
         | Command::Current
         | Command::Target { .. }
+        | Command::TargetAgent { .. }
         | Command::ApplyCurrent { .. }
         | Command::ToggleSkill { .. } => return Err("active_agent_required".into()),
         // Candidate summaries are projected against the calling Agent's real
@@ -358,21 +360,76 @@ pub(super) fn dispatch(
 
 // Never serialize the whole profile: it also contains network configuration.
 fn current(state: &AppState, session: &str) -> Result<Value, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session_store_poisoned")?;
-    let runtime = &sessions.get(session).ok_or("session_not_found")?.runtime;
-    let id = runtime
-        .active_model_endpoint_id
-        .as_ref()
-        .or(runtime.model_endpoint_id.as_ref());
-    let config = &runtime.settings.config;
+    let (view, bound, _) = endpoint_view(state, session, None)?;
+    current_view(&view, bound.as_ref())
+}
+
+struct EndpointView {
+    id: Option<String>,
+    config: ModelServiceConfig,
+    chain: Vec<String>,
+    bound_override: Option<String>,
+    candidate_override: Option<String>,
+    auto_adjust: Option<bool>,
+    input_override: Option<u32>,
+    max_rounds: u32,
+}
+
+/// The command barrier pins definition/route edits. Take only the fields
+/// required by the preview; never nest MEM and Sessions locks.
+fn endpoint_view(
+    state: &AppState,
+    session: &str,
+    candidate: Option<&str>,
+) -> Result<
+    (
+        EndpointView,
+        Option<ModelEndpointConfig>,
+        Option<ModelEndpointConfig>,
+    ),
+    String,
+> {
+    let view = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        let runtime = &sessions.get(session).ok_or("session_not_found")?.runtime;
+        let id = runtime
+            .active_model_endpoint_id
+            .as_ref()
+            .or(runtime.model_endpoint_id.as_ref());
+        EndpointView {
+            id: id.cloned(),
+            config: runtime.settings.config.clone(),
+            chain: runtime.model_endpoint_ids.clone(),
+            bound_override: id.and_then(|id| runtime.endpoint_reasoning_efforts.get(id).cloned()),
+            candidate_override: candidate
+                .and_then(|id| runtime.endpoint_reasoning_efforts.get(id).cloned()),
+            auto_adjust: id.map(|id| {
+                endpoint_reasoning_auto_adjust_enabled(&runtime.endpoint_reasoning_auto_adjust, id)
+            }),
+            input_override: id.and_then(|id| runtime.endpoint_max_input_tokens.get(id).copied()),
+            max_rounds: runtime.settings.max_rounds,
+        }
+    };
+    let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+    let get = |id: &str| mem.model_endpoints.iter().find(|ep| ep.id == id).cloned();
+    let bound = view.id.as_deref().and_then(get);
+    let candidate = candidate.and_then(get);
+    Ok((view, bound, candidate))
+}
+
+fn current_view(
+    view: &EndpointView,
+    shared: Option<&ModelEndpointConfig>,
+) -> Result<Value, String> {
+    let id = view.id.as_ref();
+    let config = &view.config;
     // Deletion and binding cleanup are separate. Read one definition snapshot
     // for both fields; a missing definition does not erase the live route.
-    let shared = id.map(|id| mem_endpoint(state, id)).transpose()?.flatten();
-    let revision = shared.as_ref().map(revision).transpose()?;
-    let override_level = id.and_then(|i| runtime.endpoint_reasoning_efforts.get(i).cloned());
+    let revision = shared.map(revision).transpose()?;
+    let override_level = &view.bound_override;
     // The effective level is what the next request will send: this Agent's
     // override, else the route's real bound config (the endpoint's saved
     // level was projected into it when the route was bound), else the catalog
@@ -397,24 +454,206 @@ fn current(state: &AppState, session: &str) -> Result<Value, String> {
     // reported separately so the Agent can tell an override from a default.
     let shared_default = if let Some(ep) = shared {
         let mut projected = config.clone();
-        project_endpoint_onto_config(&mut projected, &ep)?;
+        project_endpoint_onto_config(&mut projected, ep)?;
         shared_default_reasoning(&projected)?
     } else {
         None
     };
     Ok(json!({
         "endpoint_id":id,"revision":revision,"model":config.model,
-        "model_endpoint_ids":runtime.model_endpoint_ids,
+        "model_endpoint_ids":view.chain,
         "reasoning_effort":effective,
         "reasoning_override":override_level,
         "reasoning_shared_default":shared_default,
         "reasoning_catalog_default":catalog_default,
         "allowed_reasoning":supported_reasoning_levels(config),
-        "reasoning_auto_adjust":id.map(|i|endpoint_reasoning_auto_adjust_enabled(&runtime.endpoint_reasoning_auto_adjust,i)),
+        "reasoning_auto_adjust":view.auto_adjust,
         "max_input_tokens":config.max_llm_input_tokens,
-        "input_override":id.and_then(|i|runtime.endpoint_max_input_tokens.get(i)),
-        "max_rounds":round_budget_value(runtime.settings.max_rounds),
+        "input_override":view.input_override,
+        "max_rounds":round_budget_value(view.max_rounds),
     }))
+}
+
+struct ResolvedAgent {
+    target: String,
+    actor_mailbox: String,
+    target_mailbox: String,
+    relation: AgentRelation,
+    facts: AgentFacts,
+}
+
+fn identity_fact(session: &WebSession, mailbox: String) -> Result<MembershipFact, String> {
+    if session.archived || session.team_pending.is_some() || session.roster_unavailable.is_some() {
+        return Err("agent_unavailable".into());
+    }
+    Ok(MembershipFact {
+        session: session.session_id.clone(),
+        mailbox,
+        team: session.group_id.clone(),
+        role: None,
+    })
+}
+
+fn membership_fact(groups: &[SessionGroup], fact: &mut MembershipFact) -> Result<bool, String> {
+    let Some(team) = fact.team.as_deref() else {
+        return Ok(false);
+    };
+    let group = groups
+        .iter()
+        .find(|group| group.id == team)
+        .ok_or("agent_unavailable")?;
+    let member = group.member(&fact.session).ok_or("agent_unavailable")?;
+    if member.archived
+        || group.draft
+        || group.members_unverified
+        || group.migration_required()
+        || group.unsupported_version.is_some()
+    {
+        return Err("agent_unavailable".into());
+    }
+    fact.role = member.role.as_ref().map(|key| key.as_str().to_owned());
+    let confirmed = member.index.is_some_and(|index| index > 0)
+        && member
+            .role
+            .as_ref()
+            .is_some_and(|key| group.role_label(key).is_some());
+    Ok(confirmed)
+}
+
+/// The command barrier pins the Host's identity and manifest mutations.
+/// New and migrated compact Sessions own `id_<session_id>`; only older
+/// noncompact rows can have an address unrelated to their Session key.
+/// Check that address on disk without minting, without the sessions lock,
+/// and without copying session history or scanning modern mailbox files.
+fn resolve_agent(state: &AppState, actor: &str, agent: &str) -> Result<ResolvedAgent, String> {
+    use crate::mailbox::{canonical_mailbox_id, is_compact_mailbox_id, normalize_mailbox_id};
+    let wanted = normalize_mailbox_id(agent);
+    if !is_compact_mailbox_id(&wanted) {
+        return Err("agent_not_found".into());
+    }
+    let store = state
+        .mem
+        .lock()
+        .map_err(|_| "mem_state_poisoned")?
+        .session_store
+        .clone();
+    let candidates = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        sessions
+            .keys()
+            .filter(|id| id.as_str() == wanted || !is_compact_mailbox_id(id))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let read_address = |id: &str| -> Result<Option<String>, &'static str> {
+        let path = store
+            .metadata_path_for_session(id)
+            .with_file_name("mailbox.json");
+        let value: Value = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "agent_unavailable")?,
+            // Compact Sessions have a Host-assigned address even before
+            // mail is used. A dangling link is not an absent mailbox.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(is_compact_mailbox_id(id).then(|| canonical_mailbox_id(id)));
+            }
+            Err(_) => return Err("agent_unavailable"),
+        };
+        let name = value["mailbox_name"].as_str().ok_or("agent_unavailable")?;
+        let bare = normalize_mailbox_id(name);
+        if !is_compact_mailbox_id(&bare) || (is_compact_mailbox_id(id) && bare != id) {
+            return Err("agent_unavailable");
+        }
+        Ok(Some(canonical_mailbox_id(name)))
+    };
+    let target_mailbox = canonical_mailbox_id(&wanted);
+    let mut found = None;
+    let mut unavailable = false;
+    for candidate in candidates {
+        match read_address(&candidate) {
+            Ok(Some(address)) if address == target_mailbox => {
+                if found.replace(candidate).is_some() {
+                    return Err("agent_ambiguous".into());
+                }
+            }
+            Err(_) if candidate == wanted => unavailable = true,
+            _ => {}
+        }
+    }
+    if unavailable {
+        return Err("agent_unavailable".into());
+    }
+    let target = found.ok_or("agent_not_found")?;
+    let actor_mailbox = if actor == target {
+        target_mailbox.clone()
+    } else {
+        read_address(actor)?.ok_or("agent_unavailable")?
+    };
+    let (mut actor_fact, mut target_fact) = {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "session_store_poisoned")?;
+        (
+            identity_fact(
+                sessions.get(actor).ok_or("agent_unavailable")?,
+                actor_mailbox.clone(),
+            )?,
+            identity_fact(
+                sessions.get(&target).ok_or("agent_unavailable")?,
+                target_mailbox.clone(),
+            )?,
+        )
+    };
+    let (actor_confirmed, target_confirmed) = {
+        let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+        (
+            membership_fact(&mem.session_groups, &mut actor_fact)?,
+            membership_fact(&mem.session_groups, &mut target_fact)?,
+        )
+    };
+    let relation = if actor == target {
+        AgentRelation::SelfAgent
+    } else if actor_confirmed
+        && target_confirmed
+        && actor_fact.team.is_some()
+        && actor_fact.team == target_fact.team
+        && actor_fact
+            .role
+            .as_deref()
+            .and_then(TeamRoleKey::parse)
+            .is_some_and(|key| key.is_admin())
+    {
+        AgentRelation::AdminToMember
+    } else {
+        AgentRelation::ApprovalRequired
+    };
+    Ok(ResolvedAgent {
+        target,
+        actor_mailbox,
+        target_mailbox,
+        relation,
+        facts: AgentFacts {
+            actor: actor_fact,
+            target: target_fact,
+        },
+    })
+}
+
+fn candidate_view(
+    view: &EndpointView,
+    candidate: Option<&ModelEndpointConfig>,
+) -> Result<Value, String> {
+    let ep = candidate.ok_or("model_endpoint_not_found")?;
+    let mut row = summary(&view.config, ep)?;
+    row["reasoning_override"] = json!(view.candidate_override);
+    Ok(row)
 }
 
 /// The session's real bound config: the honest projection base for candidate
@@ -448,25 +687,21 @@ pub(super) fn execute_scoped(
     use agent_core::timem_aboutme_cli::Change;
     let (expected, change) = match command {
         Command::Current => return current(state, session),
+        Command::TargetAgent { agent, id } => {
+            let resolved = resolve_agent(state, session, &agent)?;
+            let (view, bound, candidate) = endpoint_view(state, &resolved.target, Some(&id))?;
+            return Ok(json!({
+                "relation": resolved.relation,
+                "facts": resolved.facts,
+                "actor_mailbox": resolved.actor_mailbox,
+                "target_mailbox": resolved.target_mailbox,
+                "current": current_view(&view, bound.as_ref())?,
+                "endpoint": candidate_view(&view, candidate.as_ref())?,
+            }));
+        }
         Command::Target { id } => {
-            let base = session_config(state, session)?;
-            let ep = mem_endpoint(state, &id)?.ok_or("model_endpoint_not_found")?;
-            let mut row = summary(&base, &ep)?;
-            let override_level = {
-                let sessions = state
-                    .sessions
-                    .lock()
-                    .map_err(|_| "session_store_poisoned")?;
-                sessions
-                    .get(session)
-                    .ok_or("session_not_found")?
-                    .runtime
-                    .endpoint_reasoning_efforts
-                    .get(&id)
-                    .cloned()
-            };
-            row["reasoning_override"] = json!(override_level);
-            return Ok(row);
+            let (view, _, candidate) = endpoint_view(state, session, Some(&id))?;
+            return candidate_view(&view, candidate.as_ref());
         }
         Command::List { offset } => {
             let base = session_config(state, session)?;
@@ -548,27 +783,61 @@ pub(super) fn execute_scoped(
         } => return toggle_skill(state, session, id, enabled, expected),
         other => return execute(state, other),
     };
-    if current(state, session)? != expected {
-        return Err("timem_aboutme_state_changed".into());
-    }
-    if !expected["endpoint_id"].is_null() && expected["revision"].as_str().is_none() {
-        return Err("endpoint_revision_unavailable".into());
-    }
+    // An endpoint switch is handled first: its snapshot belongs to the
+    // agent the switch is for (the caller, or a named agent resolved again
+    // under this same barrier), so the caller-only comparison below must
+    // not run for it.
     if let Change::Endpoint {
         id,
         reasoning,
         target_revision,
         target_override,
+        agent,
+        relation,
+        facts,
     } = change
     {
+        // Refuse when the relation or the facts the user approved (or that
+        // needed no approval) are no longer what the manifest reports.
+        let target = match &agent {
+            None => {
+                if relation.is_some_and(|r| r != AgentRelation::SelfAgent) {
+                    return Err("agent_relation_changed".into());
+                }
+                session.to_owned()
+            }
+            // An explicit target must carry the facts it was approved on;
+            // without them nothing is approved.
+            Some(agent) if relation.is_some() && facts.is_some() => {
+                let live = resolve_agent(state, session, agent)?;
+                if relation != Some(live.relation) || facts.as_ref() != Some(&live.facts) {
+                    return Err("agent_relation_changed".into());
+                }
+                live.target
+            }
+            Some(_) => return Err("agent_relation_changed".into()),
+        };
+        let live = current(state, &target)?;
+        if !live["endpoint_id"].is_null() && live["revision"].as_str().is_none() {
+            return Err("endpoint_revision_unavailable".into());
+        }
+        if live != expected {
+            return Err("timem_aboutme_state_changed".into());
+        }
         return use_endpoint(
             state,
-            session,
+            &target,
             id,
             reasoning,
             target_revision,
             target_override,
         );
+    }
+    if current(state, session)? != expected {
+        return Err("timem_aboutme_state_changed".into());
+    }
+    if !expected["endpoint_id"].is_null() && expected["revision"].as_str().is_none() {
+        return Err("endpoint_revision_unavailable".into());
     }
     let session_id = session.to_string();
     let event = match change {

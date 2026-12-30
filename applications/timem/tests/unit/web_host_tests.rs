@@ -37217,6 +37217,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
             reasoning: EndpointReasoning::Level("ultra".into()),
             target_revision: revision_b.clone(),
             target_override: None,
+            agent: None,
+            relation: None,
+            facts: None,
         },
     })
     .unwrap_err();
@@ -37232,6 +37235,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
                 reasoning: EndpointReasoning::Keep,
                 target_revision: "r".into(),
                 target_override: None,
+                agent: None,
+                relation: None,
+                facts: None,
             },
         })
         .unwrap_err(),
@@ -37247,6 +37253,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
                 reasoning: EndpointReasoning::Keep,
                 target_revision: "stale".into(),
                 target_override: None,
+                agent: None,
+                relation: None,
+                facts: None,
             },
         })
         .unwrap_err(),
@@ -37263,6 +37272,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
                 reasoning: EndpointReasoning::Keep,
                 target_revision: revision_b.clone(),
                 target_override: None,
+                agent: None,
+                relation: None,
+                facts: None,
             },
         })
         .unwrap_err(),
@@ -37330,6 +37342,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
                 reasoning: EndpointReasoning::Level("high".into()),
                 target_revision: target["revision"].as_str().unwrap().to_owned(),
                 target_override: None,
+                agent: None,
+                relation: None,
+                facts: None,
             },
         })
         .unwrap_err();
@@ -37363,6 +37378,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
             reasoning: EndpointReasoning::Level("high".into()),
             target_revision: revision_b.clone(),
             target_override: None,
+            agent: None,
+            relation: None,
+            facts: None,
         },
     })
     .unwrap();
@@ -37416,6 +37434,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
             reasoning: EndpointReasoning::Keep,
             target_revision: revision_b.clone(),
             target_override: Some("high".into()),
+            agent: None,
+            relation: None,
+            facts: None,
         },
     })
     .unwrap();
@@ -37428,6 +37449,9 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
             reasoning: EndpointReasoning::Clear,
             target_revision: revision_b.clone(),
             target_override: Some("high".into()),
+            agent: None,
+            relation: None,
+            facts: None,
         },
     })
     .unwrap();
@@ -37435,6 +37459,198 @@ fn timem_aboutme_endpoint_use_switches_one_candidate_and_fails_closed() {
     assert_eq!(
         cleared["reasoning_effort"], "low",
         "falls back to the shared default"
+    );
+    shutdown_timer_workers(&state);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn timem_aboutme_endpoint_use_named_resolves_authority_and_updates_only_the_target() {
+    use agent_core::{
+        endpoint::Command as Op,
+        timem_aboutme_cli::{Change, EndpointReasoning},
+    };
+    let state = routing_test_state();
+    let root = std::env::temp_dir().join(unique_web_id("timem_self_use_named"));
+    set_test_mem(&state, root.clone(), ".test_mem");
+    let (group, admin) = routing_team_create(&state, "Endpoint Team", members_with(1));
+    let member = member_of(&group_summary(&state, &group), "Worker-1")
+        .session_id
+        .clone();
+    let (_, foreign) = routing_team_create(&state, "Other Endpoint Team", none_members());
+    let fresh = create_session(&state, Some("Never mailed".into()), None, BTreeMap::new()).unwrap();
+    let fresh_path = mailbox_state_path(&state, &fresh).unwrap();
+    let fresh_id = crate::mailbox::canonical_mailbox_id(&fresh);
+    assert!(!fresh_path.exists());
+    // An older noncompact Session can have a separately minted address.
+    let independent = register_real_worker(&state, "endpoint-independent");
+    let mailbox = |sid: &str| load_mailbox_state(&state, sid).unwrap().mailbox_name;
+    let (admin_id, member_id, foreign_id, independent_id) = (
+        mailbox(&admin),
+        mailbox(&member),
+        mailbox(&foreign),
+        mailbox(&independent),
+    );
+    let endpoint_id = "endpoint-boundary-b";
+    let mut endpoint = endpoint_boundary_input(endpoint_id, "low");
+    endpoint.api_protocol = "openai-compatible".into();
+    endpoint.base_url = "http://127.0.0.1:2/v1".into();
+    handle_command(
+        &state,
+        TEST_PORT,
+        ClientCommand::ModelEndpointUpsert {
+            endpoint: Box::new(endpoint),
+        },
+    )
+    .unwrap();
+    let run = |sid, op| endpoint_authoring::execute_scoped(&state, sid, op);
+    let preview = |actor, agent: &str| {
+        run(
+            actor,
+            Op::TargetAgent {
+                agent: agent.into(),
+                id: endpoint_id.into(),
+            },
+        )
+    };
+    for (actor, target, relation) in [
+        (&admin, &admin_id, "self_agent"),
+        (&admin, &member_id, "admin_to_member"),
+        (&member, &admin_id, "approval_required"),
+        (&foreign, &member_id, "approval_required"),
+        (&independent, &member_id, "approval_required"),
+        (&admin, &independent_id, "approval_required"),
+        (&admin, &foreign_id, "approval_required"),
+        (&fresh, &member_id, "approval_required"),
+        (&admin, &fresh_id, "approval_required"),
+    ] {
+        assert_eq!(preview(actor, target).unwrap()["relation"], relation);
+    }
+    assert!(!fresh_path.exists(), "preview never mints a mailbox");
+    assert_eq!(preview(&admin, "Worker-1").unwrap_err(), "agent_not_found");
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        for (id, level) in [(&admin, "low"), (&member, "high")] {
+            let row = sessions.get_mut(id).unwrap();
+            row.runtime
+                .endpoint_reasoning_efforts
+                .insert(endpoint_id.into(), level.into());
+        }
+    }
+    let make_apply = |preview: &Value| Op::ApplyCurrent {
+        expected: preview["current"].clone(),
+        change: Change::Endpoint {
+            id: endpoint_id.into(),
+            reasoning: EndpointReasoning::Keep,
+            target_revision: preview["endpoint"]["revision"].as_str().unwrap().into(),
+            target_override: preview["endpoint"]["reasoning_override"]
+                .as_str()
+                .map(str::to_owned),
+            agent: Some(member.clone()),
+            relation: Some(serde_json::from_value(preview["relation"].clone()).unwrap()),
+            facts: Some(serde_json::from_value(preview["facts"].clone()).unwrap()),
+        },
+    };
+    let admin_before = run(&admin, Op::Current).unwrap();
+    let approved = preview(&admin, &member).unwrap();
+    assert_eq!(approved["actor_mailbox"], admin_id);
+    assert_eq!(approved["target_mailbox"], member_id);
+    assert!(approved["current"]["endpoint_id"].is_null());
+    assert_eq!(approved["endpoint"]["reasoning_override"], "high");
+    let mut missing_facts = make_apply(&approved);
+    if let Op::ApplyCurrent {
+        change: Change::Endpoint { facts, .. },
+        ..
+    } = &mut missing_facts
+    {
+        *facts = None;
+    }
+    assert_eq!(
+        run(&admin, missing_facts).unwrap_err(),
+        "agent_relation_changed"
+    );
+    let cross_approved = preview(&foreign, &member).unwrap();
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let team = mem
+            .session_groups
+            .iter_mut()
+            .find(|g| g.id == group)
+            .unwrap();
+        team.members
+            .iter_mut()
+            .find(|row| row.session_id == member)
+            .unwrap()
+            .role = Some(TeamRoleKey::builtin(TeamRole::Quality));
+    }
+    // Even if the relation class is unchanged, the facts the user saw moved.
+    assert_eq!(
+        preview(&foreign, &member).unwrap()["relation"],
+        "approval_required"
+    );
+    assert_eq!(
+        run(&foreign, make_apply(&cross_approved)).unwrap_err(),
+        "agent_relation_changed"
+    );
+    let switched = run(&admin, make_apply(&preview(&admin, &member).unwrap())).unwrap();
+    assert_eq!(switched["model_endpoint_ids"], json!([endpoint_id]));
+    assert_eq!(switched["reasoning_override"], "high");
+    assert_eq!(run(&admin, Op::Current).unwrap(), admin_before);
+    assert!(state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&member)
+        .unwrap()
+        .active_turn_id
+        .is_none());
+
+    // An unconfirmed role is not an admin grant; frozen/inconsistent members are unavailable.
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let team = mem
+            .session_groups
+            .iter_mut()
+            .find(|g| g.id == group)
+            .unwrap();
+        team.members
+            .iter_mut()
+            .find(|row| row.session_id == admin)
+            .unwrap()
+            .index = Some(0);
+    }
+    assert_eq!(
+        preview(&admin, &member).unwrap()["relation"],
+        "approval_required"
+    );
+    {
+        let mut mem = state.mem.lock().unwrap();
+        mem.session_groups
+            .iter_mut()
+            .find(|g| g.id == group)
+            .unwrap()
+            .members_unverified = true;
+    }
+    assert_eq!(preview(&foreign, &member).unwrap_err(), "agent_unavailable");
+    let duplicate_path = mailbox_state_path(&state, &independent).unwrap();
+    save_mailbox_state_at(
+        &duplicate_path,
+        &MailboxState {
+            mailbox_name: member_id.clone(),
+            entries: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(preview(&foreign, &member).unwrap_err(), "agent_ambiguous");
+    std::fs::remove_file(duplicate_path).unwrap();
+    std::fs::write(&fresh_path, b"not a mailbox").unwrap();
+    assert_eq!(
+        preview(&foreign, &fresh_id).unwrap_err(),
+        "agent_unavailable"
+    );
+    assert_eq!(
+        preview(&fresh, &foreign_id).unwrap_err(),
+        "agent_unavailable"
     );
     shutdown_timer_workers(&state);
     let _ = std::fs::remove_dir_all(root);

@@ -60,6 +60,7 @@ struct HostRuntime {
     /// both before a switch). Empty means "echo", as before.
     current: Option<Value>,
     list: Option<Value>,
+    named: Option<Value>,
 }
 
 impl HostRuntime {
@@ -70,6 +71,7 @@ impl HostRuntime {
             commands: RefCell::new(Vec::new()),
             current: None,
             list: None,
+            named: None,
         }
     }
 }
@@ -99,6 +101,9 @@ impl ActionRuntime for HostRuntime {
                 json!({"ApplyCurrent": {"expected": expected, "change": format!("{change:?}")}})
             }
             crate::endpoint::Command::Target { id } => json!({"Target": id}),
+            crate::endpoint::Command::TargetAgent { agent, id } => {
+                json!({"TargetAgent": {"agent": agent, "id": id}})
+            }
             other => json!({"other": format!("{other:?}")}),
         };
         self.commands.borrow_mut().push(encoded);
@@ -109,6 +114,9 @@ impl ActionRuntime for HostRuntime {
                 .unwrap_or_else(|| json!({"echo": true})),
             crate::endpoint::Command::List { .. } => {
                 self.list.clone().unwrap_or_else(|| json!({"echo": true}))
+            }
+            crate::endpoint::Command::TargetAgent { .. } => {
+                self.named.clone().expect("named preview")
             }
             crate::endpoint::Command::Target { id } => {
                 let id = id.clone();
@@ -431,91 +439,164 @@ fn use_grammar_is_three_state_and_rejects_garbage() {
     assert!(
         crate::timem_aboutme_cli::Request::Use {
             id: "x".into(),
-            reasoning: None
+            reasoning: None,
+            agent: None
         }
         .writes(),
         "a switch is a write"
     );
 }
 
+fn named_switch_fixture(relation: &str) -> Value {
+    let (current, list) = switch_fixture();
+    let mut endpoint = list["endpoints"][1].clone();
+    endpoint["reasoning_override"] = json!("low");
+    json!({
+        "current": current, "endpoint": endpoint, "relation": relation,
+        "actor_mailbox": "id_actor1", "target_mailbox": "id_targe1",
+        "facts": {
+            "actor": {"session": "actor1", "team": null, "role": null, "mailbox": "id_actor1"},
+            "target": {"session": "targe1", "team": "team-1", "role": "worker", "mailbox": "id_targe1"}
+        }
+    })
+}
+
 #[test]
-fn use_binds_chain_revision_and_override_in_one_confirmation_then_sends_once() {
+fn use_agent_grammar_accepts_only_one_space_separated_trailing_option() {
+    assert!(
+        matches!(parse(&["endpoint", "use", "ep-b", "--agent", "targe1"]).unwrap(),
+        Request::Use { reasoning: None, agent: Some(agent), .. } if agent == "targe1")
+    );
+    assert!(
+        matches!(parse(&["endpoint", "use", "ep-b", "reasoning_effort", "default", "--agent", "id_targe1"]).unwrap(),
+        Request::Use { reasoning: Some(level), agent: Some(agent), .. } if level == "default" && agent == "id_targe1")
+    );
+    for suffix in [
+        &["--agent"][..],
+        &["--agent=id_targe1"],
+        &["--agent", "targe1", "--agent", "id_targe1"],
+        &["--agent", "targe1", "reasoning_effort", "high"],
+    ] {
+        let args: Vec<_> = ["endpoint", "use", "ep-b"]
+            .into_iter()
+            .chain(suffix.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        assert!(crate::timem_aboutme_cli::parse(&args).is_none(), "{args:?}");
+    }
+}
+
+#[test]
+fn use_binds_target_chain_revision_and_override_in_one_confirmation_then_sends_once() {
     let fixture = Fixture::new("use-accept");
     let (scope, _) = scope(&fixture);
-    let (current, list) = switch_fixture();
     let mut runtime = HostRuntime::new(HostDecision::Accept);
-    runtime.current = Some(current);
-    runtime.list = Some(list);
+    let preview = named_switch_fixture("approval_required");
+    runtime.named = Some(preview.clone());
     let reply = scope
         .execute(
-            parse(&["endpoint", "use", "ep-b", "reasoning_effort", "high"]).unwrap(),
+            parse(&[
+                "endpoint",
+                "use",
+                "ep-b",
+                "reasoning_effort",
+                "high",
+                "--agent",
+                "targe1",
+            ])
+            .unwrap(),
             &mut runtime,
         )
         .unwrap();
     assert_eq!(reply["echo"], true);
     let confirms = runtime.confirms.borrow();
-    assert_eq!(confirms.len(), 1, "exactly one confirmation");
+    assert_eq!(confirms.len(), 1);
     let text = &confirms[0];
     for needle in [
-        "ep-a",
-        "model-a",
+        "执行者：id_actor1",
+        "目标 Agent：id_targe1",
         "ep-a → ep-c",
-        "ep-b",
         "model-b",
         "rev-b",
         "low",
         "high",
     ] {
-        assert!(
-            text.contains(needle),
-            "confirmation must mention {needle}: {text}"
-        );
+        assert!(text.contains(needle), "missing {needle}: {text}");
     }
     let commands = runtime.commands.borrow();
-    let applies: Vec<&Value> = commands
-        .iter()
-        .filter(|c| c.get("ApplyCurrent").is_some())
-        .collect();
-    assert_eq!(applies.len(), 1, "one write after approval");
-    let sent = format!("{}", applies[0]["ApplyCurrent"]["change"]);
-    assert!(sent.contains("Level") && sent.contains("high"), "{sent}");
-    assert!(sent.contains("rev-b"), "target revision travels: {sent}");
-    // Debug formatting escapes the quotes; assert on the pieces.
-    assert!(
-        sent.contains("target_override: Some(") && sent.contains("low"),
-        "target override travels: {sent}"
-    );
-    // The write is sent after the confirmation, never before.
-    let first_apply = commands
-        .iter()
-        .position(|c| c.get("ApplyCurrent").is_some())
-        .unwrap();
-    assert!(first_apply >= 2, "Current and List are read first");
+    assert_eq!(commands.len(), 2, "one preview and one apply");
+    assert_eq!(commands[1]["ApplyCurrent"]["expected"], preview["current"]);
+    let sent = commands[1]["ApplyCurrent"]["change"].as_str().unwrap();
+    for needle in [
+        "Level",
+        "high",
+        "rev-b",
+        "target_override: Some",
+        "low",
+        "ApprovalRequired",
+        "actor1",
+        "targe1",
+    ] {
+        assert!(sent.contains(needle), "missing {needle}: {sent}");
+    }
 }
 
 #[test]
 fn use_declined_sends_nothing() {
     let fixture = Fixture::new("use-decline");
     let (scope, _) = scope(&fixture);
-    let (current, list) = switch_fixture();
     let mut runtime = HostRuntime::new(HostDecision::Decline);
-    runtime.current = Some(current);
-    runtime.list = Some(list);
+    runtime.named = Some(named_switch_fixture("approval_required"));
     let error = scope
-        .execute(parse(&["endpoint", "use", "ep-b"]).unwrap(), &mut runtime)
+        .execute(
+            parse(&["endpoint", "use", "ep-b", "--agent", "targe1"]).unwrap(),
+            &mut runtime,
+        )
         .unwrap_err();
     assert!(
         error.contains("not_approved") || error.contains("declined"),
         "{error}"
     );
-    assert!(
-        runtime
-            .commands
-            .borrow()
-            .iter()
-            .all(|c| c.get("ApplyCurrent").is_none()),
-        "a declined switch never writes"
-    );
+    assert_eq!(runtime.confirms.borrow().len(), 1);
+    assert!(runtime
+        .commands
+        .borrow()
+        .iter()
+        .all(|c| c.get("ApplyCurrent").is_none()));
+}
+
+#[test]
+fn use_direct_relations_do_not_request_confirmation() {
+    let fixture = Fixture::new("use-direct");
+    let (scope, _) = scope(&fixture);
+    for (request, relation) in [
+        (parse(&["endpoint", "use", "ep-b"]).unwrap(), None),
+        (
+            parse(&["endpoint", "use", "ep-b", "--agent", "targe1"]).unwrap(),
+            Some("self_agent"),
+        ),
+        (
+            parse(&["endpoint", "use", "ep-b", "--agent", "targe1"]).unwrap(),
+            Some("admin_to_member"),
+        ),
+    ] {
+        let (current, list) = switch_fixture();
+        let mut runtime = HostRuntime::new(HostDecision::Decline);
+        runtime.current = Some(current);
+        runtime.list = Some(list);
+        runtime.named = relation.map(named_switch_fixture);
+        scope.execute(request, &mut runtime).unwrap();
+        assert!(runtime.confirms.borrow().is_empty());
+        assert_eq!(
+            runtime
+                .commands
+                .borrow()
+                .iter()
+                .filter(|c| c.get("ApplyCurrent").is_some())
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]

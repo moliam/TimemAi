@@ -1,4 +1,4 @@
-//! Compiled Skill entry. No filesystem, Host URL, credentials or target selector.
+//! Compiled Skill entry. No filesystem, Host URL or credentials; only the Host resolves an endpoint-switch target.
 use crate::{
     endpoint::{self, Command, Draft},
     skill_cli::Client,
@@ -11,7 +11,7 @@ use std::io::{self, Read};
 pub(crate) const UNAVAILABLE: &str =
     "timem_aboutme_unavailable: use an approved foreground command of the current Agent (the built-in timem-aboutme Skill is always on; the Host must provide the About Me path)";
 const INVALID: &str = "invalid_self_arguments: see timem self --help";
-const HELP: &str = "timem self — current Agent only, via the live foreground Skill channel
+const HELP: &str = "timem self — via the current Agent’s live foreground Skill channel
   self get | skills | mcp | timers
   self skill toggle <id> <on|off>          (ordinary Skills only; takes effect next Turn)
   self timer get <id> | edit <id> (JSON patch from stdin)
@@ -20,7 +20,7 @@ const HELP: &str = "timem self — current Agent only, via the live foreground S
   self set max_input_tokens <positive integer|default>
   self set max_rounds <1..10000|unlimited>
   self endpoint list [offset] | get <id>      (candidates: allowed levels, shared default, revision)
-  self endpoint use <id> [reasoning_effort <level|default>]   (switch this Agent; next request; no level keeps the target's override)
+  self endpoint use <id> [reasoning_effort <level|default>] [--agent <id>]   (switch this Agent, or a named agent id; next request; no level keeps the target's override)
   self endpoint validate|save [id revision]   (read shared endpoint JSON patch from stdin)
 Writes require one-time confirmation. Never replay a write after a lost reply.";
 
@@ -46,10 +46,17 @@ pub(crate) enum Request {
         key: String,
         value: String,
     },
-    /// `self endpoint use <id> [reasoning_effort <level|default>]`
+    /// `self endpoint use <id> [reasoning_effort <level|default>] [--agent <id>]`.
+    /// Without `agent` the switch is this Agent's own. With it, the agent is
+    /// the member's mailbox id (canonical `id_…` or bare); the Host resolves
+    /// it among the active members of this Host and decides from the live
+    /// manifest whether the caller may switch it directly (self, or a
+    /// verified same-team admin) or needs the user's one-time approval.
     Use {
         id: String,
         reasoning: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     List {
         offset: usize,
@@ -126,8 +133,56 @@ pub enum Change {
         reasoning: EndpointReasoning,
         target_revision: String,
         target_override: Option<String>,
+        /// The agent the switch is for (mailbox id as the user wrote it),
+        /// absent for this Agent's own switch.
+        agent: Option<String>,
+        /// The relation the Host reported and the user approved (or that
+        /// needs no approval); the Host recomputes it under the commit
+        /// barrier and refuses when it moved.
+        relation: Option<AgentRelation>,
+        /// The identity and relation facts the approval was given on (the
+        /// target's stable session, its team, the actor's role there), as
+        /// the Host reported them; recomputed under the barrier at commit.
+        facts: Option<AgentFacts>,
     },
 }
+
+/// How the actor stands to the target agent, as the Host determined from the
+/// live team manifests. `SelfAgent` and `AdminToMember` need no approval;
+/// every other valid relation goes through the existing one-time card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRelation {
+    SelfAgent,
+    AdminToMember,
+    ApprovalRequired,
+}
+
+/// What an agent switch's approval is bound to, beyond the relation class:
+/// both live memberships as the Host reported them — each side's stable
+/// session, team and role — so an approval cannot survive a team move, a
+/// role change or a mailbox remap on either side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentFacts {
+    pub target: MembershipFact,
+    pub actor: MembershipFact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipFact {
+    /// The stable Host session id (a mailbox may be remapped; a session is
+    /// not).
+    pub session: String,
+    /// Canonical mailbox identity displayed in the approval.
+    pub mailbox: String,
+    /// The team, absent for a genuinely independent Agent.
+    pub team: Option<String>,
+    /// The member's role key in that team, absent when it has none there.
+    pub role: Option<String>,
+}
+
 fn change(key: &str, value: &str) -> Result<Change, String> {
     Ok(match (key, value) {
         ("reasoning_effort", "default") => Change::Reasoning(None),
@@ -204,13 +259,26 @@ fn parse_args(args: &[&str]) -> Option<Request> {
                 value: (*value).into(),
             }
         }
+        // `--agent` is a trailing flag only (space-separated, one value).
+        ["endpoint", "use", id, "--agent", agent] => Request::Use {
+            id: (*id).into(),
+            reasoning: None,
+            agent: Some((*agent).into()),
+        },
+        ["endpoint", "use", id, "reasoning_effort", level, "--agent", agent] => Request::Use {
+            id: (*id).into(),
+            reasoning: Some((*level).into()),
+            agent: Some((*agent).into()),
+        },
         ["endpoint", "use", id] => Request::Use {
             id: (*id).into(),
             reasoning: None,
+            agent: None,
         },
         ["endpoint", "use", id, "reasoning_effort", level] => Request::Use {
             id: (*id).into(),
             reasoning: Some((*level).into()),
+            agent: None,
         },
         ["endpoint", "list"] => Request::List { offset: 0 },
         ["endpoint", "list", offset] => Request::List {
@@ -364,15 +432,61 @@ impl Scope {
                 endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
                 runtime.endpoint_command(Command::ApplyCurrent { expected, change })
             }
-            Request::Use { id, reasoning } if valid(&id) => {
-                // One read by id: the secret-free target summary plus the
-                // override this Agent currently carries for it. No paging,
-                // no whole-map dump, no growth of `self get`.
-                let expected = runtime.endpoint_command(Command::Current)?;
+            Request::Use {
+                id,
+                reasoning,
+                agent,
+            } if valid(&id) => {
+                // Who the switch is for: this Agent itself, or a named agent
+                // the Host resolves from its live manifest and whose relation
+                // to the caller the Host alone decides. The caller never
+                // states a relation. `expected` is the TARGET's snapshot.
+                let (expected, target, relation, facts, actor_mailbox, target_mailbox) = match agent
+                    .as_ref()
+                {
+                    None => (
+                        {
+                            let current = runtime.endpoint_command(Command::Current)?;
+                            if !current["endpoint_id"].is_null()
+                                && current["revision"].as_str().is_none()
+                            {
+                                return Err("endpoint_revision_unavailable".into());
+                            }
+                            current
+                        },
+                        runtime.endpoint_command(Command::Target { id: id.clone() })?,
+                        AgentRelation::SelfAgent,
+                        None,
+                        None,
+                        None,
+                    ),
+                    Some(agent) => {
+                        if !valid(agent) {
+                            return Err(INVALID.into());
+                        }
+                        let mut resolved = runtime.endpoint_command(Command::TargetAgent {
+                            agent: agent.clone(),
+                            id: id.clone(),
+                        })?;
+                        let relation = serde_json::from_value(resolved["relation"].take())
+                            .map_err(|_| "agent_relation_unavailable".to_string())?;
+                        let facts: AgentFacts = serde_json::from_value(resolved["facts"].take())
+                            .map_err(|_| "agent_relation_unavailable".to_string())?;
+                        let actor_mailbox = resolved["actor_mailbox"].as_str().map(str::to_owned);
+                        let target_mailbox = resolved["target_mailbox"].as_str().map(str::to_owned);
+                        (
+                            resolved["current"].take(),
+                            resolved["endpoint"].take(),
+                            relation,
+                            Some(facts),
+                            actor_mailbox,
+                            target_mailbox,
+                        )
+                    }
+                };
                 if !expected["endpoint_id"].is_null() && expected["revision"].as_str().is_none() {
                     return Err("endpoint_revision_unavailable".into());
                 }
-                let target = runtime.endpoint_command(Command::Target { id: id.clone() })?;
                 if target["id"].as_str() != Some(id.as_str()) {
                     return Err("model_endpoint_not_found".into());
                 }
@@ -415,32 +529,41 @@ impl Scope {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let message = format!(
-                    "仅切换当前 Agent 的接入点（不改共享接入点定义）\n当前：{} · {}（链：{}）\n目标：{} · {}（revision {}，目标当前覆盖：{}）\n推理档：{}\n单点取代当前链；从下一次模型请求生效，已发出的请求不变。",
-                    expected["endpoint_id"].as_str().unwrap_or("未绑定"),
-                    expected["model"].as_str().unwrap_or(""),
-                    if current_chain.is_empty() {
-                        "（无）".to_string()
-                    } else {
-                        current_chain.join(" → ")
-                    },
-                    target["id"].as_str().unwrap_or(""),
-                    target["model"].as_str().unwrap_or(""),
-                    target_revision,
-                    target_override.as_deref().unwrap_or("无"),
-                    match &intent {
-                        EndpointReasoning::Keep => {
-                            format!("保留目标已有覆盖 → {effective_after}")
+                // The one-time approval names the actor, the target, the
+                // target's old chain, the endpoint, the revision and the
+                // intent. Self and a verified same-team admin need none: the
+                // user's rule is that those two act directly, without waking
+                // or contacting anyone.
+                if relation == AgentRelation::ApprovalRequired {
+                    let message = format!(
+                        "切换另一 Agent 的接入点（不改共享接入点定义）\n执行者：{}\n目标 Agent：{}\n目标当前：{} · {}（链：{}）\n目标接入点：{} · {}（revision {}，目标当前覆盖：{}）\n推理档：{}\n单点取代目标当前链；从目标的下一次模型请求生效，已发出的请求不变。不通知、不唤醒目标。",
+                        actor_mailbox.as_deref().ok_or("agent_relation_unavailable")?,
+                        target_mailbox.as_deref().ok_or("agent_relation_unavailable")?,
+                        expected["endpoint_id"].as_str().unwrap_or("未绑定"),
+                        expected["model"].as_str().unwrap_or(""),
+                        if current_chain.is_empty() {
+                            "（无）".to_string()
+                        } else {
+                            current_chain.join(" → ")
+                        },
+                        target["id"].as_str().unwrap_or(""),
+                        target["model"].as_str().unwrap_or(""),
+                        target_revision,
+                        target_override.as_deref().unwrap_or("无"),
+                        match &intent {
+                            EndpointReasoning::Keep => {
+                                format!("保留目标已有覆盖 → {effective_after}")
+                            }
+                            EndpointReasoning::Clear => {
+                                format!("清除覆盖，跟随共享默认 → {effective_after}")
+                            }
+                            EndpointReasoning::Level(level) => {
+                                format!("设为 {level} → {effective_after}")
+                            }
                         }
-                        EndpointReasoning::Clear => {
-                            format!("清除覆盖，跟随共享默认 → {effective_after}")
-                        }
-                        EndpointReasoning::Level(level) => {
-                            format!("设为 {level} → {effective_after}")
-                        }
-                    }
-                );
-                endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
+                    );
+                    endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
+                }
                 runtime.endpoint_command(Command::ApplyCurrent {
                     expected,
                     change: Change::Endpoint {
@@ -448,6 +571,9 @@ impl Scope {
                         reasoning: intent,
                         target_revision,
                         target_override,
+                        agent,
+                        relation: Some(relation),
+                        facts,
                     },
                 })
             }

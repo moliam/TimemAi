@@ -17,10 +17,15 @@ pub enum Command {
     Get {
         id: String,
     },
-    /// One secret-free candidate row (same shape as `List`) plus the
-    /// override the calling Agent currently carries for that endpoint. Read
-    /// once by id before a switch; never paged, never the whole map.
+    /// Secret-free candidate row with the calling Agent's override.
     Target {
+        id: String,
+    },
+    /// Named switch preview: resolve an exact mailbox ID, then return the
+    /// target's route and candidate row plus the Host's relation facts and
+    /// the canonical actor and target mailbox IDs for confirmation.
+    TargetAgent {
+        agent: String,
         id: String,
     },
     Validate(Draft),
