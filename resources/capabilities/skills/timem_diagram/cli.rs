@@ -18,7 +18,7 @@ use std::{
 
 use crate::skill_cli::Client;
 
-const HELP: &str = "timem diagram — check and publish a diagram in the current Timem Session
+const HELP: &str = "timem diagram — check and publish a diagram in the current Timem Agent
 
   timem diagram draw mermaid    Read raw UTF-8 Mermaid from stdin; return a checked draft ID
   timem diagram draw svg        Read restricted UTF-8 SVG from stdin; return a checked draft ID

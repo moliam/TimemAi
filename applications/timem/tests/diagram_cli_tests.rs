@@ -23,6 +23,7 @@ fn diagram_cli_help_and_out_of_session_errors_do_not_start_a_host() {
     let help = invoke(&["--help"]);
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(help.status.success() && text.contains("draw") && text.contains("publish"));
+    assert!(text.contains("current Timem Agent"));
     for (args, reason) in [
         (&["draw", "svg"][..], "diagram_unavailable"),
         (&["publish", ID], "diagram_unavailable"),

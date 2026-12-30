@@ -1278,6 +1278,7 @@ fn cli_help_lists_all_env_backed_options() {
         "--space <absolute-path>        env TIMEM_SPACE; MEM directory, default under the user home"
     ));
     assert!(help.contains("timem --shell --space /absolute/path/to/mem"));
+    assert!(help.contains("Agent UI:"));
     assert!(help.contains("Attach selects the Host and Agent before prompting for the UI mode."));
     assert!(help.contains(
         "Non-interactive terminals default to ordinary; --once-json always uses ordinary."
