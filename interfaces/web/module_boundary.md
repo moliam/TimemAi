@@ -550,20 +550,29 @@ It must not contain:
   the entry renders once, in place, as `ChoiceReplyReceipt` — the question as
   text plus the outcome line (`choiceOutcomeLabel`, bilingual, undelivered
   picks named as such) — in the user bubble at the entry's own position, in
-  every Turn state, before the answer, with the bubble's delete affordance and
-  history row unchanged. Its work-stream echo is dropped, so there is one
-  copy. A settled card alone never opens the work frame or its "working"
-  header/timer (the frame visibility condition no longer reads settled
-  choices). A reply entry whose card the projection no longer carries (older
-  history) renders exactly as before (`[Supplement]` + verbatim text); a
-  settled card with no entry shows one bare receipt without header while the
-  Host projects the Turn as working — inside the work frame when it renders,
-  otherwise after the live answer area where the thread stays pinned; never
-  as a trailing summary once the Turn has ended (also after reconnect or
-  reload), and cancelling layout alone does not suppress it. Pending
-  questions are unaffected: while the Turn works the dock owns them, after
-  the answer they stay actionable in their usual position.
-  `user_message_history.ts` is untouched; anchors stay 1:1 with bubbles.
+  every Turn state, exactly once: while the stream layout owns the timeline
+  (stream mode, not archived) the work-stream echo renders it at the entry's
+  chronological place beside the live answer the thread follows — in a long
+  Turn the bubble at the top can be thousands of pixels away — and the bubble
+  omits the entry, keeping one history anchor and the echo's own delete
+  control for that entry; in frame layout the bubble renders it at the
+  entry's position and the echo is dropped. The history row text and
+  `user_message_history.ts` are unchanged (anchors stay 1:1). A settled card
+  alone never opens the work frame or its "working" header/timer (the frame
+  visibility condition no longer reads settled choices). A reply entry whose
+  card the projection no longer carries, or that is pending again, renders
+  exactly as before (`[Supplement]` + verbatim text) — and a Turn rerenders
+  when a referenced card changes or is evicted, even when that card belongs
+  to another Turn (`areTurnInteractionPropsEqual` compares the resolved
+  receipt of every entry that carries a `choice:` command id). A settled
+  card with no entry shows one bare receipt without header while the Host
+  projects the Turn as working — inside the work frame only while its stream
+  panel is expanded (a user-collapsed frame's folded panel carries pending
+  cards only), otherwise once after the live answer area where the thread
+  stays pinned; never as a trailing summary once the Turn has ended (also
+  after reconnect or reload), and cancelling layout alone does not suppress
+  it. Pending questions are unaffected: while the Turn works the dock owns
+  them, after the answer they stay actionable in their usual position.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a

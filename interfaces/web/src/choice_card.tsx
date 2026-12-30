@@ -1,9 +1,20 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, Check, Circle, Clock, LoaderCircle } from "lucide-react";
+import { createContext, useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, Check, Circle, Clock, LoaderCircle, Trash2 } from "lucide-react";
 import { useT } from "./i18n";
 import type { Choice, WebTurnUserEntry } from "./protocol";
 import { sessionTurnKey } from "./view_model";
 import "./choice_card.css";
+
+/** Where the work-stream echo of a Turn may resolve a reply entry into its
+ * receipt: the Turn's own `choicesByTurn` and session. Provided by the Turn
+ * article; null outside it, so an echo rendered elsewhere stays verbatim. */
+export const ChoiceReceiptContext = createContext<{
+  choicesByTurn: ReadonlyMap<string, Choice[]>;
+  sessionId: string;
+  /** Deletes the recorded reply entry where the stream echo shows it (the
+   * bubble's own per-message delete is absent there). */
+  deleteEntry?: (entry: WebTurnUserEntry) => void;
+} | null>(null);
 
 /** The Host stamps the reply of a settled Agent question onto the user entry
  * it records (`applications/timem/src/server/choice.rs`: `choice:{turn}:{card}`).
@@ -136,7 +147,7 @@ export function choiceOutcomeLabel(choice: Choice, t: typeof import("./i18n").t)
 /// block, so the user sees what was asked and what was sent without a card.
 /// Rendered in place of the user entry that carries the reply, so it is never
 /// a second copy and never needs its own frame or header.
-export function ChoiceReplyReceipt({ choice }: { choice: Choice }) {
+export function ChoiceReplyReceipt({ choice, onDelete }: { choice: Choice; onDelete?: () => void }) {
   const t = useT();
   const label = choiceOutcomeLabel(choice, t);
   if (!label) return null;
@@ -146,6 +157,9 @@ export function ChoiceReplyReceipt({ choice }: { choice: Choice }) {
     <div className="choice-reply-outcome">
       <Icon size={12} aria-hidden="true" />
       <span>{label}</span>
+      {/* In the work-stream echo the bubble's delete affordance is absent;
+          keep the recorded reply deletable where it is shown. */}
+      {onDelete && <button type="button" className="chat-message-delete user-message-delete" title="Delete this message from the conversation and raw chat log" aria-label="Delete user message" onClick={onDelete}><Trash2 size={13} /></button>}
     </div>
   </div>;
 }

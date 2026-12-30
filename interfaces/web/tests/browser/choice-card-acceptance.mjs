@@ -388,15 +388,18 @@ async function main() {
     await assertRestoredView("WebSocket reconnect");
     await browser.call("Page.reload");
     await assertRestoredView("page reload");
-    // 7. Stream mode, real Host shape: the reply is recorded on the asking Turn as a
-    //    supplement entry carrying `command_id: choice:{turn}:{card}`. One receipt replaces
-    //    that entry in the bubble, in place; no work header/timer, no second copy in the stream.
+    // 7. Stream mode, real Host shape. The reply was asked by an ALREADY ENDED Turn
+    //    (TURN_FINAL) and recorded on a new working Turn as a supplement entry carrying
+    //    `command_id: choice:{asking turn}:{card}`. In stream layout the work-stream echo
+    //    renders it as the one receipt at its chronological place, next to the live answer;
+    //    the bubble omits the entry (no verbatim text, no tag, one history anchor). The
+    //    receipt is found by the card's own Turn, never the entry's.
     await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "true"); window.dispatchEvent(new StorageEvent("storage", { key: "timem-web-stream-ui-mode-v1" }));`);
-    const streamChoice = choice({ id: "choice-stream", turn_id: TURN_STREAM, question: "先做哪一步？" });
-    const replyText = `先做哪一步？\n用户选择了第 2 项：先改实现`;
+    const streamChoice = choice({ id: "choice-stream", turn_id: TURN_FINAL, question: "先做哪一步？" });
+    const replyText = "先做哪一步？\n用户选择了第 2 项：先改实现";
     const streamTurn = { ...turn(TURN_STREAM, "working"), user_entries: [
       { kind: "task", text: "帮我推进", created_at_ms: now - 20_000 },
-      { kind: "supplement", text: replyText, created_at_ms: now - 5_000, command_id: `choice:${TURN_STREAM}:choice-stream` },
+      { kind: "supplement", text: replyText, created_at_ms: now - 5_000, command_id: `choice:${TURN_FINAL}:choice-stream` },
     ] };
     host.send({ type: "turn_updated", session_id: SESSION, turn: streamTurn });
     host.send({ type: "choice_updated", choice: { ...streamChoice, state: "answered", answer: { option_index: 1 } } });
@@ -405,29 +408,60 @@ async function main() {
       if (!turn) return null;
       const receipts = [...turn.querySelectorAll('[data-choice-receipt]')];
       const first = receipts[0];
+      const r = first?.getBoundingClientRect();
       return {
         receipts: receipts.length,
         inBubble: !!first?.closest('.turn-user-frame'),
-        inStream: !!first?.closest('.turn-work-item'),
+        inStreamTools: !!first?.closest('.turn-stream-tools'),
+        inViewport: !!r && r.top >= 0 && r.bottom <= window.innerHeight,
         question: first?.querySelector('.choice-reply-question')?.textContent ?? null,
         outcome: first?.querySelector('.choice-reply-outcome')?.textContent.trim() ?? null,
+        deleteButton: !!first?.querySelector('.user-message-delete'),
         verbatim: [...turn.querySelectorAll('.user-plain-text')].some((node) => node.textContent === ${JSON.stringify(replyText)}),
         supplementTag: [...turn.querySelectorAll('.turn-user-frame .turn-user-entry > span')].map((node) => node.textContent),
         frame: !!turn.querySelector('.turn-assistant-frame'), chip: !!turn.querySelector('.working-chip'), elapsed: !!turn.querySelector('.working-elapsed'),
         anchors: turn.querySelectorAll('[data-user-message-anchor]').length,
-        streamEcho: turn.querySelectorAll('.turn-work-item.user-supplement').length,
+        echoRows: turn.querySelectorAll('.turn-work-item.user-supplement').length,
       };
     })()`;
-    const streamed = await waitFor(async () => { const view = await browser.evaluate(streamView); return view?.receipts === 1 && view; }, "stream receipt replaces the recorded reply");
+    const streamed = await waitFor(async () => { const view = await browser.evaluate(streamView); return view?.receipts === 1 && view; }, "stream receipt at the recorded reply's echo");
     // Locale is English since step 6; the question is the Host's own text either way.
-    assert(streamed.inBubble && !streamed.inStream && streamed.question === "先做哪一步？" && (streamed.outcome === "已选：先改实现" || streamed.outcome === "You chose: 先改实现"), `receipt in the bubble: question visible, styled outcome: ${JSON.stringify(streamed)}`);
-    assert(!streamed.verbatim && !streamed.supplementTag.includes("[补充]") && streamed.anchors === 1 && streamed.streamEcho === 0, `no verbatim supplement, no tag, one anchor, no stream echo: ${JSON.stringify(streamed)}`);
+    assert(!streamed.inBubble && streamed.inStreamTools && streamed.inViewport && streamed.question === "先做哪一步？" && (streamed.outcome === "已选：先改实现" || streamed.outcome === "You chose: 先改实现"), `one receipt in the live stream echo, in view: question visible, styled outcome: ${JSON.stringify(streamed)}`);
+    assert(!streamed.verbatim && !streamed.supplementTag.includes("[补充]") && !streamed.supplementTag.includes("[Supplement]") && streamed.anchors === 1 && streamed.echoRows === 1 && streamed.deleteButton, `no verbatim/tag in the bubble, one anchor, one echo row carrying the receipt and its delete: ${JSON.stringify(streamed)}`);
     assert(!streamed.frame && !streamed.chip && !streamed.elapsed, `no legacy working header/timer over the receipt: ${JSON.stringify(streamed)}`);
+    // The receipt follows its referenced card across Turns: when the asking Turn's card is no
+    // longer settled, this Turn's entry must fall back to the verbatim rendering at once.
+    host.send({ type: "choice_updated", choice: { ...streamChoice, state: "pending" } });
+    const fellBack = await waitFor(async () => { const view = await browser.evaluate(streamView); return view.receipts === 0 && view.verbatim && view; }, "referenced card change rerenders the reply entry as verbatim");
+    assert(fellBack.echoRows === 1 && !fellBack.deleteButton, `verbatim echo row, no receipt delete: ${JSON.stringify(fellBack)}`);
+    host.send({ type: "choice_updated", choice: { ...streamChoice, state: "answered", answer: { option_index: 1 } } });
+    await waitFor(async () => (await browser.evaluate(streamView))?.receipts === 1, "receipt restored with the referenced card");
     host.send({ type: "turn_updated", session_id: SESSION, turn: { ...streamTurn, state: "finished", final_answer: "这是最终答复。", completion: { stop_reason: "EndTurn" } } });
     host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN_STREAM, outcome: { text: "这是最终答复。", message_id: `msg-${TURN_STREAM}`, completion: { stop_reason: "EndTurn" } } });
-    const ended = await waitFor(async () => { const view = await browser.evaluate(streamView); const answer = await browser.evaluate(`document.querySelector('article[data-turn-id="${TURN_STREAM}"] .turn-final-delivery')?.textContent ?? ''`); return answer.includes("这是最终答复") && { ...view, answer }; }, "stream turn finished");
-    assert(ended.receipts === 1 && ended.inBubble && !ended.inStream && ended.streamEcho === 0 && !ended.frame, `after the end the one receipt stays before the answer, nothing trails: ${JSON.stringify(ended)}`);
-    console.log("PASS choice-card acceptance: working answered/timed-out/cancelled receipts without a header; final pending/custom confirmation; no settled receipts after no-answer finish, reconnect or reload; stream mode: recorded reply becomes one receipt in the bubble; 390px zh/en");
+    const ended = await waitFor(async () => { const view = await browser.evaluate(streamView); const answer = await browser.evaluate(`(() => { const a = document.querySelector('article[data-turn-id="${TURN_STREAM}"] .turn-final-delivery'); const rc = document.querySelector('article[data-turn-id="${TURN_STREAM}"] [data-choice-receipt]'); return { text: a?.textContent ?? '', before: !!a && !!rc && !!(a.compareDocumentPosition(rc) & Node.DOCUMENT_POSITION_PRECEDING) }; })()`); return answer.text.includes("这是最终答复") && { ...view, answer }; }, "stream turn finished");
+    assert(ended.receipts === 1 && ended.inStreamTools && !ended.inBubble && ended.echoRows === 1 && ended.answer.before && !ended.frame, `after the end the one receipt stays in the stream before the answer, nothing trails: ${JSON.stringify(ended)}`);
+
+    // 8. Archive (non-stream) layout, working Turn, one settled card and no recorded entry:
+    //    the bare receipt sits in the work frame; when the user collapses the frame (its folded
+    //    panel carries pending cards only) the receipt must not vanish — it moves outside.
+    await browser.evaluate(`localStorage.setItem("timem-web-stream-ui-mode-v1", "false"); localStorage.setItem("timem-web-stream-archive-v1", "true");`);
+    const bare = choice({ id: "choice-bare", turn_id: TURN_WORK, question: "折叠后还在吗？" });
+    const bareSnapshot = makeSnapshot([bare]);
+    bareSnapshot.choices[0] = { ...bare, state: "answered", answer: { option_index: 0 } };
+    host.setSnapshot(bareSnapshot);
+    await browser.call("Page.reload");
+    const bareView = `(() => {
+      const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]');
+      const rc = turn?.querySelector('[data-choice-receipt]');
+      const r = rc?.getBoundingClientRect();
+      return { receipts: turn?.querySelectorAll('[data-choice-receipt]').length ?? 0, inFrame: !!rc?.closest('.turn-assistant-frame'), inPanel: !!rc?.closest('.turn-work-scroll'), inViewport: !!r && r.top >= 0 && r.bottom <= window.innerHeight, collapsed: !!turn?.querySelector('.turn-assistant-frame.collapsed-work'), streamTools: !!turn?.querySelector('.turn-stream-tools') };
+    })()`;
+    const expandedView = await waitFor(async () => { const v = await browser.evaluate(bareView); return v.receipts === 1 && !v.collapsed && v; }, "archive layout: settled card without entry shows the bare receipt");
+    assert(expandedView.inFrame && expandedView.inPanel && !expandedView.streamTools, `archive layout keeps the bare receipt inside the visible work panel: ${JSON.stringify(open)}`);
+    await browser.evaluate(`document.querySelector('article[data-turn-id="${TURN_WORK}"] .work-collapse-toggle').click()`);
+    const folded = await waitFor(async () => { const v = await browser.evaluate(bareView); return v.collapsed && v; }, "frame collapsed by the user");
+    assert(folded.receipts === 1 && !folded.inPanel && folded.inViewport, `a collapsed frame does not swallow the bare receipt: ${JSON.stringify(folded)}`);
+    console.log("PASS choice-card acceptance: working answered/timed-out/cancelled receipts without a header (also when the frame is collapsed); final pending/custom confirmation; no settled receipts after no-answer finish, reconnect or reload; stream mode: recorded reply is one receipt at its stream echo, in view, cross-Turn card followed; 390px zh/en");
   } finally {
     await browser.close();
     await host.close();

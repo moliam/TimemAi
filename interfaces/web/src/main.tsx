@@ -9,7 +9,7 @@ import { GlobeCheck } from "./globe_check_icon";
 import { externalInputMark, type ExternalInputMark } from "./view_model";
 import { t as i18nT, type StringKey, type TFunction } from "./i18n";
 import { ExternalAccessPanel } from "./external_access_panel";
-import { ChoiceCard, ChoiceReplyReceipt, choiceSettledForEntry, type ChoiceReply } from "./choice_card";
+import { ChoiceCard, ChoiceReceiptContext, ChoiceReplyReceipt, choiceCommandRef, choiceSettledForEntry, type ChoiceReply } from "./choice_card";
 import { compactThinkingTail } from "./thinking_preview";
 import { MailboxIcon, MailboxInvocation, MemoryIcon, MemorySearchIcon, MemorySearchInvocation, ReadFileIcon, ReadFileInvocation, RunBashEditIcon, RunBashEditInvocation, SelfToolIcon, SelfToolInvocation, TimerInvocation, TimerToolIcon, WaitEventIcon, WaitEventInvocation } from "./tool_invocation";
 import { ToolBanner, ToolBannerDetails } from "./tool_banner";
@@ -15304,9 +15304,9 @@ const TurnInteraction = memo(function TurnInteraction({
           ({ entry }) =>
             entry.kind === "supplement" || isStreamMailEntry(entry),
         )
-        // A settled Agent question is receipted by its own user entry in the
-        // bubble: the stream echo would be a second copy.
-        .filter(({ entry }) => !choiceSettledForEntry(entry, choicesByTurn, sessionId))
+        // A settled Agent question's reply stays in the stream: in stream
+        // layout the echo is where its receipt renders (chronological, next
+        // to the live answer), and the bubble omits the entry — one copy.
         .map(({ entry, roleIndex }) => ({
           type: "supplement" as const,
           key: `user-supplement-${entry.created_at_ms}-${roleIndex}`,
@@ -15324,7 +15324,7 @@ const TurnInteraction = memo(function TurnInteraction({
             timelineSeq: entry.timeline_seq,
           },
         })),
-    [sessionId, turn.turn_id, turn.user_entries, choicesByTurn],
+    [sessionId, turn.turn_id, turn.user_entries],
   );
   const timelineItems = useMemo(
     () =>
@@ -15658,15 +15658,40 @@ const TurnInteraction = memo(function TurnInteraction({
   // runtime request or an Agent question; collapsed frames render them outside.
   const pendingCards = [...decisionCards, ...choiceCards("working")];
   // A settled question without its reply entry keeps visible feedback without
-  // a header: inside the work frame when the frame renders (archive layout),
-  // otherwise once after the live answer area (stream layout, where the frame
-  // is archived). The two slots are mutually exclusive, never two copies, and
-  // neither renders once the Turn has ended.
+  // a header: inside the work frame when the frame's stream panel renders
+  // (archive layout), otherwise once after the live answer area (stream
+  // layout, where the frame is archived; also when the user collapsed the
+  // frame, whose folded panel carries pending cards only). The two slots are
+  // mutually exclusive, never two copies, and neither renders once the Turn
+  // has ended.
   const workFrameShown = showWorkFrame && (!streamRetentionActive || (turn.state !== "working" && streamArchive) || decisions.length > 0);
-  const settledReceiptsInFrame = workFrameShown ? unreceiptedReceipts : [];
-  const settledReceiptsOutsideFrame = workFrameShown ? [] : unreceiptedReceipts;
+  const settledReceiptsInFrame = workFrameShown && workStreamVisible ? unreceiptedReceipts : [];
+  const settledReceiptsOutsideFrame = settledReceiptsInFrame.length > 0 ? [] : unreceiptedReceipts;
+  // A recorded reply renders exactly once: in stream layout the work-stream
+  // echo owns it (chronological, beside the live answer the thread follows);
+  // in frame layout the user bubble owns it, at the entry's own position.
+  const receiptInStream = streamRetentionActive;
+  const receiptScope = useMemo(
+    () => ({
+      choicesByTurn,
+      sessionId,
+      // The stream echo has no bubble hover control: the receipt carries the
+      // same per-message delete the bubble offers for the recorded entry.
+      deleteEntry: receiptInStream
+        ? (entry: WebTurnUserEntry) => onRequestMessageDelete({
+            sessionId,
+            turnId: turn.turn_id,
+            role: "user",
+            roleIndex: turn.user_entries.indexOf(entry),
+            preview: entry.text,
+          })
+        : undefined,
+    }),
+    [choicesByTurn, sessionId, receiptInStream, onRequestMessageDelete, turn.turn_id, turn.user_entries],
+  );
   return (
     <ArtifactScope value={scope}>
+    <ChoiceReceiptContext value={receiptScope}>
     <article
       className={`turn-interaction ${isWorking ? "active" : "completed"}`}
       data-turn-id={turn.turn_id}
@@ -15697,10 +15722,12 @@ const TurnInteraction = memo(function TurnInteraction({
                 >
                   <Trash2 size={13} />
                 </button>
-                {choiceSettledForEntry(entry, choicesByTurn, sessionId) ? (
-                  <ChoiceReplyReceipt choice={choiceSettledForEntry(entry, choicesByTurn, sessionId)!} />
-                ) : (
-                  <UserEntryContent entry={entry} />
+                {receiptInStream && choiceSettledForEntry(entry, choicesByTurn, sessionId) ? null : (
+                  choiceSettledForEntry(entry, choicesByTurn, sessionId) ? (
+                    <ChoiceReplyReceipt choice={choiceSettledForEntry(entry, choicesByTurn, sessionId)!} />
+                  ) : (
+                    <UserEntryContent entry={entry} />
+                  )
                 )}
                 {systemKind === "mailbox" ? null : <time
                   className="turn-entry-time"
@@ -15976,6 +16003,7 @@ const TurnInteraction = memo(function TurnInteraction({
       {settledReceiptsOutsideFrame}
       {choiceCards("final")}
     </article>
+    </ChoiceReceiptContext>
     </ArtifactScope>
   );
 }, areTurnInteractionPropsEqual);
@@ -16011,14 +16039,24 @@ function areTurnInteractionPropsEqual(
     );
   });
   if (!decisionsEqual) return false;
-  // Only this turn's questions matter; other turns' choice updates must not rerender it.
+  // Only this turn's own questions matter; other turns' choice updates must
+  // not rerender it — except the cards this turn's recorded replies point to
+  // (a reply that landed after its Turn ended references the asking Turn's
+  // card). A changed or evicted referenced card changes the receipt (or the
+  // verbatim fallback), so those references take part in the comparison.
   const key = sessionTurnKey(previous.sessionId, previous.turn.turn_id);
   const before = previous.choicesByTurn.get(key) ?? EMPTY_CHOICES;
   const after = next.choicesByTurn.get(key) ?? EMPTY_CHOICES;
-  return before.length === after.length && before.every((choice, index) => {
+  const ownEqual = before.length === after.length && before.every((choice, index) => {
     const nextChoice = after[index];
     return choice === nextChoice &&
       previous.pendingChoiceIds.has(choice.id) === next.pendingChoiceIds.has(nextChoice.id);
+  });
+  if (!ownEqual) return false;
+  return previous.turn.user_entries.every((entry) => {
+    if (!choiceCommandRef(entry)) return true;
+    return choiceSettledForEntry(entry, previous.choicesByTurn, previous.sessionId)
+      === choiceSettledForEntry(entry, next.choicesByTurn, next.sessionId);
   });
 }
 
@@ -18406,6 +18444,10 @@ function LiveTurnUsage({ turn }: { turn: WebTurn }) {
 }
 
 function ActivityView({ activity, enterPulse = false }: { activity: Activity; enterPulse?: boolean }) {
+  const receiptScope = useContext(ChoiceReceiptContext);
+  const receiptChoice = activity.kind === "user_supplement" && activity.userEntry && receiptScope
+    ? choiceSettledForEntry(activity.userEntry, receiptScope.choicesByTurn, receiptScope.sessionId)
+    : null;
   if (activity.kind === "published_diagram" && activity.artifactId)
     return <div className="markdown-body"><PublishedArtifact id={activity.artifactId} /></div>;
   if (activity.kind === "reasoning_notice")
@@ -18431,7 +18473,8 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
     return <WorkFileNotice activity={activity} />;
   if (activity.kind === "model_service_issue")
     return <ModelServiceIssueNotice activity={activity} />;
-  if (activity.kind === "user_supplement")
+  if (activity.kind === "user_supplement") {
+    const receiptEntry = activity.userEntry;
     return (
       <div className={`turn-work-item user-supplement${activity.userEntry && isOutgoingMailEntry(activity.userEntry) ? " mail-out" : ""}`}>
         <span className="activity-mark" aria-hidden="true">
@@ -18441,13 +18484,23 @@ function ActivityView({ activity, enterPulse = false }: { activity: Activity; en
         </span>
         <div className="user-supplement-line">
           {activity.userEntry ? (
-            <UserEntryContent entry={activity.userEntry} />
+            // A recorded Agent-question reply renders as its receipt here in
+            // stream layout (the bubble omits the entry), verbatim otherwise.
+            receiptChoice ? (
+              <ChoiceReplyReceipt
+                choice={receiptChoice}
+                onDelete={receiptScope?.deleteEntry && receiptEntry ? () => receiptScope.deleteEntry!(receiptEntry) : undefined}
+              />
+            ) : (
+              <UserEntryContent entry={activity.userEntry} />
+            )
           ) : (
             activity.detail && <UserText text={activity.detail} />
           )}
         </div>
       </div>
     );
+  }
   if (activity.tone === "action") return <ToolActivity activity={activity} />;
   return (
     <div

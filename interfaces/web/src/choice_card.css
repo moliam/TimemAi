@@ -52,3 +52,8 @@
 /* In the work stream the row keeps the supplement's user font and size; the
    outcome line is smaller and muted so question and answer read apart. */
 .turn-work-item.user-supplement .choice-reply-outcome { font-family: var(--ui-font); font-weight: 500; }
+/* The stream echo has no bubble to hover: the receipt's own delete control
+   sits at the end of the outcome line, always reachable, never over text. */
+.choice-reply-receipt > .choice-reply-outcome { position: relative; padding-right: 30px; }
+.choice-reply-receipt > .choice-reply-outcome > .user-message-delete { top: -4px; right: 0; opacity: 1; }
+.choice-reply-receipt > .choice-reply-outcome > .user-message-delete:focus-visible { opacity: 1; }

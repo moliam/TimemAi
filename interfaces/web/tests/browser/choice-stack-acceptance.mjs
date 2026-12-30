@@ -348,6 +348,48 @@ console.log("STEP ⑤ receipt");
     host.send({ type: "choice_updated", choice: choiceN(3, { state: "pending" }) });
     { const cs = await browser.evaluate(`(() => { const row = document.querySelector('.choice-reply-receipt[data-choice-id="choice-1"]'); const cs = getComputedStyle(row); return { border: cs.borderStyle, bg: cs.backgroundColor, heading: !!row.querySelector('h2'), options: !!row.querySelector('.choice-option') }; })()`); assert(cs.border === "none" && cs.bg === "rgba(0, 0, 0, 0)" && !cs.heading && !cs.options, `receipt has no frame: ${JSON.stringify(cs)}`); }
 
+console.log("STEP ⑤b recorded reply in a long live stream");
+    // ⑤b The real Host shape in THIS 900-action geometry: the user answers the waiting
+    //    question from the dock; the Host records a reply entry (`command_id: choice:{turn}:{card}`)
+    //    on the long working Turn and publishes the settled card. The one receipt must be
+    //    in the viewport next to the live action (the work-stream echo at its chronological
+    //    place), not only in the bubble at the top of the Turn, thousands of pixels up.
+    const longTurn = makeSnapshot([]).sessions[0].turns.find((candidate) => candidate.turn_id === TURN_WORK);
+    //    (The waiting `choice-3` is answered from the dock's queue; the open `choice-2`
+    //    stays open so the following decision step still sees the same stack.)
+    const recordedText = "第 3 个问题：要用哪个目录？\n用户选择了第 1 项：选项甲3";
+    host.send({ type: "turn_updated", session_id: SESSION, turn: { ...longTurn, user_entries: [
+      ...longTurn.user_entries,
+      { kind: "supplement", text: recordedText, created_at_ms: now + 500, command_id: `choice:${TURN_WORK}:choice-3` },
+    ] } });
+    host.send({ type: "choice_updated", choice: choiceN(3, { state: "answered", answer: { option_index: 0 } }) });
+    const recorded = await waitFor(async () => {
+      const v = await browser.evaluate(`(() => {
+        const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]');
+        const receipts = [...(turn?.querySelectorAll('[data-choice-receipt]') ?? [])];
+        const target = receipts.find((node) => node.dataset.choiceId === 'choice-3');
+        const r = target?.getBoundingClientRect();
+        const bubble = turn?.querySelector('.turn-user-frame');
+        return {
+          receipts: receipts.length,
+          target: !!target,
+          inEcho: !!target?.closest('.turn-stream-tools .turn-work-item.user-supplement'),
+          inBubble: !!target?.closest('.turn-user-frame'),
+          inViewport: !!r && r.top >= 0 && r.bottom <= window.innerHeight,
+          outcome: target?.querySelector('.choice-reply-outcome')?.textContent.trim() ?? null,
+          verbatimInBubble: [...(bubble?.querySelectorAll('.user-plain-text') ?? [])].some((node) => node.textContent === ${JSON.stringify(recordedText)}),
+          bubbleTop: bubble ? Math.round(bubble.getBoundingClientRect().top) : null,
+          composerTop: Math.round(document.querySelector('.composer textarea').getBoundingClientRect().top),
+        };
+      })()`);
+      return v.target && v.inViewport && /已选：选项甲3|You chose: 选项甲3/.test(v.outcome ?? "") && v; }, "recorded reply receipt in the live stream, in view");
+    assert(recorded.receipts === 2 && recorded.inEcho && !recorded.inBubble && /已选：选项甲3|You chose: 选项甲3/.test(recorded.outcome ?? "") && !recorded.verbatimInBubble, `one receipt at the stream echo, none in the bubble: ${JSON.stringify(recorded)}`);
+    assert(recorded.bubbleTop !== null && recorded.bubbleTop < 0, `discriminating geometry: the bubble (top ${recorded.bubbleTop}) is off-screen while the receipt is in view`);
+    { const echo = await browser.evaluate(`(() => { const row = document.querySelector('.turn-stream-tools .turn-work-item.user-supplement:has([data-choice-receipt][data-choice-id="choice-3"])'); return { rows: document.querySelectorAll('.turn-stream-tools .turn-work-item.user-supplement').length, deleteButton: !!row?.querySelector('.user-message-delete'), anchors: document.querySelector('article[data-turn-id="${TURN_WORK}"]').querySelectorAll('[data-user-message-anchor]').length }; })()`); assert(echo.rows === 1 && echo.deleteButton && echo.anchors === 1, `one echo row with the receipt and its delete, one history anchor: ${JSON.stringify(echo)}`); }
+    // Restore the stack the following steps expect: choice-3 waits again (its recorded
+    // entry then shows verbatim, as an entry whose card is not settled always does).
+    host.send({ type: "choice_updated", choice: choiceN(3, { state: "pending" }) });
+    await waitFor(async () => { const v = await browser.evaluate(state); return /2 \/ 3/.test(v.headText) && v.queue.length === 1 && v; }, "choice-3 waiting again");
 console.log("STEP ⑥ decision");
     // ⑥ Decisions untouched: a runtime request keeps its card and reply path in the same dock.
     host.send({ type: "core_topic", session_id: SESSION, turn_id: TURN_WORK, turn_event_id: "tev-1", event: { session_id: SESSION, worker_id: "worker-1", context_id: "context-1", topic: { name: "core.user.approval.request" }, state: { name: "waiting_user" }, payload: { request_id: "req-1", request: { message: "允许运行 cargo test 吗？" } } } });
