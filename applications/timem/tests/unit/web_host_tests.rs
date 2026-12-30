@@ -9751,7 +9751,21 @@ fn a_role_prompt_reaches_the_worker_only_while_the_member_has_its_role() {
     }
     {
         let prompts = outsider_prompts.lock().unwrap();
-        assert!(!prompts[0].contains("additional system prompt"));
+        // The static Guide describes additional prompts for everyone. The
+        // outsider must receive neither a resident section nor any team text.
+        let (_, dynamic) = agent_core::prompt_cache::split_prompt(&prompts[0]);
+        assert!(!dynamic.contains("additional system prompt"));
+        for marker in [
+            "TEAM_RULE",
+            "ADMIN_EDITED",
+            "WORKER_EDITED",
+            "ADMIN_ROLE",
+            "WORKER_ROLE",
+            "OTHER_ROLE",
+            "OTHER_WORKER",
+        ] {
+            assert!(!prompts[0].contains(marker), "outsider received {marker}");
+        }
     }
     // The member's own prompt and the team prompt stay editable on their
     // own: neither edit touches the role prompt.
