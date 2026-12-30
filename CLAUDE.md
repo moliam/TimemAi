@@ -5,6 +5,7 @@ TimemAi 是本地优先的 AI Agent。Rust 工作区只交付一个 `timem`，�
 
 先读仓库契约 [AGENTS.md](AGENTS.md)，进入模块再读该目录 `module_boundary.md`。本文件是导航和工作习惯，不替代契约。
 ## 文档导航
+- 外部协作从[开发 Agent 任务地图](docs/contributor-agent-guide.md)进入；不要求具备维护者的本地记忆或历史对话。
 - 从[文档总览](docs/README.md)定位现行文档。用户操作看[安装与配置](docs/install-and-configuration.md)，开发与验收看[开发验证](docs/development.md)和[测试策略](docs/test-strategy.md)。
 - 归属和依赖看[项目布局](docs/semantic-project-layout.md)；状态与交互看[架构](docs/architecture.md)和[Core/UI 协议](docs/core-ui-topic-protocol.md)。
 - 接入点看[模型接入点架构](docs/model-endpoint-architecture.md)，内置指引与用户 Skill 看[Skill 说明](docs/session-skills.md)。产品操作不能依赖源码或本地知识库。

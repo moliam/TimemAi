@@ -6,6 +6,7 @@
 [产品入口](README.md)面向用户，[架构](docs/architecture.md)与模块边界描述现行契约，
 [开发验证](docs/development.md)说明构建和门禁。修改行为或迁移文档时，同步入口、引用和测试证据；
 历史发布说明只记录当时版本，不作为当前操作指南。
+首次参与开发的 Agent 可按[任务地图](docs/contributor-agent-guide.md)定位源码、边界与测试。
 
 ## 1. 目录结构与归属
 
