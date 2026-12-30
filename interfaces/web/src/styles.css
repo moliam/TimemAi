@@ -4356,8 +4356,6 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 .codex-dialog header, .codex-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 16px; }
 .codex-dialog footer { justify-content: flex-end; flex-wrap: wrap; }
 .codex-sentence { user-select: text; margin: 12px 0 18px; font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
-.codex-dialog [role=alert] { display: block; margin: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
-.codex-dialog textarea { display: block; width: 100%; resize: vertical; padding: 8px; color: inherit; background: var(--management-card); border: 1px solid var(--management-border); border-radius: 6px; font: 12px/1.5 monospace; }
 .endpoint-settings-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; }
 .endpoint-settings-toolbar > span { color: #8a9791; font-size: 11px; }
 .endpoint-settings-toolbar > div, .settings-inline-actions { display: flex; align-items: center; gap: 7px; }

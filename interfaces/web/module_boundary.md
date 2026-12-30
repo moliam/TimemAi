@@ -622,7 +622,7 @@ The browser may understand every public topic field and choose its own visual
 representation. It must not merge events from different session or request ids.
 
 
-The endpoint settings header, including the empty list, offers a local Codex setup prompt. Load the built-in `local-proxy-workflow.md` as a lazy raw asset on dialog open; copy the visible `timem --codex-guide` sentence alone or separately copy the fixed setup request plus full guide, with a selectable fallback on denial. No endpoint data, private paths, network model, or configuration mutation. Changes to the shared guide require rebuilding Web dist.
+The endpoint settings dialog (also available with no endpoints) asks the Host to prepare its Codex guide via same-origin `POST /api/codex-guide` with the active `space_dir`. Only the returned absolute Host path enters the one selectable, copyable sentence. Never bundle, display or copy the guide itself. Cancel on close, disconnect or space change; failure offers retry, not a guessed path.
 
 Endpoint authoring uses Host endpoint reports and the scoped confirmation/resolution topics. The advanced mapping editor holds only a local JSON draft; the Client neither applies it optimistically nor validates gateway-specific wire semantics.
 

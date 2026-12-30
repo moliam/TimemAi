@@ -143,9 +143,18 @@ async function startHost(session, resourceCaps = DEFAULT_CAPS) {
     ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2",
     ".ttf": "font/ttf", ".svg": "image/svg+xml",
   };
+  let guideRequests = 0;
   const server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, "http://localhost").pathname;
+      if (pathname === '/api/codex-guide') {
+        let payload = '';
+        for await (const chunk of request) payload += chunk;
+        assert(request.method === 'POST' && JSON.parse(payload).space_dir === '/tmp/timem-ui-test', 'active Host space');
+        response.writeHead(++guideRequests === 1 ? 409 : 200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({path: guideRequests === 1 ? '/stale' : '/Host/中文 空间/timem-codex-guide.md'}));
+        return;
+      }
       const file = resolve(root, "dist", pathname === "/" ? "index.html" : pathname.slice(1));
       assert(file.startsWith(resolve(root, "dist")), "unsafe asset path");
       const body = await readFile(file);
@@ -413,8 +422,6 @@ async function saveActionFlow() {
     assert(reference.radius === enabled.radius && reference.border === enabled.border && reference.fontSize === enabled.fontSize, "caps geometry matches other Settings save actions");
 
     // Fresh space: copying the setup prompt must not require an endpoint or a working model.
-    const guide = await readFile(resolve(root, '../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md'), 'utf8');
-    const prompt = '请按下面的指南，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。\n\n' + guide;
     await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === '模型接入点')).click()`);
     await waitFor(() => browser.evaluate(`document.querySelector('.codex-guide')?.textContent === '我要搭建 codex接入点'`), 'Codex help entry');
     assert(await browser.evaluate(`!document.querySelector('.endpoint-settings-row')`), 'no endpoint required');
@@ -423,23 +430,25 @@ async function saveActionFlow() {
       for (const type of ['keyDown','keyUp']) await browser.call('Input.dispatchKeyEvent', {type, key, windowsVirtualKeyCode, text: type === "keyDown" && key === "Enter" ? "\r" : ""});
     };
     await press('Enter', 13);
-    await waitFor(() => browser.evaluate(`!!document.querySelector('.codex-dialog[open] .secondary:enabled')`), 'Codex help dialog');
+    await waitFor(() => browser.evaluate(`document.querySelector('.codex-dialog .primary')?.textContent === '重试'`), 'stale response offers retry');
+    assert(await browser.evaluate(`!document.querySelector('.codex-dialog').textContent.includes('/stale')`), 'no stale path');
+    await press('Enter', 13);
+    await waitFor(() => browser.evaluate(`document.querySelector('.codex-dialog .primary')?.textContent === '复制这句话'`), 'Codex help dialog');
     assert(await browser.evaluate(`!window.copiedGuide && document.querySelector('#codex-title').textContent === '请复制这句话给 Codex' && document.activeElement.matches('.codex-dialog .primary')`), 'opens without copying and focuses primary action');
     const sentence = await browser.evaluate(`document.querySelector('.codex-sentence').textContent`);
     await press('Enter', 13);
     await waitFor(() => browser.evaluate(`document.querySelector('.codex-dialog .primary')?.textContent.includes('已复制')`), 'copy confirmation');
-    assert(sentence.includes('timem --codex-guide') && await browser.evaluate('window.copiedGuide') === sentence, 'copies visible sentence only');
-    await browser.evaluate(`document.querySelector('.codex-dialog .secondary').click()`);
-    assert(await browser.evaluate('window.copiedGuide') === prompt, 'copied prefix and complete unmodified guide only');
+    assert(sentence === '请按「/Host/中文 空间/timem-codex-guide.md」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。' && await browser.evaluate('window.copiedGuide') === sentence, 'copies only the visible Host sentence');
+    assert(await browser.evaluate(`document.querySelectorAll('.codex-dialog footer button').length === 1`), 'single copy action');
     await browser.call('Emulation.setDeviceMetricsOverride', {width:320,height:568,deviceScaleFactor:1,mobile:false});
-    await browser.evaluate(`navigator.clipboard.writeText=async()=>{throw new Error('denied')};document.execCommand=()=>false;document.querySelector('.codex-dialog .secondary').click()`);
-    await waitFor(() => browser.evaluate(`!!document.querySelector('.codex-dialog [role=alert]')`), 'clipboard fallback');
+    await browser.evaluate(`navigator.clipboard.writeText=async()=>{throw new Error('denied')};document.execCommand=()=>false;document.querySelector('.codex-dialog .primary').click()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('.codex-dialog .primary')?.textContent.includes('手动复制')`), 'clipboard fallback');
     assert(await browser.evaluate(`(() => {const d=document.querySelector('.codex-dialog');return d.scrollWidth<=d.clientWidth && d.offsetWidth<=innerWidth && !d.textContent.includes('已复制')})()`), 'narrow dialog fits without false success');
-    assert(await browser.evaluate(`(() => {const el=document.querySelector('.codex-dialog textarea[readonly]');el.focus();return el.value.slice(el.selectionStart,el.selectionEnd)})()`) === prompt, 'manual selection includes the complete guide');
+    assert(await browser.evaluate(`(() => {const el=document.querySelector('.codex-sentence');window.getSelection().selectAllChildren(el);return window.getSelection().toString()})()`) === sentence, 'manual selection includes only the same sentence');
     await press('Escape', 27);
     await browser.call('Emulation.clearDeviceMetricsOverride');
     await waitFor(() => browser.evaluate(`!document.querySelector('.codex-dialog') && document.activeElement.matches('.codex-guide')`), 'Escape restores help trigger');
-    console.log('PASS empty endpoint settings: keyboard, Codex sentence, exact guide bytes and narrow selectable fallback');
+    console.log('PASS empty endpoint settings: keyboard, retry, Host path only and narrow selectable fallback');
 
     // Light theme keeps the same coordinated surface language.
     await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === '外观')).click()`);

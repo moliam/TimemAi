@@ -1,4 +1,3 @@
-/// <reference types="vite/client" />
 import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
 import { TeamRolesConfirmDialog, projectedRoleLabel } from "./session_team_roles_confirm";
 import { TeamCreateDialog, TeamMembersDialog } from "./session_team_create";
@@ -447,7 +446,7 @@ import { useSessionTimelineBlocks } from "./session_navigation";
 import { TeamBranches } from "./team_branches";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
 import { observeTimelineContent, requestTimelineNavigationWork } from "./timeline_navigation_work";
-import { copyTextToClipboard, selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
+import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
 import { resultTailLines } from "./result_preview";
 import "./styles.css";
 
@@ -6748,6 +6747,7 @@ function TimemApp() {
               endpointImportIssues={endpointImportIssues}
               onScanEndpointImport={scanModelEndpointImport}
               onImportEndpoints={importModelEndpoints}
+              guideSpace={runtimeLocked || pendingMemReset ? "" : server?.mem.space_dir ?? ""}
               endpointShareTransport={endpointShareTransport}
               revealedEndpointApiKeys={revealedEndpointApiKeys}
               revealedEndpointHeaders={revealedEndpointHeaders}
@@ -20252,6 +20252,7 @@ type SettingsCenterProps = {
   endpointImportIssues: string[];
   onScanEndpointImport: (codexDir: string, claudeDir: string) => void;
   onImportEndpoints: (candidateIds: string[]) => void;
+  guideSpace: string;
   endpointShareTransport: ShareTransport;
   revealedEndpointApiKeys: Record<string, string>;
   revealedEndpointHeaders: Record<string, Record<string, string>>;
@@ -20958,6 +20959,7 @@ const SettingsCenter = memo(function SettingsCenter(
             {section === "endpoints" && (
               <EndpointSettingsPane
                 key={`${connected}:${memPath}`}
+                guideSpace={props.guideSpace}
                 shareTransport={endpointShareTransport}
                 catalog={catalog}
                 providers={providers}
@@ -22126,71 +22128,81 @@ const SettingsCenter = memo(function SettingsCenter(
   );
 });
 
-function CodexGuideCopy() {
+function CodexGuideCopy({ space }: { space: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   return <>
-    <button type="button" className="secondary compact codex-guide" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+    <button type="button" className="secondary compact codex-guide" aria-haspopup="dialog" disabled={!space} onClick={() => setOpen(true)}>
       {t("endpoints.codexHelp")}
     </button>
-    {open && <CodexGuideDialog onClose={() => setOpen(false)} />}
+    {open && <CodexGuideDialog space={space} onClose={() => setOpen(false)} />}
   </>;
 }
 
-function CodexGuideDialog({ onClose }: { onClose: () => void }) {
+function CodexGuideDialog({ space, onClose }: { space: string; onClose: () => void }) {
   const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [guide, setGuide] = useState<string | null>(null);
-  const [copying, setCopying] = useState(false);
-  const [copied, setCopied] = useState<"sentence" | "full" | null>(null);
-  const [manual, setManual] = useState("");
+  const [path, setPath] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const sentence = path ? t("endpoints.codexSentence", { path }) : "";
+  const { copy, copyLabel, copyState } = useTimedClipboardCopy(sentence, {
+    idle: t("endpoints.codexCopy"), copied: t("endpoints.shareCopied"), failed: t("endpoints.codexManual"),
+  });
   useEffect(() => {
-    dialog.current?.showModal();
-    dialog.current?.querySelector<HTMLButtonElement>(".primary")?.focus();
-    // Prepare static text before the click to preserve the clipboard gesture in Safari.
-    import("../../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md?raw")
-      .then(({ default: text }) => setGuide(text), () => setGuide(""));
+    const modal = dialog.current!;
+    modal.showModal();
+    // Selecting the sentence can move focus to the document. Consume Escape
+    // before Settings handles it, even when the event targets no dialog child.
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !modal.open) return;
+      event.preventDefault();
+      event.stopPropagation();
+      modal.close();
+    };
+    document.addEventListener("keydown", dismiss, true);
+    return () => document.removeEventListener("keydown", dismiss, true);
   }, []);
   useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(null), 2000);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
-  const sentence = t("endpoints.codexSentence");
-  async function copy(kind: "sentence" | "full") {
-    if (copying || (kind === "full" && !guide)) return;
-    const text = kind === "full" ? t("endpoints.codexPrompt") + "\n\n" + guide : sentence;
-    setCopying(true);
-    setCopied(null);
-    setManual("");
-    try { await copyTextToClipboard(text); setCopied(kind); }
-    catch { setManual(text); }
-    finally { setCopying(false); }
-  }
-  return <dialog ref={dialog} className="codex-dialog" aria-labelledby="codex-title" onClose={onClose}
-    onKeyDown={event => { if (event.key === "Escape") event.stopPropagation(); }}>
+    // The Host alone selects and prepares the file. Never reuse a previous space's path.
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => { controller.abort(); setPath(""); }, 15000);
+    async function prepare() {
+      try {
+        const response = await fetch("/api/codex-guide", {
+          method: "POST", mode: "same-origin", redirect: "error", cache: "no-store", referrerPolicy: "strict-origin",
+          headers: { "Content-Type": "application/json" }, body: JSON.stringify({ space_dir: space }), signal: controller.signal,
+        });
+        const data = response.ok ? await response.json() : null;
+        if (!controller.signal.aborted) setPath(typeof data?.path === "string" ? data.path : "");
+      } catch {
+        if (!controller.signal.aborted) setPath("");
+      } finally { window.clearTimeout(timer); }
+    }
+    void prepare();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [space, attempt]);
+  useEffect(() => {
+    if (path !== null) dialog.current?.querySelector<HTMLButtonElement>(".primary")?.focus();
+  }, [path]);
+  return <dialog ref={dialog} className="codex-dialog" aria-labelledby="codex-title" onClose={onClose}>
     <header>
       <strong id="codex-title">{t("endpoints.codexHint")}</strong>
       <button type="button" className="icon-button" aria-label={t("common.close")} onClick={() => dialog.current?.close()}><X size={16} /></button>
     </header>
-    <div className="codex-sentence">{sentence}</div>
-    <footer aria-live="polite">
-      <button type="button" className="secondary compact" disabled={!guide} aria-disabled={copying || !guide} onClick={() => copy("full")}>
-        {t(copied === "full" ? "endpoints.shareCopied" : "endpoints.codexFull")}
-      </button>
-      <button type="button" className="primary compact" aria-disabled={copying} onClick={() => copy("sentence")}>
-        {copied === "sentence" ? <Check size={14} /> : <Copy size={14} />}
-        {t(copied === "sentence" ? "endpoints.shareCopied" : "endpoints.codexCopy")}
-      </button>
-    </footer>
-    {guide === "" && <span role="alert">{t("endpoints.codexUnavailable")}</span>}
-    {manual && <label><span role="alert">{t("endpoints.codexManual")}</span>
-      <textarea readOnly spellCheck={false} value={manual} rows={5} onFocus={event => event.target.select()} />
-    </label>}
+    <div className="codex-sentence" role="status">{path === null ? t("endpoints.codexLoading") : sentence || t("endpoints.codexUnavailable")}</div>
+    {path !== null && <footer aria-live="polite">
+      {path ? <button type="button" className="primary compact" onClick={copy}>
+        {copyState === "copied" ? <Check size={14} /> : <Copy size={14} />}
+        {copyLabel}
+      </button> : <button type="button" className="primary compact" onClick={() => { setPath(null); setAttempt(n => n + 1); }}>
+        {t("endpoints.codexRetry")}
+      </button>}
+    </footer>}
   </dialog>;
 }
 
 function EndpointSettingsPane({
+  guideSpace,
   shareTransport,
   catalog,
   providers,
@@ -22211,6 +22223,7 @@ function EndpointSettingsPane({
   onSave,
   saveError,
 }: {
+  guideSpace: string;
   shareTransport: ShareTransport;
   catalog: CatalogModel[];
   providers: ProviderSpec[];
@@ -22316,7 +22329,7 @@ function EndpointSettingsPane({
     >
       <div className="settings-pane-heading">
         <h3 id="endpoint-settings-title">Model Endpoints</h3>
-        <CodexGuideCopy />
+        <CodexGuideCopy key={guideSpace} space={guideSpace} />
       </div>
       <div className="endpoint-settings-toolbar">
         <span>
