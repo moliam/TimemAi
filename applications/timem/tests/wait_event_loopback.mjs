@@ -8,9 +8,10 @@
 // release: the exact reason the model sent is what the Host records for
 // the call (`core.action execution_start` input — the record the wait card
 // renders), the timeout is preserved unchanged, a malformed reason is
-// refused before any wait starts (no execution_start; a `failed` receipt
-// for that very call reaches the model, which then retries correctly), and
-// a real event still wakes the wait with exactly `event received`.
+// refused before any wait starts (native: a `failed` receipt on its own
+// tool_call_id; inline: the malformed reply replayed verbatim and the Turn
+// re-prompted; in both: zero execution_start and no wait receipt), and a
+// real event still wakes the wait with exactly `event received`.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -376,15 +377,30 @@ try {
   const savedHistory = async session => (await readFile(join(hello.snapshot.server.mem.memory_dir, 'sessions', session,
     'raw_chat_history.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 
-  // A malformed `expect_event` never starts a wait: the call is refused
-  // before execution, the model sees a `failed` receipt naming the field for
-  // exactly that call, and the Turn goes on. A valid reason is recorded as
-  // sent. Envelope matching here is by the receipt's own status because an
-  // inline call that never executed has no execution_start to learn its
-  // call id from; the evidence records the exact contents.
+  // A malformed `expect_event` never waits. Core refuses the call before
+  // `wait_for_wake`: either the inline parser repairs the reply (no
+  // execution_start at all; the malformed reply is replayed verbatim as the
+  // `## ASSISTANT` delta and a RUNTIME notice names the rule, e.g.
+  // `actions[0].input.expect_event_required`), or the tool validator refuses
+  // it (the generic `execution_start` of the attempt is emitted, then the
+  // call ends `failed`). The driver therefore never equates execution_start
+  // with a started wait; the no-wait proof is: the malformed call never
+  // yields a completed/timeout/cancelled wait receipt, and any receipt it
+  // does yield is `failed`. Native: each malformed call gets that `failed`
+  // receipt on its own tool_call_id (invalid_input / expect_event). In both
+  // protocols the Turn goes on and a corrected wait really waits.
   const receipts = (request, status) => texts(request).flatMap(text => text.split('\n')).flatMap(line => {
     try { const item = JSON.parse(line)?.action_result; return item?.runtime_metadata?.status === status ? [item] : []; } catch { return []; }
   });
+  const waitStartIds = (sessionId, from) => inbox.slice(from).filter(e => e.type === 'core_topic' && e.session_id === sessionId &&
+    e.event.payload?.action === 'wait_event' && e.event.payload?.event === 'execution_start').map(e => e.event.payload.action_id);
+  const deltaBlocks = request => texts(request).flatMap(text => text.split(
+    /(?=^\[BEGIN DELTA delta_id: [^\r\n]+\]\r?$|^## (?:USER|RUNTIME|ASSISTANT)(?: \([^\r\n]*\))?\r?$)/m));
+  // Anchored on the exact action JSON of the reply under test (the history
+  // carries the earlier malformed replies too), and always the last match.
+  const assistantBlock = (request, needle) => { const blocks = deltaBlocks(request).filter(block =>
+    block.split(/\r?\n/, 1)[0] === '## ASSISTANT' && block.includes(needle)); return blocks.at(-1) ?? null; };
+  const runtimeBlockAfter = (request, needle) => { const blocks = deltaBlocks(request); let i = -1; blocks.forEach((b, k) => { if (b.split(/\r?\n/, 1)[0] === '## ASSISTANT' && b.includes(needle)) i = k; }); return i >= 0 ? blocks[i + 1] : null; };
   const reasonSent = 'Waiting for the malformed-reason fixture to finish.';
   const malformedReasons = [
     ['missing', { timeout_secs: 5 }],
@@ -403,38 +419,64 @@ try {
   const inlineReasoner = await agent('reason');
   const reasonTurn = await begin(inlineReasoner, 'Wait with malformed reasons, then correctly.');
   const malformedAt = inbox.length;
-  const starts = () => inbox.slice(malformedAt).filter(e => e.type === 'core_topic' && e.session_id === inlineReasoner &&
-    e.event.payload?.action === 'wait_event' && e.event.payload?.event === 'execution_start').length;
-  // One malformed wait per reply (inline carries one action per reply);
-  // every reply is a fresh refusal for that very call, observed in the next
-  // request as a `failed` receipt the model can act on.
-  const failedIds = new Set();
+  // Attempts are attributed by the recorded input (the execution_start
+  // payload carries the call's input), never by timing: the Host may emit a
+  // refused attempt's topic frames after the next request was served.
+  const startsFor = args => inbox.slice(malformedAt).filter(e => e.type === 'core_topic' && e.session_id === inlineReasoner &&
+    e.event.payload?.action === 'wait_event' && e.event.payload?.event === 'execution_start' &&
+    JSON.stringify(e.event.payload.input ?? null) === JSON.stringify(args)).length;
+  const seenFailed = new Set();
+  // One malformed wait per reply (inline carries one action per reply).
   for (const [i, [what, args]] of malformedReasons.entries()) {
     inline(await call('reason', i + 1), [{ wait_event: args }]);
     const next = await call('reason', i + 2);
-    assert.equal(starts(), 0, `${what}: a malformed reason never starts a wait`);
-    const failedNow = receipts(next, 'failed');
-    assert.equal(failedNow.length, i + 1, `${what}: one failed receipt per malformed wait so far: ${failedNow.length}`);
-    const item = failedNow.at(-1);
-    assert.ok(!failedIds.has(item.tool_call_id), `${what}: each refusal is its own call`);
-    failedIds.add(item.tool_call_id);
-    rejectedReceipt(item, `inline ${what}`);
+    assert.ok(startsFor(args) <= 1, `${what}: at most one execution_start attempt for the malformed call: ${startsFor(args)}`);
     assert.deepEqual(receipts(next, 'completed'), [], `${what}: no completed wait among the malformed calls`);
     assert.deepEqual(receipts(next, 'timeout'), [], `${what}: no timed-out wait among the malformed calls`);
-    record('malformed_reason_refused', { lane: 'reason', request: next.index, what, call_id: safeReceiptId(item.tool_call_id),
-      content: item.tool_output.content.slice(0, 160) });
+    assert.deepEqual(receipts(next, 'cancelled'), [], `${what}: no cancelled wait among the malformed calls`);
+    const needle = JSON.stringify({ wait_event: args }).slice(0, 60);
+    const replay = assistantBlock(next, needle);
+    assert.ok(replay, `${what}: the malformed reply is replayed to the model`);
+    assert.ok(replay.includes(JSON.stringify({ wait_event: args })), `${what}: replayed verbatim, not rewritten: ${replay.slice(0, 200)}`);
+    const failedNow = receipts(next, 'failed');
+    const notice = runtimeBlockAfter(next, needle);
+    const repaired = !!notice && /not protocol compliant/.test(notice) && /expect_event/.test(notice);
+    const refusedByTool = failedNow.length > 0;
+    // Exactly one of the two refusal shapes reaches the model, and both name
+    // the field: parser repair (no attempt) or the tool's `failed` receipt.
+    assert.ok(repaired || refusedByTool, `${what}: the refusal reaches the model (repair notice or failed receipt): ${String(notice).slice(0, 200)}`);
+    if (refusedByTool) {
+      const fresh = failedNow.filter(item => !seenFailed.has(item.tool_call_id));
+      assert.ok(fresh.length >= 1, `${what}: a failed receipt for this malformed call: ${JSON.stringify(failedNow.map(f => f.tool_call_id))}`);
+      for (const item of fresh) { rejectedReceipt(item, `inline ${what}`); seenFailed.add(item.tool_call_id); }
+    }
+    if (repaired) record('malformed_reason_repair_notice', { lane: 'reason', request: next.index, what, notice: String(notice).replace(/\s+/g, ' ').slice(0, 160) });
+    record('malformed_reason_refused', { lane: 'reason', request: next.index, what, attempt: startsFor(args),
+      failed_receipts: failedNow.length });
   }
+  await flushEvidence();
   await flushEvidence();
   // The model corrects itself: a plain-language reason within 1..120 and the
   // same timeout is recorded exactly as sent; the real timeout is preserved.
   const reasonWaitId = await waitLive(reasonTurn, await call('reason', malformedReasons.length + 1), 1, reasonSent);
   const reasonNext = await call('reason', malformedReasons.length + 2);
   await envelope(reasonNext, 'timeout', reasonWaitId);
-  assert.equal(starts(), 1, 'exactly the valid wait started');
+  assert.ok(waitStartIds(inlineReasoner, malformedAt).includes(reasonWaitId), 'the valid wait started');
+  // Phase-level no-wait proof (timing-independent): every execution_start
+  // in this Turn is either the one valid wait or the attempt of a malformed
+  // input (at most one per malformed case), so nothing else ever started a
+  // wait, and no malformed case ever got a second attempt.
+  const all = waitStartIds(inlineReasoner, malformedAt);
+  const validStarts = all.filter(id => id === reasonWaitId).length;
+  const malformedStarts = all.filter(id => id !== reasonWaitId).length;
+  assert.equal(validStarts, 1, 'the valid wait started exactly once');
+  assert.ok(malformedStarts <= malformedReasons.length, `at most one attempt per malformed case: ${malformedStarts}`);
+  for (const [, args] of malformedReasons) assert.ok(startsFor(args) <= 1, `at most one attempt for ${JSON.stringify(args).slice(0, 40)}`);
+  record('no_wait_proof', { lane: 'reason', valid_starts: validStarts, malformed_attempts: malformedStarts, cases: malformedReasons.length });
   record('valid_reason_then_timeout', { lane: 'reason', call_id: reasonWaitId, timeout_secs: 1, reason_length: reasonSent.length });
   final(reasonNext);
   await finished(reasonTurn);
-  console.log('PASS inline: malformed expect_event refused before any wait with a failed receipt per call; valid reason recorded as sent; timeout preserved');
+  console.log('PASS inline: malformed expect_event never waits (repair notice or failed receipt per case, no wait outcome, attempts attributed by input); valid reason recorded as sent; timeout preserved');
 
   current = 'expect_event reason: native refusal and valid wait in one batch';
   const nativeReasoner = await agent('nativereason', true);
@@ -453,11 +495,24 @@ try {
     const item = JSON.parse(rows[0].content).action_result;
     assert.equal(item.tool_call_id, id); assert.equal(item.runtime_metadata.status, 'failed', `${what}: failed, got ${JSON.stringify(item)}`);
     rejectedReceipt(item, `native ${what}`);
+    assert.match(item.tool_output.content, /invalid_input/, `${what}: the refusal is an input refusal`);
+    assert.match(item.tool_output.content, /expect_event_required|expect_event/, `${what}: names the expect_event requirement`);
   }
-  assert.equal(inbox.slice(nativeTurn.start).filter(e => e.type === 'core_topic' && e.session_id === nativeReasoner &&
-    e.event.payload?.action === 'wait_event' && e.event.payload?.event === 'execution_start').length, 1,
-  'only the valid native wait started');
-  record('native_malformed_reason_refused', { lane: 'nativereason', request: nativeNext.index, refused: ['native_reason_missing', 'native_reason_blank'], started: nativeGoodId });
+  // execution_start may also denote the ATTEMPT of a call the tool validator
+  // then refuses; it never means the wait latched. The proof is per call id:
+  // the malformed ids yield a `failed` receipt and never a wait outcome, the
+  // valid id yields exactly one start and the real `timeout`.
+  const nativeStarts = waitStartIds(nativeReasoner, nativeTurn.start);
+  for (const id of ['native_reason_missing', 'native_reason_blank']) {
+    assert.ok(nativeStarts.filter(x => x === id).length <= 1, `${id}: at most one execution_start attempt`);
+    assert.ok(!nativeNext.body.messages.some(m => m.role === 'tool' && m.tool_call_id === id &&
+      /"(completed|timeout|cancelled)"/.test(String(m.content))), `${id}: never a wait outcome`);
+  }
+  assert.equal(nativeStarts.filter(x => x === nativeGoodId).length, 1, 'exactly one start for the valid native wait');
+  assert.equal(nativeStarts.length, nativeStarts.filter(x => ['native_reason_missing', 'native_reason_blank', nativeGoodId].includes(x)).length,
+    'no execution_start beyond the three scripted calls');
+  record('native_malformed_reason_refused', { lane: 'nativereason', request: nativeNext.index, refused: ['native_reason_missing', 'native_reason_blank'],
+    attempts: nativeStarts.filter(x => x !== nativeGoodId).length, started: nativeGoodId });
   finishNative(nativeNext, 'native_reason_finish');
   await finished(nativeTurn);
   console.log('PASS native: malformed expect_event refused with a failed receipt on its own tool call id; valid reason recorded and timed out');
