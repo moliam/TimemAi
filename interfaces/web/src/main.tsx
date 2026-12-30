@@ -15437,10 +15437,12 @@ const TurnInteraction = memo(function TurnInteraction({
     (count, run) => count + run.summary.activities.length,
     0,
   );
-  // A settled Agent question is one line of the work timeline. It no longer
-  // blocks the stream archive from folding the frame (see below), but the
-  // frame itself must still exist once the turn ended so the row is shown.
-  const turnChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
+  const projectedChoices = choicesByTurn.get(sessionTurnKey(sessionId, turn.turn_id)) ?? EMPTY_CHOICES;
+  // Keep receipts until the Host ends the turn, even if cancelling has already
+  // moved rendering to the final slot. Only pending follow-ups belong to ended turns.
+  const turnChoices = turn.state === "working"
+    ? projectedChoices
+    : projectedChoices.filter((choice) => choice.state === "pending");
   const hasVisibleProcess =
     scrollItems.some((item) => item.activity !== null) || decisions.length > 0 || turnChoices.length > 0;
   const runningStreamTools = useMemo(() => streamRetention
@@ -15609,7 +15611,7 @@ const TurnInteraction = memo(function TurnInteraction({
   const cardsDocked = useContext(PendingCardsDockedContext) && isWorking;
   // While docked the frame keeps the settled (answered / timed out / cancelled)
   // choices as one-line rows where the question was asked; the pending ones
-  // live in the dock. After the turn the settled rows stay rows, exactly once.
+  // live in the dock. Keep the existing slots for cancelling and ended turns.
   const choiceCards = (slot: "working" | "final") =>
     (isWorking ? slot === "working" : slot === "final")
       ? turnChoices

@@ -98,7 +98,7 @@ function makePeer(socket, onJson) {
       if (opcode === 0x1) { try { onJson(JSON.parse(payload.toString("utf8"))); } catch {} }
     }
   });
-  return { send: (event) => socket.write(encodeFrame(event)) };
+  return { send: (event) => socket.write(encodeFrame(event)), disconnect: () => socket.destroy() };
 }
 
 async function startHost() {
@@ -124,12 +124,13 @@ async function startHost() {
     peers.add(peer);
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
-    peer.send({ type: "hello", snapshot, event_cursor: 0, event_replay_floor: 0 });
+    peer.send({ type: "hello", snapshot, event_cursor: eventSeq, event_replay_floor: 0 });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`, commands,
     setSnapshot(next) { snapshot = next; },
+    disconnect() { for (const peer of peers) peer.disconnect(); },
     send(event) { const seq = ++eventSeq; for (const peer of peers) peer.send({ type: "semantic_event", event_seq: seq, event }); },
     close() { return new Promise((resolve) => server.close(resolve)); },
   };
@@ -286,8 +287,13 @@ async function main() {
     const custom = await waitFor(() => host.commands.find((command) => command.type === "choice_confirm" && command.choice_id === "choice-2"), "custom_text choice_confirm");
     assert(custom.custom_text === "先到这里，谢谢" && custom.option_index === undefined, `custom_text only: ${JSON.stringify(custom)}`);
     host.send({ type: "choice_updated", choice: choice({ id: "choice-2", turn_id: TURN_FINAL, placement: "final", state: "timed_out" }) });
-    state = await waitFor(async () => { const current = await browser.evaluate(cardState.replace(/choice-1/g, "choice-2")); return current.result && current; }, "timed-out result");
-    assert(/已超时/.test(state.result), `timed-out copy: ${state.result}`);
+    await waitFor(async () => !(await browser.evaluate(cardState.replace(/choice-1/g, "choice-2"))), "timed-out follow-up removed from the finished turn");
+
+    // The same outcome is still readable when its asking turn is working.
+    host.send({ type: "choice_updated", choice: choice({ id: "choice-timeout", state: "timed_out" }) });
+    const timedOutState = cardState.replace(/choice-1/g, "choice-timeout");
+    state = await waitFor(async () => { const current = await browser.evaluate(timedOutState); return current?.result && current; }, "timed-out result in the working turn");
+    assert(state.turnId === TURN_WORK && /已超时/.test(state.result) && !state.confirm, `timed-out copy is read-only: ${JSON.stringify(state)}`);
 
     // 5. A cancelled question shows its state without ever offering controls.
     host.send({ type: "choice_updated", choice: choice({ id: "choice-3", turn_id: TURN_WORK, state: "cancelled" }) });
@@ -316,8 +322,66 @@ async function main() {
     state = await waitFor(async () => { const current = await browser.evaluate(`(() => { const card = document.querySelector('.choice-card[data-choice-id="choice-older"]'); return { overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1, right: card ? Math.round(card.getBoundingClientRect().right) : null }; })()`); return current; }, "390px geometry");
     assert(!state.overflow && state.right > 0 && state.right <= 391, `390px geometry ${JSON.stringify(state)}`);
     await browser.evaluate(`(() => { const key = 'timem-web-locale-v1'; localStorage.setItem(key, 'en'); window.dispatchEvent(new StorageEvent('storage', { key, oldValue: 'zh', newValue: 'en' })); })()`);
-    await waitFor(async () => /timed out/.test((await browser.evaluate(cardState.replace(/choice-1/g, "choice-2"))).result ?? ""), "English copy after locale switch");
-    console.log("PASS choice-card acceptance: snapshot-rendered in asking turn, pick → one choice_confirm (pending lock, no duplicate), Host-published answered/timed_out/cancelled read-only, final placement after answer, custom_text, 390px, zh/en");
+    await waitFor(async () => /timed out/.test((await browser.evaluate(timedOutState))?.result ?? ""), "English working receipt copy after locale switch");
+
+    const workDom = `(() => {
+      const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]');
+      if (!turn) return null;
+      const completion = turn.querySelector('.turn-completion-only');
+      const followUp = turn.querySelector('.choice-card[data-choice-id="choice-no-answer-open"]');
+      return {
+        completion: completion?.textContent ?? '',
+        hasAnswer: !!turn.querySelector('.turn-final-delivery'),
+        receipts: [...turn.querySelectorAll('.choice-settled-row')].map((row) => row.dataset.choiceId),
+        followUpAfterCompletion: !!followUp && !!(completion?.compareDocumentPosition(followUp) & Node.DOCUMENT_POSITION_FOLLOWING),
+      };
+    })()`;
+    const settled = [
+      choice({ state: "answered", answer: { option_index: 1 } }),
+      choice({ id: "choice-timeout", state: "timed_out" }),
+      choice({ id: "choice-3", state: "cancelled" }),
+      choice({ id: "choice-undelivered", state: "cancelled", answer: { custom_text: "稍后再说" } }),
+    ];
+    const session = makeSnapshot().sessions[0];
+    // A cancellation projection can stop working layout while the turn still
+    // says working. It must not be mistaken for the authoritative end.
+    host.send({ type: "turn_cancelling", session: { ...session, cancelling_turn_id: TURN_WORK } });
+    const stopping = await waitFor(async () => { const view = await browser.evaluate(workDom); return view?.completion && view; }, "cancelling layout while the turn still works");
+    assert(settled.every(({ id }) => stopping.receipts.includes(id)), `cancelling before the Host ends the turn keeps settled feedback: ${JSON.stringify(stopping)}`);
+
+    const openWithoutAnswer = choice({ id: "choice-no-answer-open" });
+    host.send({ type: "choice_updated", choice: openWithoutAnswer });
+    const completion = { stop_reason: "CancelledByUser", elapsed_ms: 27000 };
+    host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN_WORK, outcome: { text: "", message_id: null, completion } });
+    const finished = await waitFor(async () => { const view = await browser.evaluate(workDom); return view?.completion.includes("27s") && view; }, "Host finished projection without an answer");
+    assert(!finished.hasAnswer && finished.receipts.length === 0, `no settled receipt after completion without an answer: ${JSON.stringify(finished)}`);
+    const noAnswerPending = await browser.evaluate(cardState.replace(/choice-1/g, openWithoutAnswer.id));
+    assert(finished.followUpAfterCompletion && noAnswerPending?.copies === 1 && !noAnswerPending.inDock && noAnswerPending.confirm && noAnswerPending.options.every((o) => !o.disabled), `pending follow-up remains actionable after completion without an answer: ${JSON.stringify({ finished, noAnswerPending })}`);
+
+    // Reconnect to a restored Host snapshot (real socket drop, no page reload).
+    // Retain the settled facts to prove the rendering rule, not fixture omission.
+    const open = choice({ id: "choice-restored-open", turn_id: TURN_FINAL });
+    const snapshot = makeSnapshot([...settled, open, choice({ id: "choice-2", turn_id: TURN_FINAL, state: "timed_out" })]);
+    const restored = snapshot.sessions[0];
+    restored.state = "ready";
+    restored.active_turn_id = null;
+    restored.turns = [
+      { ...session.turns[0], state: "completed", final_answer: "这是重新连接后的最终答复。" },
+      turn(TURN_WORK, "interrupted", { completion }),
+    ];
+    host.setSnapshot(snapshot);
+    host.disconnect();
+    const restoredState = cardState.replace(/choice-1/g, open.id);
+    const assertRestoredView = async (how) => {
+      const pending = await waitFor(async () => { const card = await browser.evaluate(restoredState); return card?.afterAnswer && card; }, `restored pending follow-up after ${how}`);
+      assert(pending.turnId === TURN_FINAL && pending.copies === 1 && !pending.inDock && pending.confirm && pending.options.every((o) => !o.disabled), `restored follow-up stays actionable: ${JSON.stringify(pending)}`);
+      const receipts = await browser.evaluate(`[...document.querySelectorAll('.choice-settled-row')].map((row) => row.dataset.choiceId)`);
+      assert(receipts.length === 0, `no settled rows in ended turns after ${how}: ${JSON.stringify(receipts)}`);
+    };
+    await assertRestoredView("WebSocket reconnect");
+    await browser.call("Page.reload");
+    await assertRestoredView("page reload");
+    console.log("PASS choice-card acceptance: working answered/timed-out/cancelled receipts; final pending/custom confirmation; no settled receipts after no-answer finish, reconnect or reload; 390px zh/en");
   } finally {
     await browser.close();
     await host.close();

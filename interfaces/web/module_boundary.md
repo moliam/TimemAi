@@ -537,10 +537,13 @@ It must not contain:
   keyboard-operable; a terminal projection does not pull focus from the
   composer. The dock
   is height-capped (lower cap on narrow screens) so
-  it never covers the composer. A settled (answered / timed out / cancelled)
-  question is one read-only line of the turn's work timeline, exactly once,
-  folding with the frame like any other activity; once the Turn ends it stays
-  a line after the answer.
+  it never covers the composer. While the Host projects a working Turn, a
+  settled (answered / timed out / cancelled) question is one read-only line,
+  folding with the work frame in working layout. Cancelling layout alone does
+  not suppress it. Once the Host projects the Turn as ended, only pending
+  questions remain actionable in their usual position after the answer or
+  completion; settled rows do not render, including after history restore or
+  reconnect.
 - Model service/model networking, prompt or response-protocol parsing, memory/tool
   execution, command approval policy, or audit persistence.
 - Reinterpretation of core topic semantics from unstructured strings when a

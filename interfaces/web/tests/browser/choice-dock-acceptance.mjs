@@ -2,8 +2,8 @@
 // rendered by the dock above the composer (the turn frame would be pushed
 // tens of thousands of pixels above the viewport by the streamed work), stays
 // clickable, sends exactly one `choice_confirm`, leaves the dock when answered
-// or when the turn ends (then exactly one read-only row / pending card follows
-// the answer), and is restored from the hello snapshot after a reload.
+// or when the turn ends (only still-open questions follow the answer), and
+// is restored from the hello snapshot after a reload.
 // Env: DOCK_LANG zh|en, DOCK_WIDTH px, DOCK_THEME dark|light, DOCK_ACTIONS,
 // TIMEM_WEB_DIST, TIMEM_WEB_SHOTS. Runs the built dist through a scripted host.
 import { createStartupDiagnostics } from "./browser-startup.mjs";
@@ -309,7 +309,20 @@ async function main() {
     const g2dock = await waitFor(async () => { const g = await browser.evaluate(geometry.replace(/choice-1/g, "choice-2")); return g.cards.filter((c) => c.inDock).length === 1 && g; }, `second question docked: ${JSON.stringify(g2)}`);
     host.send({ type: "turn_updated", session_id: SESSION, turn: { ...makeSnapshot([]).sessions[0].turns[1], state: "finished", final_answer: "这是最终答复。", completion: { stop_reason: "EndTurn" } } });
     host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN_WORK, outcome: { message_id: `msg-${TURN_WORK}`, text: "这是最终答复。", completion: { stop_reason: "EndTurn" } } });
-    const afterEnd = await waitFor(async () => { const g = await browser.evaluate(`(() => { const all = [...document.querySelectorAll('.choice-card, .choice-settled-row')]; return { dock: document.querySelectorAll('.pending-interaction-dock').length, ids: all.map((c) => c.getAttribute('data-choice-id')), answer: !!document.querySelector('[data-turn-id="${TURN_WORK}"] .turn-answer-delivery, [data-turn-id="${TURN_WORK}"] .turn-final-delivery') }; })()`); return g.dock === 0 && g; }, "dock empty after the turn ended");
+    const finalView = `(() => {
+      const turn = document.querySelector('article[data-turn-id="${TURN_WORK}"]');
+      const cards = [...turn?.querySelectorAll('.choice-card, .choice-settled-row') ?? []];
+      return {
+        dock: document.querySelectorAll('.pending-interaction-dock').length,
+        ids: cards.map((card) => card.dataset.choiceId),
+        answer: turn?.querySelector('.turn-final-delivery')?.textContent ?? '',
+      };
+    })()`;
+    const afterEnd = await waitFor(async () => {
+      const view = await browser.evaluate(finalView);
+      return view.dock === 0 && view.answer.includes("这是最终答复。") && view;
+    }, "finished answer rendered and dock empty");
+    assert(!afterEnd.ids.includes("choice-1"), `finished answer is not followed by a settled choice: ${JSON.stringify(afterEnd)}`);
     assert(afterEnd.ids.includes("choice-2") && afterEnd.ids.filter((id) => id === "choice-2").length === 1, `the open question follows the answer exactly once: ${JSON.stringify(afterEnd)}`);
     const two = await browser.evaluate(cardState.replace(/choice-1/g, "choice-2"));
     assert(two && !two.inDock && !two.inFrame && !two.result && two.confirm && two.options.every((o) => !o.disabled), `the open question stays actionable after the answer: ${JSON.stringify(two)}`);

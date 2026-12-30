@@ -890,7 +890,7 @@ The model-initiated `reason_effort` tool (`op: boost|decrease`, optional `reason
 
 `choice` 工具（用户选项提问）：仅当 Interface 声明 `InterfacePreferences.choice_support` 时进入 catalog（默认隐藏；Shell 不声明即隐藏），隐藏时猜测调用失败关闭（`choice_unavailable`，不发 topic）。Core 只校验形状：`question` 1..=1024 bytes、`options` 2..8 项各 1..=256 bytes、trim 后去重且至少 2 个不同、`timeout_secs` 缺省/-1 或 1..=86400、`placement` `working`（缺省）|`final`；Core 生成 `choice_id`（`request_choice_<n>_<nonce>`，进程重启后不复用旧序号作为唯一标识），以非阻塞 `core.choice` topic（`Running`，无 `expects_reply`，payload `{choice_id,question,options,timeout_secs,placement}`）交给 Host，立即返回 `{"status":"posted","choice_id":...}` 或 `host_unavailable`。`placement` 只决定展示位置，确认时立即尝试补入提问原轮，原轮结束后空闲时才另起一轮；超时才是 system_input；Core 不在动作内等待、不替用户选、不把选择当作 topic 回复。inline `ALL_FINISHED` 不执行任何动作，因此 `placement=final` 依赖模型在 `final_answer` 之前调用（描述已写明）。测试：`agent_core --lib choice`（manifest 门控、fail-closed、payload、id 唯一、去重/边界/超时/placement、取消、非阻塞 builder、`TurnActionRuntime` 转发）、`timem_session -- choice`（scoped 投递、channel 关闭返回 false）。
 
-Choice Web 卡片采用限宽的紧凑列表，保留整行点击和键盘焦点；`choice-card-acceptance.mjs` 检查桌面尺寸与 390px 下的待选卡片。 接入点保存审批共用紧凑外观但保留独立审批协议；`decision-card-acceptance.mjs` 校验明暗主题、窄屏与原有命令审批不变。
+Choice Web 卡片采用限宽的紧凑列表，保留整行点击和键盘焦点；`choice-card-acceptance.mjs` 检查桌面尺寸与 390px 下的待选卡片、运行和取消过渡期间的回执、无最终答复结束后隐藏回执，以及重连和刷新后只留下可回答的问题。`choice-dock-acceptance.mjs` 验证最终答复之后不显示已处理回执、待答问题仍可操作且只显示一次。 接入点保存审批共用紧凑外观但保留独立审批协议；`decision-card-acceptance.mjs` 校验明暗主题、窄屏与原有命令审批不变。
 
 ### OpenAI Chat Completions 推理级别映射
 
