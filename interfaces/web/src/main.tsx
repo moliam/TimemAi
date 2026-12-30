@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { SessionSystemPromptButton, type PromptReply } from "./session_system_prompt";
 import { TeamRolesConfirmDialog, projectedRoleLabel } from "./session_team_roles_confirm";
 import { TeamCreateDialog, TeamMembersDialog } from "./session_team_create";
@@ -446,7 +447,7 @@ import { useSessionTimelineBlocks } from "./session_navigation";
 import { TeamBranches } from "./team_branches";
 import { reconcileSessionTimelineCache } from "./session_timeline_cache";
 import { observeTimelineContent, requestTimelineNavigationWork } from "./timeline_navigation_work";
-import { selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
+import { copyTextToClipboard, selectedUserMessageText, useTimedClipboardCopy } from "./clipboard_copy";
 import { resultTailLines } from "./result_preview";
 import "./styles.css";
 
@@ -22125,6 +22126,70 @@ const SettingsCenter = memo(function SettingsCenter(
   );
 });
 
+function CodexGuideCopy() {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  return <>
+    <button type="button" className="secondary compact codex-guide" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+      {t("endpoints.codexHelp")}
+    </button>
+    {open && <CodexGuideDialog onClose={() => setOpen(false)} />}
+  </>;
+}
+
+function CodexGuideDialog({ onClose }: { onClose: () => void }) {
+  const t = useT();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [guide, setGuide] = useState<string | null>(null);
+  const [copying, setCopying] = useState(false);
+  const [copied, setCopied] = useState<"sentence" | "full" | null>(null);
+  const [manual, setManual] = useState("");
+  useEffect(() => {
+    dialog.current?.showModal();
+    dialog.current?.querySelector<HTMLButtonElement>(".primary")?.focus();
+    // Prepare static text before the click to preserve the clipboard gesture in Safari.
+    import("../../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md?raw")
+      .then(({ default: text }) => setGuide(text), () => setGuide(""));
+  }, []);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  const sentence = t("endpoints.codexSentence");
+  async function copy(kind: "sentence" | "full") {
+    if (copying || (kind === "full" && !guide)) return;
+    const text = kind === "full" ? t("endpoints.codexPrompt") + "\n\n" + guide : sentence;
+    setCopying(true);
+    setCopied(null);
+    setManual("");
+    try { await copyTextToClipboard(text); setCopied(kind); }
+    catch { setManual(text); }
+    finally { setCopying(false); }
+  }
+  return <dialog ref={dialog} className="codex-dialog" aria-labelledby="codex-title" onClose={onClose}
+    onKeyDown={event => { if (event.key === "Escape") event.stopPropagation(); }}>
+    <header>
+      <strong id="codex-title">{t("endpoints.codexHint")}</strong>
+      <button type="button" className="icon-button" aria-label={t("common.close")} onClick={() => dialog.current?.close()}><X size={16} /></button>
+    </header>
+    <div className="codex-sentence">{sentence}</div>
+    <footer aria-live="polite">
+      <button type="button" className="secondary compact" disabled={!guide} aria-disabled={copying || !guide} onClick={() => copy("full")}>
+        {t(copied === "full" ? "endpoints.shareCopied" : "endpoints.codexFull")}
+      </button>
+      <button type="button" className="primary compact" aria-disabled={copying} onClick={() => copy("sentence")}>
+        {copied === "sentence" ? <Check size={14} /> : <Copy size={14} />}
+        {t(copied === "sentence" ? "endpoints.shareCopied" : "endpoints.codexCopy")}
+      </button>
+    </footer>
+    {guide === "" && <span role="alert">{t("endpoints.codexUnavailable")}</span>}
+    {manual && <label><span role="alert">{t("endpoints.codexManual")}</span>
+      <textarea readOnly spellCheck={false} value={manual} rows={5} onFocus={event => event.target.select()} />
+    </label>}
+  </dialog>;
+}
+
 function EndpointSettingsPane({
   shareTransport,
   catalog,
@@ -22251,7 +22316,7 @@ function EndpointSettingsPane({
     >
       <div className="settings-pane-heading">
         <h3 id="endpoint-settings-title">Model Endpoints</h3>
-        <Sparkles size={19} aria-hidden="true" />
+        <CodexGuideCopy />
       </div>
       <div className="endpoint-settings-toolbar">
         <span>

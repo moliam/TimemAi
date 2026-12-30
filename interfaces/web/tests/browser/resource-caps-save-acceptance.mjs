@@ -412,6 +412,35 @@ async function saveActionFlow() {
     assert(reference.color === enabled.color, `caps label color matches other Settings save actions: ${reference.color} vs ${enabled.color}`);
     assert(reference.radius === enabled.radius && reference.border === enabled.border && reference.fontSize === enabled.fontSize, "caps geometry matches other Settings save actions");
 
+    // Fresh space: copying the setup prompt must not require an endpoint or a working model.
+    const guide = await readFile(resolve(root, '../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md'), 'utf8');
+    const prompt = '请按下面的指南，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。\n\n' + guide;
+    await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === '模型接入点')).click()`);
+    await waitFor(() => browser.evaluate(`document.querySelector('.codex-guide')?.textContent === '我要搭建 codex接入点'`), 'Codex help entry');
+    assert(await browser.evaluate(`!document.querySelector('.endpoint-settings-row')`), 'no endpoint required');
+    await browser.evaluate(`Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text => {window.copiedGuide=text}}});document.querySelector('.codex-guide').focus()`);
+    const press = async (key, windowsVirtualKeyCode) => {
+      for (const type of ['keyDown','keyUp']) await browser.call('Input.dispatchKeyEvent', {type, key, windowsVirtualKeyCode, text: type === "keyDown" && key === "Enter" ? "\r" : ""});
+    };
+    await press('Enter', 13);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.codex-dialog[open] .secondary:enabled')`), 'Codex help dialog');
+    assert(await browser.evaluate(`!window.copiedGuide && document.querySelector('#codex-title').textContent === '请复制这句话给 Codex' && document.activeElement.matches('.codex-dialog .primary')`), 'opens without copying and focuses primary action');
+    const sentence = await browser.evaluate(`document.querySelector('.codex-sentence').textContent`);
+    await press('Enter', 13);
+    await waitFor(() => browser.evaluate(`document.querySelector('.codex-dialog .primary')?.textContent.includes('已复制')`), 'copy confirmation');
+    assert(sentence.includes('timem --codex-guide') && await browser.evaluate('window.copiedGuide') === sentence, 'copies visible sentence only');
+    await browser.evaluate(`document.querySelector('.codex-dialog .secondary').click()`);
+    assert(await browser.evaluate('window.copiedGuide') === prompt, 'copied prefix and complete unmodified guide only');
+    await browser.call('Emulation.setDeviceMetricsOverride', {width:320,height:568,deviceScaleFactor:1,mobile:false});
+    await browser.evaluate(`navigator.clipboard.writeText=async()=>{throw new Error('denied')};document.execCommand=()=>false;document.querySelector('.codex-dialog .secondary').click()`);
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.codex-dialog [role=alert]')`), 'clipboard fallback');
+    assert(await browser.evaluate(`(() => {const d=document.querySelector('.codex-dialog');return d.scrollWidth<=d.clientWidth && d.offsetWidth<=innerWidth && !d.textContent.includes('已复制')})()`), 'narrow dialog fits without false success');
+    assert(await browser.evaluate(`(() => {const el=document.querySelector('.codex-dialog textarea[readonly]');el.focus();return el.value.slice(el.selectionStart,el.selectionEnd)})()`) === prompt, 'manual selection includes the complete guide');
+    await press('Escape', 27);
+    await browser.call('Emulation.clearDeviceMetricsOverride');
+    await waitFor(() => browser.evaluate(`!document.querySelector('.codex-dialog') && document.activeElement.matches('.codex-guide')`), 'Escape restores help trigger');
+    console.log('PASS empty endpoint settings: keyboard, Codex sentence, exact guide bytes and narrow selectable fallback');
+
     // Light theme keeps the same coordinated surface language.
     await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => b.textContent.trim() === '外观')).click()`);
     await waitFor(() => browser.evaluate(`!!document.querySelector('.segmented-control')`), "appearance pane");

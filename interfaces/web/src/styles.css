@@ -2,7 +2,7 @@
    Give the local Kai face first choice for CJK only, not Latin or code. */
 @font-face {
   font-family: "Timem Kai";
-  src: local("AR PL UKai CN"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("楷体-简"), local("楷体"), local("KaiTi"), local("FZKai-Z03");
+  src: local("AR PL UKai CN"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03");
   unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
 }
 /* Some WebKit ports resolve an absent local name to a substitute instead of
@@ -10,7 +10,7 @@
 @supports (font: -apple-system-body) or (-webkit-touch-callout: none) {
   @font-face {
     font-family: "Timem Kai";
-    src: local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("楷体-简"), local("楷体"), local("KaiTi"), local("FZKai-Z03"), local("AR PL UKai CN");
+    src: local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03"), local("AR PL UKai CN");
     unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
   }
 }
@@ -4349,6 +4349,15 @@ body.resizing-sidebar { cursor: col-resize; user-select: none; }
 }
 
 /* Model endpoint and MEM temporary-item management inside Settings. */
+.endpoint-settings-pane .settings-pane-heading:has(.codex-guide) { align-items: center; gap: 8px; flex-wrap: wrap; }
+.codex-guide { max-width: 100%; white-space: normal; }
+.codex-dialog { width: min(430px, calc(100vw - 24px)); padding: 18px; border: 1px solid var(--management-border); border-radius: 16px; color: var(--management-text); background: var(--management-card); box-shadow: 0 18px 60px #0004; }
+.codex-dialog::backdrop { background: #08161270; }
+.codex-dialog header, .codex-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 16px; }
+.codex-dialog footer { justify-content: flex-end; flex-wrap: wrap; }
+.codex-sentence { user-select: text; margin: 12px 0 18px; font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
+.codex-dialog [role=alert] { display: block; margin: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
+.codex-dialog textarea { display: block; width: 100%; resize: vertical; padding: 8px; color: inherit; background: var(--management-card); border: 1px solid var(--management-border); border-radius: 6px; font: 12px/1.5 monospace; }
 .endpoint-settings-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; }
 .endpoint-settings-toolbar > span { color: #8a9791; font-size: 11px; }
 .endpoint-settings-toolbar > div, .settings-inline-actions { display: flex; align-items: center; gap: 7px; }
