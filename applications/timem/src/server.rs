@@ -5141,7 +5141,7 @@ async fn prepare_codex_guide(
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .is_none()
-        || (!state.public_access && !(peer.ip().is_loopback() && host_is_loopback(&headers)))
+        || !(state.public_access || peer.ip().is_loopback() && host_is_loopback(&headers))
         || !authorized_api_request(&state, None, &headers, peer)
     {
         StatusCode::UNAUTHORIZED.into_response()
