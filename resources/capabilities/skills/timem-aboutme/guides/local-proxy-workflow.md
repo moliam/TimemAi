@@ -1,25 +1,29 @@
-# Set up a Codex proxy for Timem
+# Connect Codex to Timem through a local proxy
 
-This guide does not install, start or configure anything by itself. Act only on a local user's request. Use the installed tools, not a source tree. In Timem keep a memo with `timem://skills/timem-aboutme/guides/local-proxy-workflow.md`, step, non-secret paths, ports and acceptance checks. After compression reopen it and recheck live state; delete the memo at completion. Outside Timem use your own task notes; do not assume Timem-only tools or URIs work.
+Act only on the user's request, using installed tools. In Timem, keep this guide's URI, current step and non-secret evidence in a memo; reopen it and check live state after compaction, then delete the memo when done.
 
-## Prepare — ask before changing anything
+## 1. Inspect locally and agree on scope
 
-Inspect locally first: installed Codex and proxy versions, service manager, effective configs, ports and Timem's target data space. Match process, listener and config; never print secrets or raw logs. No network during discovery. Ask in the user's language and wait for actual answers:
+Identify Codex/proxy versions, processes, listeners, configs, service manager and target Timem MEM. Do not print credentials or raw logs. Ask in the user's language and wait for answers:
 
-1. **Existing proxy?** Show identified services and dependencies without secrets. Ask: stop the selected old instance and replace it, or keep it running and create a separate new one? Offer reuse if suitable. Never stop an unidentified service. For coexistence isolate ports, service names, credentials and config directories. For replacement confirm disruption, preserve rollback settings, stage the new service first where possible and restore the old one on failure. Never delete existing logins.
-2. **Model scope?** All Codex models available to this account, or one only? For one, ask the user to type the exact model ID. Verify availability. Enforce restrictions at the proxy, including aliases and fallback routes, not just the Timem picker. Test denial of another model. If unsupported, stop and explain instead of silently widening access. For all, allow only Codex models actually available to this account; do not expose other upstreams. Ask which model to use for the first Timem endpoint; each endpoint names one model.
-3. **Network?** Only this machine (`127.0.0.1`, recommended), or public access? For public access ask for the reachable address/domain, permitted clients and port. Require authenticated encrypted transport, a valid certificate and restricted ingress before exposure. Prefer loopback behind a secured reverse proxy. Keep management local. Never advertise `0.0.0.0` as a client address. Verify from an authorized client or mark remote reachability unverified.
-4. Confirm expected simultaneous Agents, persistence after logout, and the target Timem instance. Get approval before downloads, installations, service changes and saving the endpoint. Before **each** request leaving the machine or potentially consuming quota, explain destination, data and possible cost and obtain explicit permission. Local checks are not upstream tests.
+- **Existing proxy:** reuse if suitable, replace with confirmed downtime and rollback, or run separately with distinct ports, service names, configs and credentials. Never stop unidentified services or delete logins.
+- **Models:** one exact user-supplied ID or all Codex models available to the account. Enforce the allowlist at the proxy, including aliases/fallbacks; test denial outside scope. If enforcement is unsupported, stop rather than broaden access. Each Timem endpoint selects one model.
+- **Network:** prefer `127.0.0.1`. For public access agree on address, port and permitted clients; require authenticated TLS with a valid certificate and restricted ingress before exposure. Keep management local. `0.0.0.0` is a bind address, not a client URL. Verify remote access from an authorized client or mark it unverified.
+- **Capacity:** agree on simultaneous Agents and whether the service must survive logout.
 
-## Configure and start
+Confirm downloads, installation, service changes and endpoint save before doing them. For **each** off-machine request or potentially quota-consuming operation, explain destination, data and cost, then obtain explicit permission. This includes automatic probes on save (see below). Use local fixtures first; do not load-test by default.
 
-- Keep Codex intact. Use supported interactive sign-in by the user; never extract login credentials. Generate a distinct random proxy client token locally in a new owner-only file (private directory, mode 0600 or platform equivalent). Protect any config containing it equally. Never print it, pass it in command arguments or put it in a share code.
-- Prefer one resident service for many callers, not a CLI process per request. Start supervised in the foreground, check startup and actual listener. If persistence was requested, use a service manager with an explicit config path, bounded logs, restart delay (e.g. 5 seconds) and rate limit. Avoid duplicate processes. Verify restart and logout behavior separately.
-- For compatible Codex models prefer OpenAI Responses, streaming and native tools. Verify final path `/v1/responses`; keep `/v1` but not `/responses` in the base URL. JSON text alone is not native tool support. Use measured or documented limits, never guess.
+## 2. Configure and start
 
-### Tune only after identifying the failure
+Keep Codex intact; the user signs in through its supported interactive flow. Create a distinct random proxy token in an owner-only file (private directory, mode 0600 or equivalent); protect configs containing it too. Never read the user's login credentials or expose the proxy token in output, arguments or share codes.
 
-Check the installed version's sample config before merging individual settings. These are CLIProxyAPI v7.2.109 examples, not a complete config or universal defaults:
+Run one supervised service for many requests, not one CLI per request. Verify startup and the listener in the foreground. If persistence is requested, use a service manager with an explicit config path, bounded logs, restart backoff/rate limit and no duplicate instances. Check restart and logout separately; stage a replacement before stopping the old service when possible, and restore the old service if replacement fails.
+
+For compatible models prefer OpenAI Responses, streaming and native tools. The base URL ends in `/v1`; verify requests reach `/v1/responses`. Set documented or measured input/output budgets.
+
+### Tune only for a diagnosed failure
+
+Check the installed version's sample before merging settings. CLIProxyAPI v7.2.109 examples (not a full config or universal defaults):
 
 ```yaml
 request-retry: 3
@@ -27,9 +31,9 @@ max-retry-interval: 30
 transient-error-cooldown-seconds: 30
 ```
 
-Bound retries across Timem and the proxy together. The interval limits waiting for a cooled credential, not stream lifetime. `max-retry-credentials` limits distinct credentials tried after failure, **not concurrency**; zero means try all available in this version. Do not increase retries to fix saturation. Compare time queued locally with upstream latency and rate limits; respect upstream limits and reduce parallel load when throttled.
+Budget retries across Timem and proxy. `max-retry-interval` bounds credential cooldown waiting, not stream lifetime. `max-retry-credentials` caps distinct credentials tried after failure (zero = all in this version), not concurrency. For saturation, separate local queue delay from upstream latency/throttling; reduce load, do not raise retries.
 
-For idle disconnects, distinguish first-byte delay, longest silent gap and total duration. Check client, intermediary buffering/idle deadlines and upstream independently. If the downstream path closes during silence, test this optional streaming block, not a blanket timeout increase:
+For idle disconnects, measure first-event latency, longest quiet gap and total duration. Check idle and total deadlines, buffering and upstream errors per hop. If the downstream closes during silence, test:
 
 ```yaml
 streaming:
@@ -37,42 +41,34 @@ streaming:
   bootstrap-retries: 1
 ```
 
-A heartbeat can keep a downstream connection open; it is not model progress or a fix for upstream failure. Bootstrap retries apply before the first byte is sent. Never blindly replay partial streams or side-effecting tool calls.
+Heartbeats are not progress and do not fix the upstream. Bootstrap retries apply before the first byte; do not blindly replay partial responses or side-effecting tools.
 
-### Acceptance from Timem (after saving the endpoint below)
+## 3. Save, test and deliver all three outputs
 
-Use local fixtures first. The approval requirement in Prepare applies to every live probe and follow-up; never load-test by default. If permission is missing, report unverified.
-
-1. **Long stream:** verify incremental events and the final success event (`response.completed` for Responses), not just HTTP 200. Exercise a quiet gap and a total duration longer than the normal idle window. Record first-event latency, largest gap and finish reason. Distinguish output truncation from a dropped connection.
-2. **Native tools:** use a harmless read-only tool, then two independent calls in one response. Verify structured `function_call` events, complete arguments and unique `call_id` values. Return each `function_call_output` with its matching ID and verify the next response uses both results. Incomplete arguments must not execute.
-3. **Concurrent Agents:** start with one, then two, then the agreed target within budget. Use distinct test markers. Check overlapping progress, queue delay, completion, isolation and cancellation of one without affecting others. Parallel tools in one response do not prove multi-Agent concurrency. Report observed concurrency, not a promised maximum.
-
-Use a mixed workload: keep one slow stream open while other Agents make short requests and tool follow-ups. Verify short replies arrive before that stream ends. If they serialize, check for a single-worker wrapper, a shared lock held for an entire stream, client connection-pool limits and intermediary buffering before tuning upstream retries. Size for simultaneous in-flight requests, not the number of Agents installed. Keep queues bounded with clear overload feedback and backoff; check that capacity returns after cancellation. Record the target, peak active streams, completions and errors per stage; never infer capacity from open sockets alone.
-
-Separate simulated and live results. Report failures and untested cases.
-
-## Finish — deliver ALL THREE, not alternatives
-
-Use one confirmed set of values. Stop only temporary jobs, remove test files, leave the requested proxy available. Report status, stop and rollback instructions. If blocked, name the missing permission or input and resume there; never claim full delivery from a share code alone.
-
-Build this **example** with the actual name, model, base URL, budgets and supported features. Keep the share basic-only. Never include credentials, query strings, custom headers, `personal` or `advanced`.
+Use one confirmed set of public values. Replace the example values below with the installed service's values. Keep the share object basic-only: no credentials, URL query, custom headers, `personal` or `advanced`.
 
 ```json
 {"format":"timem.endpoint","version":1,"name":"Local Codex","basic":{"model":"example-model","api_protocol":"openai-responses","response_protocol":"json","base_url":"http://127.0.0.1:8317/v1","max_llm_input_tokens":32000,"max_llm_output_tokens":4096,"stream":true,"requirements":{"version":1},"function_calling":true,"native_compaction":false}}
 ```
 
-**Private key entry (all routes, including share recipients).** A keyed Responses endpoint saved in the Web editor may trigger an automatic capability probe even with native compaction disabled. Before the user enters the proxy token privately and saves, explain the possible upstream request and quota and obtain explicit permission. If permission is not granted, save without a key and report that the credential and live verification are pending. Do not read or transfer the token yourself.
+### Output 1: A saved Timem endpoint
 
-### 1. Save directly into Timem
+Reuse a matching entry in the target MEM; do not overwrite another endpoint or switch existing Agents. From Timem, follow [endpoint authoring](timem://skills/timem-aboutme/guides/endpoint-authoring.md) with `name` and flattened `basic`: validate, request save confirmation, read back. From external Codex use Timem Web → Settings → 模型接入点: enter public fields or import the share code once. If needed and authorized, start the installed executable by its absolute `Installed:` path with `--no-open`; PATH and source are not required. Read back saved fields and the key indicator; do not edit the live store or restart a busy Host.
 
-Use the selected space's authorized Timem interface. Reuse a matching entry on repeat runs, never overwrite another endpoint or switch existing Agents. In Timem follow `timem://skills/timem-aboutme/guides/endpoint-authoring.md` with `name` plus flattened `basic`: validate, request save confirmation and read back. Timem's self tools cannot fill keys; follow the private key rule above for user entry in Settings.
+**Private key rule for every route, including share recipients:** A Web save with a key for Responses may trigger an automatic upstream probe even with `native_compaction: false`. Obtain upstream consent **before** the user enters the token privately and saves. Without consent, save keyless and mark the credential and live verification pending. Do not read or transfer the token yourself.
 
-External Codex: use the installed Timem Web interface (if needed and authorized, start the installed executable by its absolute path with `--no-open`; use the installer’s `Installed:` path even if `timem` is not on PATH). Verify the selected space in Settings → 模型接入点, then create a new endpoint or reuse the matching one. Enter the validated public fields directly, or import the basic-only share code below to create the entry once. Reopen the endpoint list and check that the saved entry matches the agreed settings and check the key indicator when the user has saved a key. An acknowledgment alone is not proof of a save. Do not edit the live store or restart a busy Host. Verify usability separately with approval.
+### Verify from Timem
 
-### 2. Generate a paste-ready 分享码
+1. **Long stream:** observe incremental events, a quiet gap and total duration beyond the normal idle window. Record first event, largest gap and finish reason; require `response.completed` for Responses, not just HTTP 200. Distinguish dropped connection from output truncation.
+2. **Native tools:** try one harmless read-only call, then two independent calls in one response. Require structured `function_call` events, complete arguments and unique `call_id`s. Return matching `function_call_output`s; confirm the next response uses both results. Incomplete calls must not execute.
+3. **Concurrent Agents:** run one, two, then the agreed target within budget, with distinct markers. Keep a long stream open while short requests and tool follow-ups finish. Check overlap, isolation, cancellation without collateral impact, and capacity recovery. Record peak active streams, queue delay, completions and errors. If serialized, check single-worker wrappers, stream-held locks, client pools and buffering. Bound queues and report overload/backoff. Parallel tools or open sockets alone do not prove concurrent Agents.
 
-Encode the non-secret object above locally: UTF-8 JSON → standard padded Base64, no prefix. Decode and compare to the validated public fields. Base64 is not encryption. Deliver the actual code in one single-line code block, never a placeholder. Explain 设置 → 模型接入点 → 导入分享 → paste → import → follow the private key rule above → select. Import creates another entry; not needed on the already configured machine. Loopback addresses only work on the proxy machine. Give other users separate access, never the owner's token.
+Separate simulated results from live results; name failures and unverified cases.
 
-### 3. Show a human-readable table
+### Output 2: A paste-ready 分享码
 
-Use columns Setting | Effective value | Verification. Include original client base URL, bind address and port, protocol, model scope and selected ID, input/output budgets, streaming, native tools, concurrency tested, idle and total timeouts per hop, retry limits, cooldown, heartbeat, startup retries, service persistence and **token file path only**. Distinguish defaults, measured values and unknowns. Report all three outcomes separately.
+Encode local UTF-8 JSON as standard padded Base64 without a prefix. Decode and compare with the saved public values. Base64 is not encryption. Give the actual code in a single-line code block. Recipient: 设置 → 模型接入点 → 导入分享 → paste → import → apply the private key rule → select. Import creates another entry; skip on the already configured machine. Loopback works only on the proxy host. Issue separate access to other users, never the owner's token.
+
+### Output 3: A settings table
+
+Use **Setting | Effective value | Verification**. Include client base URL, bind/port, protocol, model scope and selected ID, budgets, streaming/native tools, observed concurrency, per-hop idle/total timeouts, retries/cooldown/heartbeat/bootstrap retries, persistence and **token file path only**. Mark defaults, measured values and unknowns. Stop temporary jobs, remove test files, leave the requested service available, and give stop/rollback instructions. Report all three outcomes and any blocker separately.

@@ -213,7 +213,7 @@ are only needed for frontend development.
 
 ### Codex proxy handoff
 
-Copy the printed instruction into Codex or another local Agent. It references the installed `skills/timem-aboutme/guides/local-proxy-workflow.md` under the Timem resources directory, not the checkout. The installer does not start a proxy. The guide asks about existing services, model access and network scope. It requires a saved endpoint in the selected Timem space, a basic-only share code, and a settings table with the protected proxy token file location. Uninstall removes the guide, not the proxy or credentials.
+Copy the printed instruction into Codex or another local Agent. It references the installed `skills/timem-aboutme/guides/local-proxy-workflow.md` under the Timem resources directory, not the checkout. The installer does not start a proxy. Follow the guide for setup, verification and handoff. Uninstall removes the installed guide, not the proxy or credentials.
 
 A standalone binary needs no installed resource tree. Run it by absolute path if it is not on PATH. When Web starts normally with no locally usable endpoint in its loaded MEM, it prints a short request referring to `timem-codex-guide.md` in that MEM. No network or model probe is performed to decide whether to show the suggestion. An unreadable or quarantined endpoint store is not treated as an empty configuration.
 

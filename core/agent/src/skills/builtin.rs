@@ -97,7 +97,7 @@ const GUIDE_OCCASIONS: [&str; 5] = [
     "switching the current Agent's endpoint or listing what it can use",
     "connecting Feishu or another external request source",
     "external reception (Feishu or other external channels): answering on the request's own channel, keeping sources apart",
-    "one-off local proxy workflow (example: a local Codex CLI proxy): prepare, configure, start, verify, wrap up — a recipe, never run from the guide",
+    "one-off local proxy workflow: set up and verify a Codex proxy",
 ];
 
 // A setting always pins the reviewed URI, never the path shown by an installer.
