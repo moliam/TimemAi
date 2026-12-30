@@ -36,7 +36,7 @@ interfaces/
 applications/
   timem/                    # unified composition root and executable
 resources/                  # capability manifests, tool implementations, resources
-tests/                      # cross-module and product-level tests
+<crate>/tests/              # crate and cross-module tests; product scripts in scripts/
 docs/                       # architecture, operation, protocol, and delivery docs
 scripts/                    # quality gates and delivery automation
 ```
