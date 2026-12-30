@@ -32,11 +32,31 @@
 .endpoint-write-decision .secondary:disabled { opacity: .55; cursor: default; }
 .endpoint-write-decision button:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; }
 
-/* Inside the composer dock the container already draws the edge and the
-   question list scrolls in the card, never the page. */
-.choice-card.in-dock { max-width: none; margin: 0; border: 0; background: transparent; padding: 2px 0 0; }
-.choice-card.in-dock .choice-options { max-height: calc(min(44dvh, 360px) - 32px - 2.25rem - 7.5rem); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
-@media (max-width: 720px) { .choice-card.in-dock .choice-options { max-height: calc(min(40dvh, 300px) - 32px - 2.25rem - 7.5rem); } }
+/* Let the actual remaining space after the queue, custom input and action
+   determine the question viewport. A wrapped heading scrolls with its options. */
+.choice-question-body { display: grid; gap: 6px; min-width: 0; }
+.choice-card.in-dock { display: flex; flex-direction: column; min-height: 0; max-width: none; margin: 0; border: 0; background: transparent; padding: 2px 0 0; }
+.choice-card.in-dock .choice-question-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.choice-card.in-dock :is(.choice-custom, .choice-actions) { flex: none; }
+@media (max-height: 720px) {
+  .pending-interaction-dock:has(.choice-card.in-dock) .pending-interaction-dock-queue { max-height: 32px; overflow-y: auto; }
+}
+/* Confirm has its own side of the dock. Accepting, folding or removing the
+   card may change its height, but Stop stays on the opposite side. */
+.choice-card .choice-confirm { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.choice-card .choice-confirm svg { flex: none; }
+.choice-card .choice-confirm:focus-visible { outline: 2px solid var(--management-accent-hover); outline-offset: -3px; }
+.choice-card.in-dock .choice-actions { justify-content: flex-start; padding-block-start: 4px; }
+.choice-card.in-dock .choice-confirm {
+  min-height: 44px; min-width: 100px; padding-inline: 12px;
+  background: var(--management-accent); border-color: var(--management-accent); color: var(--management-panel);
+}
+.choice-card.in-dock .choice-confirm:hover:not(:disabled),
+.choice-card.in-dock .choice-confirm:focus-visible { background: var(--management-accent-hover); border-color: var(--management-accent-hover); }
+.choice-card.in-dock .choice-confirm:focus-visible { outline-color: var(--management-panel); }
+.choice-card.in-dock .choice-confirm:disabled { background: var(--management-accent-surface); border-color: var(--management-accent-border); color: var(--management-text); }
+:root[data-theme="light"] .choice-card.in-dock .choice-confirm:not(:disabled) { background: #245f54; border-color: #245f54; }
+:root[data-theme="light"] .choice-card.in-dock .choice-confirm:is(:hover, :focus-visible):not(:disabled) { background: #174d43; border-color: #174d43; }
 
 /* The receipt of a settled question: the question as text, the outcome as one
    marked line under it. No frame, no fill and no header of its own — it sits

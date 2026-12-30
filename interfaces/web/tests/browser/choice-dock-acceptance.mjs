@@ -5,7 +5,7 @@
 // (one bare receipt in the asking turn, no work header) or when the turn ends
 // (only still-open questions follow the answer), and
 // is restored from the hello snapshot after a reload.
-// Env: DOCK_LANG zh|en, DOCK_WIDTH px, DOCK_THEME dark|light, DOCK_ACTIONS,
+// Env: DOCK_LANG zh|en, DOCK_WIDTH/DOCK_HEIGHT px, DOCK_THEME dark|light, DOCK_ACTIONS,
 // TIMEM_WEB_DIST, TIMEM_WEB_SHOTS. Runs the built dist through a scripted host.
 import { createStartupDiagnostics } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
@@ -154,7 +154,7 @@ async function startHost() {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `http://127.0.0.1:${server.address().port}/`, commands,
-    setSnapshot(next) { snapshot = next; },
+    setSnapshot(next) { snapshot = next; eventSeq = 0; },
     send(event) { const seq = ++eventSeq; for (const peer of peers) peer.send({ type: "semantic_event", event_seq: seq, event }); },
     close() { return new Promise((resolve) => server.close(resolve)); },
   };
@@ -167,7 +167,7 @@ async function readDevToolsPort(profile) {
     return Number.isInteger(port) && port > 0 ? port : null;
   } catch { return null; }
 }
-async function startBrowser(url, language, width, theme) {
+async function startBrowser(url, language, width, height, theme) {
   const profile = await mkdtemp(join(tmpdir(), "timem-choice-card-"));
   const child = spawn(chrome, [
     "--remote-debugging-port=0", `--user-data-dir=${profile}`,
@@ -210,8 +210,9 @@ async function startBrowser(url, language, width, theme) {
     });
     await call("Runtime.enable"); await call("Page.enable"); await call("Emulation.setFocusEmulationEnabled", { enabled: true });
     // Locale and theme before the app loads; then the viewport under test.
-    await call("Page.addScriptToEvaluateOnNewDocument", { source: `localStorage.setItem('timem-web-locale-v1', ${JSON.stringify(language)}); localStorage.setItem('n-v1', JSON.stringify({ theme: ${JSON.stringify(theme)} }));` });
-    await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    await call("Page.addScriptToEvaluateOnNewDocument", { source: `localStorage.setItem('timem-web-locale-v1', ${JSON.stringify(language)}); localStorage.setItem('timem-web-appearance-v1', JSON.stringify({ theme: ${JSON.stringify(theme)} }));` });
+    await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width <= 720 });
+    if (width <= 720) await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
     await call("Page.navigate", { url });
     socket.addEventListener("message", ({ data }) => {
       const message = JSON.parse(String(data));
@@ -255,12 +256,56 @@ const cardState = `(() => {
     result: card.querySelector('.choice-card-result')?.textContent ?? (card.querySelector('.choice-reply-outcome')?.textContent.trim() ?? null) };
 })()`;
 
+const CONFIRM = '.pending-interaction-dock .choice-card .choice-actions .primary';
+const STOP = '.composer .stop-button';
+const DOCK_TOGGLE = '.pending-interaction-dock .dock-toggle';
+const OPTION = '.pending-interaction-dock .choice-option:nth-child(2)';
+const target = (browser, selector, scroll = false) => browser.evaluate(`(() => {
+  const node = document.querySelector(${JSON.stringify(selector)});
+  if (!node) return null;
+  if (${scroll}) node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  const { x, y, width, height } = node.getBoundingClientRect();
+  const center = { x: x + width / 2, y: y + height / 2 };
+  const points = [center, ...[y + 4, y + height - 4].flatMap(py => [x + 4, x + width - 4].map(px => ({ x: px, y: py })))];
+  return { x, y, width, height, center, text: node.textContent.trim(), disabled: !!node.disabled,
+    hit: points.map(p => node.contains(document.elementFromPoint(p.x, p.y))),
+    theme: document.documentElement.dataset.theme,
+    foreground: getComputedStyle(node).color, fill: getComputedStyle(node).backgroundColor };
+})()`);
+const activate = async (browser, point, touch, clickCount = 1) => {
+  if (touch) {
+    await browser.call('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+    await browser.call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } else {
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await browser.call('Input.dispatchMouseEvent', { type, button: 'left', clickCount, ...point });
+    }
+  }
+};
+const key = async (browser, key, windowsVirtualKeyCode) => {
+  for (const type of ['keyDown', 'keyUp']) await browser.call('Input.dispatchKeyEvent', {
+    type, key, code: key, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode,
+    ...(type === 'keyDown' && key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),
+  });
+};
+const frame = (browser) => browser.evaluate('new Promise(resolve => requestAnimationFrame(() => resolve(true)))');
+const contrast = (a, b) => {
+  const luminance = (color) => color.match(/\d+/g).slice(0, 3).map(n => {
+    const c = Number(n) / 255;
+    return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
+  }).reduce((sum, c, i) => sum + c * [.2126, .7152, .0722][i], 0);
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x, y) + .05) / (Math.min(x, y) + .05);
+};
+
 async function main() {
   const language = process.env.DOCK_LANG ?? "zh";
   const width = Number(process.env.DOCK_WIDTH ?? 1280);
   const theme = process.env.DOCK_THEME ?? "dark";
+  const touch = width <= 720;
+  const height = Number(process.env.DOCK_HEIGHT ?? 900);
   const host = await startHost();
-  const browser = await startBrowser(host.url, language, width);
+  const browser = await startBrowser(host.url, language, width, height, theme);
   try {
     await waitFor(() => browser.evaluate(`document.querySelectorAll('[data-turn-id]').length`), "turns rendered");
     // The reproduction itself: the turn frame with the question sits far above the viewport.
@@ -281,17 +326,60 @@ async function main() {
     // Narrow screens: capped height with internal scrolling, composer still visible.
     if (width <= 720) {
       // ≤720: the dock is capped at min(40dvh, 300px); the option list scrolls inside the card.
-      assert(docked.dock.h <= 300 && docked.dock.maxH === "300px", `narrow dock is capped: ${JSON.stringify(docked)}`);
+      assert(docked.dock.h <= Math.min(height * 0.4, 300) + 1 && Math.abs(parseFloat(docked.dock.maxH) - Math.min(height * 0.4, 300)) <= 1, `narrow dock is capped: ${JSON.stringify(docked)}`);
     }
-    // 2. Pick + Confirm: exactly one choice_confirm, card locks while pending.
-    await browser.evaluate(`document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"] .choice-option:nth-child(2) input').click()`);
-    let state = await waitFor(async () => { const c = await browser.evaluate(cardState); return !c.confirm.disabled && c.options[1].checked && c; }, "option selected");
-    await browser.evaluate(`document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"] .choice-actions .primary').click()`);
-    state = await waitFor(async () => { const c = await browser.evaluate(cardState); return c.options.every((o) => o.disabled) && c; }, "card locked while pending");
-    const confirms = host.commands.filter((command) => command.type === "choice_confirm");
-    assert(confirms.length === 1 && confirms[0].choice_id === "choice-1" && confirms[0].option_index === 1, `one choice_confirm: ${JSON.stringify(confirms)}`);
-    await browser.evaluate(`document.querySelector('.pending-interaction-dock .choice-card[data-choice-id="choice-1"] .choice-actions .primary').click()`);
-    assert(host.commands.filter((command) => command.type === "choice_confirm").length === 1, "pending card sends no duplicate");
+    // Select using the rendered label. Retain the confirm hit box across a real
+    // dock fold and across acceptance, rather than querying a new target for tap two.
+    const select = async () => {
+      const option = await target(browser, OPTION, true);
+      await activate(browser, option.center, touch);
+      await waitFor(async () => { const c = await browser.evaluate(cardState); return !c.confirm.disabled && c.options[1].checked; }, 'option selected');
+      const confirm = await target(browser, CONFIRM);
+      const stop = await target(browser, STOP);
+      assert(confirm.hit.every(Boolean) && stop.hit[0] && !stop.disabled, `confirm and Stop are both usable: ${JSON.stringify({ confirm, stop })}`);
+      return { confirm, stop };
+    };
+    const checkProtectedPosition = async (phase, confirm) => {
+      const stop = await target(browser, STOP);
+      assert(stop?.hit[0] && !stop.disabled, `Stop stays usable ${phase}: ${JSON.stringify(stop)}`);
+      const gap = stop.x - (confirm.x + confirm.width);
+      assert(gap >= 24, `confirm stays outside Stop's horizontal lane ${phase}: ${JSON.stringify({ gap, confirm, stop })}`);
+      const hitsStop = await browser.evaluate(`(() => {
+        const stop = document.querySelector(${JSON.stringify(STOP)}), bounds = ${JSON.stringify(confirm)};
+        return [bounds.x + 2, bounds.center.x, bounds.x + bounds.width - 2].some(x =>
+          [bounds.y + 2, bounds.center.y, bounds.y + bounds.height - 2].some(y => stop.contains(document.elementFromPoint(x, y))));
+      })()`);
+      assert(!hitsStop, `retained confirm rectangle does not hit Stop ${phase}`);
+      console.log(`SAFE_TARGET ${phase} ${JSON.stringify({ confirm, stop, gap })}`);
+    };
+    const original = await select();
+    await checkProtectedPosition('open', original.confirm);
+    if (process.env.TIMEM_WEB_SHOTS) {
+      const shot = await browser.call('Page.captureScreenshot', { format: 'png' });
+      await writeFile(join(process.env.TIMEM_WEB_SHOTS, `confirm-${language}-${width}-${theme}.png`), Buffer.from(shot.data, 'base64'));
+    }
+    assert(original.confirm.height >= 44 && original.confirm.width >= 100, `generous confirm target: ${JSON.stringify(original.confirm)}`);
+    assert(original.confirm.text === (language === 'zh' ? '确认选择' : 'Confirm choice') && original.confirm.theme === theme, `explicit label and requested theme: ${JSON.stringify(original.confirm)}`);
+    assert(contrast(original.confirm.foreground, original.confirm.fill) >= 4.5, 'confirm text meets 4.5:1 contrast');
+    assert(!host.commands.some(command => command.type === 'choice_confirm'), 'selecting alone does not confirm');
+    await activate(browser, (await target(browser, DOCK_TOGGLE)).center, touch);
+    await waitFor(() => browser.evaluate(`document.querySelector('.pending-interaction-dock')?.dataset.folded === 'true'`), 'real click folds the dock');
+    await checkProtectedPosition('folded', original.confirm);
+    await activate(browser, original.confirm.center, touch, 2);
+    await frame(browser);
+    assert(!host.commands.some(command => command.type === 'turn_cancel' || command.type === 'choice_confirm'), 'repeating at the old confirm point while folded neither confirms nor stops');
+    await activate(browser, (await target(browser, DOCK_TOGGLE)).center, touch);
+    await waitFor(() => browser.evaluate(`!!document.querySelector(${JSON.stringify(CONFIRM)})`), 'real click unfolds the dock');
+    const { confirm } = await select();
+    await activate(browser, confirm.center, touch);
+    await waitFor(async () => (await browser.evaluate(cardState)).options.every(o => o.disabled), 'card locked while pending');
+    const confirms = () => host.commands.filter(command => command.type === 'choice_confirm');
+    const cancels = () => host.commands.filter(command => command.type === 'turn_cancel');
+    await waitFor(() => confirms().length === 1, 'one physical confirmation reached Host');
+    assert(confirms()[0].choice_id === 'choice-1' && confirms()[0].option_index === 1, `correct choice_confirm: ${JSON.stringify(confirms())}`);
+    await activate(browser, confirm.center, touch, 2);
+    await frame(browser);
+    assert(confirms().length === 1 && cancels().length === 0, 'repeating at the same coordinates while pending confirms only once and never stops');
     // 3. Host publishes the pick; the dock drops the card and the turn shows it read-only exactly once
     //    (this fixture records no reply entry, so the receipt stands where the question was asked).
     host.send({ type: "choice_updated", choice: choice({ state: "answered", answer: { option_index: 1 } }) });
@@ -302,6 +390,10 @@ async function main() {
       else await sleep(100);
     }
     assert(settled, `answered card leaves the dock: ${JSON.stringify(lastSettle)}`);
+    await checkProtectedPosition('settled', confirm);
+    await activate(browser, confirm.center, touch, 2);
+    await frame(browser);
+    assert(confirms().length === 1 && cancels().length === 0, 'second physical activation after card removal does not stop the working Turn');
     const answeredResult = (await browser.evaluate(cardState)).result;
     assert((language === "zh" ? /已选：先改实现/ : /You chose: 先改实现/).test(answeredResult ?? "") && settled.cards.length === 1 && !settled.cards[0].inDock, `one read-only receipt in the asking turn: ${JSON.stringify({ answeredResult, settled })}`);
     { const row = await browser.evaluate(`(() => { const row = document.querySelector('.choice-reply-receipt[data-choice-id="choice-1"]'); return row ? { h: Math.round(row.getBoundingClientRect().height), heading: !!row.querySelector('h2'), options: !!row.querySelector('.choice-option'), question: row.querySelector('.choice-reply-question')?.textContent } : null; })()`); assert(row && row.h <= 72 && !row.heading && !row.options && row.question === "先做哪一步？", `settled choice renders as a bare receipt, not a card: ${JSON.stringify(row)}`);
@@ -335,8 +427,62 @@ async function main() {
     await browser.call("Page.reload");
     const restored = await waitFor(async () => { const g = await browser.evaluate(geometry.replace(/choice-1/g, "choice-3")); return g.cards.length === 1 && g.cards[0].inDock && g.cards[0].inViewport && g; }, "dock restored from the hello snapshot");
     assert(restored.dockCount === 1, `one dock after reload: ${JSON.stringify(restored)}`);
+    // Use native Tab and Enter on the restored dock, then hit the still-live
+    // Stop target separately to prove the isolation is geometry, not a lock.
+    await browser.evaluate(`document.querySelector(${JSON.stringify(DOCK_TOGGLE)}).focus()`);
+    await key(browser, 'Tab', 9);
+    assert(await browser.evaluate(`document.activeElement.matches('.pending-interaction-dock .choice-option:first-child input')`), 'Tab reaches the option group');
+    await key(browser, 'ArrowDown', 40);
+    await key(browser, 'Tab', 9);
+    assert(await browser.evaluate(`document.activeElement.matches(${JSON.stringify(CONFIRM)}) && document.activeElement.matches(':focus-visible')`), 'Tab reaches visibly focused confirm');
+    await key(browser, 'Enter', 13);
+    await waitFor(() => confirms().some(command => command.choice_id === 'choice-3'), 'Enter confirms selected option');
+    assert(confirms().length === 2, `one confirmation per question across reload: ${JSON.stringify(confirms())}`);
+    assert(confirms().at(-1).choice_id === 'choice-3' && confirms().at(-1).option_index === 1 && cancels().length === 0, 'keyboard sends only the selected Choice');
+    const stop = await target(browser, STOP);
+    assert(stop?.hit[0] && !stop.disabled, 'Stop remains enabled with a Choice confirmation in flight');
+    await activate(browser, stop.center, touch);
+    await waitFor(() => cancels().length === 1, 'a deliberate Stop at its own position still cancels');
     if (process.env.TIMEM_WEB_SHOTS) { const shot = await browser.call("Page.captureScreenshot", { format: "png" }); await writeFile(join(process.env.TIMEM_WEB_SHOTS, `dock-${language}-${width}-${theme}.png`), Buffer.from(shot.data, "base64")); }
-    console.log(`PASS choice-dock acceptance language=${language} width=${width} theme=${theme} actions=${ACTION_COUNT} frameTop=${before.frameTop}`);
+    // Regression: under the short dock cap the custom field used to push
+    // Confirm below a hidden overflow boundary. Exercise single and stacked
+    // questions, including the next card opened by an authoritative answer.
+    await browser.call('Emulation.setDeviceMetricsOverride', { width: 320, height: 560, deviceScaleFactor: 1, mobile: true });
+    await browser.call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+    const questions = [1, 2, 3].map(i => choice({ id: `wrapped-${i}`, question: '这个任务需要确定下一步的具体安排，请问你希望先做哪一项？' }));
+    host.setSnapshot(makeSnapshot(questions.slice(0, 1)));
+    await browser.call('Page.reload');
+    const typed = async (index) => {
+      const card = `.in-dock[data-choice-id="${questions[index].id}"]`;
+      await waitFor(() => browser.evaluate(`!!document.querySelector('${card}')`), 'wrapped question opened');
+      assert(await browser.evaluate(`(() => { const q = document.querySelector('${card} h2'); return q.clientHeight > parseFloat(getComputedStyle(q).lineHeight); })()`), 'question wraps');
+      const other = await target(browser, `${card} .choice-option-other`, true);
+      assert(other.hit[0], 'Other can be reached by scrolling');
+      await activate(browser, other.center, true);
+      await waitFor(() => browser.evaluate(`document.activeElement.matches('${card} .choice-custom')`), 'custom field focused');
+      const text = `我的其他回答 ${index}`;
+      await browser.call('Input.insertText', { text });
+      await frame(browser);
+      const button = await target(browser, CONFIRM);
+      assert(button.hit.every(Boolean) && !button.disabled && button.height >= 44, `typed confirm fully exposed: ${JSON.stringify(button)}`);
+      assert(confirms().length === 2 + index && cancels().length === 1, 'typing itself never confirms or cancels');
+      return text;
+    };
+    for (const [index, question] of questions.entries()) {
+      const text = await typed(index);
+      if (index === 0) {
+        for (const next of questions.slice(1)) host.send({ type: 'choice_updated', choice: next });
+        await waitFor(() => browser.evaluate(`document.querySelector('.pending-interaction-dock')?.dataset.count === '3'`), 'queue grew around typed answer');
+      }
+      const button = await target(browser, CONFIRM);
+      assert(button.hit.every(Boolean) && !button.disabled, `stacked confirm fully exposed: ${JSON.stringify(button)}`);
+      await activate(browser, button.center, true);
+      await waitFor(() => confirms().some(c => c.choice_id === question.id), 'typed answer reached Host');
+      assert(confirms().at(-1).custom_text === text && confirms().length === 3 + index && cancels().length === 1, 'one exact answer per question and no additional Stop');
+      console.log(`CUSTOM 320x560 ${question.id} ${JSON.stringify(button)}`);
+      host.send({ type: 'choice_updated', choice: { ...question, state: 'answered', answer: { custom_text: text } } });
+    }
+    console.log(`PASS choice-dock acceptance language=${language} width=${width} height=${height} theme=${theme} input=${touch ? "touch" : "mouse"} actions=${ACTION_COUNT} frameTop=${before.frameTop}`);
   } finally {
     await browser.close(); await host.close();
   }

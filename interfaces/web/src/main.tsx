@@ -427,6 +427,8 @@ import {
   shouldReduceTopLevelWireEvent,
 } from "./wire_delivery";
 import { clipboardImageFiles } from "./clipboard_images";
+import { admitPendingPreviewFiles, isPreviewableImageFile, keepPastedImageFiles } from "./composer_image_preview";
+import { ComposerAttachmentName } from "./composer_image_preview_component";
 import {
   formatToolElapsed,
   toolResultCountsLabel,
@@ -457,6 +459,7 @@ const TURNS_LOAD_GRACE_MS = 10_000;
 const MAX_MOUNTED_SESSION_TIMELINES = 2;
 const TOKEN_STORAGE_KEY = "timem-web-access-token";
 const EMPTY_CHAT_MESSAGES: ChatMessage[] = [];
+const EMPTY_IMAGE_FILES: ReadonlyMap<string, File> = new Map();
 const SESSION_API_KEY_SAVE_TIMEOUT_MS = 20_000;
 const TURN_CANCEL_UI_TIMEOUT_MS = 15_000;
 type PendingSessionApiKeyCommand = {
@@ -1181,6 +1184,19 @@ function TimemApp() {
   const [pendingUploadFiles, setPendingUploadFiles] = useState<
     Record<string, { name: string; bytes: number }>
   >({});
+  // Local Files of images the user pasted or picked for the CURRENT draft of
+  // each Agent, keyed by the attachment id the Host assigned, so the user can
+  // look at one before sending. UI-transient: never sent again, never
+  // persisted, released when the attachment leaves the draft or the Agent
+  // changes (see the effects below).
+  const [pastedImageFiles, setPastedImageFiles] = useState<Record<string, Map<string, File>>>({});
+  const [uploadingImageFiles, setUploadingImageFiles] = useState<Record<string, File>>({});
+  // Generation of the active draft. Every Agent switch advances it, so an
+  // upload that was started under an older draft (its HTTP still in flight)
+  // can never re-insert a File into the new draft when it completes late.
+  // `pending` holds the File of a finished upload until the Host lists the
+  // attachment id (the Host's attachment list stays the only authority).
+  const previewDraftRef = useRef<{ generation: number; pending: Map<string, File> | null }>({ generation: 0, pending: null });
   const [pendingMemSwitch, setPendingMemSwitch] = useState(false);
   // MEM self-rescue: the banner is dismissed for this run only; a reload or a
   // snapshot that still lists quarantined files shows it again.
@@ -4469,6 +4485,13 @@ function TimemApp() {
         ...current,
         [activeSession.session_id]: { name: file.name, bytes: file.size },
       }));
+      // One upload per Agent at a time, so the in-flight chip can show this
+      // File; the returned attachment id then owns it (strong identity).
+      const previewable = isPreviewableImageFile(file);
+      const previewDraft = previewDraftRef.current;
+      if (previewable) {
+        setUploadingImageFiles((current) => ({ ...current, [activeSession.session_id]: file }));
+      }
       const token = queryToken();
       const form = new FormData();
       form.append("file", file);
@@ -4486,6 +4509,15 @@ function TimemApp() {
             ((await response.json()) as { error?: string }).error ??
               "upload_failed",
           );
+        const uploaded = (await response.json().catch(() => null)) as { id?: string } | null;
+        // Only the draft that started this upload may keep its File: a late
+        // response for a draft the user already left (A -> B, or A -> B -> A,
+        // which is a newer generation) is dropped, not re-inserted.
+        if (previewable && typeof uploaded?.id === "string" && previewDraftRef.current === previewDraft) {
+          previewDraft.pending ??= new Map();
+          previewDraft.pending.set(uploaded.id, file);
+          admitPendingPreviewFiles(previewDraft, activeSession?.attachments ?? [], setPastedImageFiles, activeSession.session_id);
+        }
       } catch (error) {
         const activity: Activity = {
           id: clientId(),
@@ -4507,6 +4539,13 @@ function TimemApp() {
           delete next[activeSession.session_id];
           return next;
         });
+        setUploadingImageFiles((current) => {
+          if (previewDraftRef.current !== previewDraft) return current;
+          if (!(activeSession.session_id in current)) return current;
+          const next = { ...current };
+          delete next[activeSession.session_id];
+          return next;
+        });
       }
     },
     [
@@ -4518,6 +4557,32 @@ function TimemApp() {
       reportUiError,
     ],
   );
+  // The Host's attachment list is the only authority for preview state, on
+  // every projection (not only when the list identity changes): a kept File
+  // leaves as soon as its attachment is gone (sent, removed, queued away),
+  // and a finished upload's File joins only once the Host lists its id, so a
+  // removal projected before/after the HTTP response can neither drop a
+  // not-yet-listed File nor resurrect a removed one.
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const attachments = activeSession?.attachments ?? [];
+    const draft = previewDraftRef.current;
+    if (draft.pending) admitPendingPreviewFiles(draft, attachments, setPastedImageFiles, activeSessionId);
+    setPastedImageFiles((current) => {
+      const kept = current[activeSessionId];
+      if (!kept || kept.size === 0) return current;
+      const next = keepPastedImageFiles(kept, attachments);
+      return next === null ? current : { ...current, [activeSessionId]: next };
+    });
+  });
+  // Nothing crosses Agents: switching away releases every kept and in-flight
+  // File and advances the draft generation, so a late upload response from the
+  // previous draft cannot re-insert anything (also on A -> B -> A).
+  useEffect(() => {
+    previewDraftRef.current = { generation: previewDraftRef.current.generation + 1, pending: null };
+    setPastedImageFiles({});
+    setUploadingImageFiles({});
+  }, [activeSessionId]);
 
   const loadMoreHistory = useCallback(
     (session: Session) => {
@@ -6854,6 +6919,8 @@ function TimemApp() {
                 ? pendingUploadFiles[activeSession.session_id]
                 : undefined
             }
+            pastedImageFiles={activeSession ? pastedImageFiles[activeSession.session_id] ?? EMPTY_IMAGE_FILES : undefined}
+            uploadingImageFile={activeSession ? uploadingImageFiles[activeSession.session_id] : undefined}
             imageUnsupportedEndpoint={activeImageUnsupportedEndpoint}
             loadingHistory={
               activeSession
@@ -11785,6 +11852,8 @@ function TimemThread({
   pendingDecisionKeys,
   uploadingAttachment,
   uploadingAttachmentFile,
+  pastedImageFiles,
+  uploadingImageFile,
   imageUnsupportedEndpoint,
   loadingHistory,
   historyPageCommit,
@@ -11842,6 +11911,11 @@ function TimemThread({
   pendingDecisionKeys: Set<string>;
   uploadingAttachment: boolean;
   uploadingAttachmentFile?: { name: string; bytes: number };
+  /** Local Files of previewable images still in this draft, by attachment id
+      (see App). Present only for the active Agent; never persisted. */
+  pastedImageFiles?: ReadonlyMap<string, File>;
+  /** Local File of the image being uploaded right now, for the in-flight chip. */
+  uploadingImageFile?: File;
   imageUnsupportedEndpoint?: string;
   loadingHistory: boolean;
   historyPageCommit: HistoryPageCommit | null;
@@ -14635,9 +14709,18 @@ function TimemThread({
                     }
                   >
                     <span className="upload-dot" aria-hidden="true" />
-                    <span className="pending-attachment-name">
-                      {uploadingAttachmentFile?.name ?? "Uploading file…"}
-                    </span>
+                    {uploadingAttachmentFile && uploadingImageFile &&
+                    uploadingImageFile.name === uploadingAttachmentFile.name &&
+                    uploadingImageFile.size === uploadingAttachmentFile.bytes ? (
+                      <ComposerAttachmentName
+                        attachment={{ id: "uploading", name: uploadingAttachmentFile.name, path: "", bytes: uploadingAttachmentFile.bytes }}
+                        file={uploadingImageFile}
+                      />
+                    ) : (
+                      <span className="pending-attachment-name">
+                        {uploadingAttachmentFile?.name ?? "Uploading file…"}
+                      </span>
+                    )}
                     {uploadingAttachmentFile && (
                       <small>
                         {formatBytes(uploadingAttachmentFile.bytes)}
@@ -14661,9 +14744,10 @@ function TimemThread({
                       title={attachment.name}
                     >
                       <Paperclip size={13} />
-                      <span className="pending-attachment-name">
-                        {attachment.name}
-                      </span>
+                      <ComposerAttachmentName
+                        attachment={attachment}
+                        file={pastedImageFiles?.get(attachment.id)}
+                      />
                       <small>{formatBytes(attachment.bytes)}</small>
                       <button
                         type="button"

@@ -89,17 +89,17 @@ export function ChoiceCard({ choice, pending, locked, onReply, position, total, 
   const answerLabel = choiceOutcomeLabel(choice, t);
 
   return <section className={`choice-card${inDock ? " in-dock" : ""}`} data-choice-id={choice.id} aria-label={t("choice.title")} aria-busy={pending}>
-    <div className="choice-card-heading">
-      <span className="eyebrow">
-        {pending && <LoaderCircle className="choice-card-pending" size={12} aria-hidden="true" />}
-        {position !== undefined && total !== undefined && total > 1
-          ? t("choice.position", { current: position, total })
-          : t("choice.title")}
-      </span>
-      <h2>{choice.question}</h2>
-    </div>
-    {!terminal && <>
-      <div className="choice-options" role="radiogroup" aria-label={choice.question}>
+    <div className="choice-question-body">
+      <div className="choice-card-heading">
+        <span className="eyebrow">
+          {pending && <LoaderCircle className="choice-card-pending" size={12} aria-hidden="true" />}
+          {position !== undefined && total !== undefined && total > 1
+            ? t("choice.position", { current: position, total })
+            : t("choice.title")}
+        </span>
+        <h2>{choice.question}</h2>
+      </div>
+      {!terminal && <div className="choice-options" role="radiogroup" aria-label={choice.question}>
         {choice.options.map((option, index) => <label key={index} className="choice-option">
           <input type="radio" name={groupId} value={index} checked={selected === index && !customOpen} disabled={disabled}
             onChange={() => { setSelected(index); setCustomOpen(false); }} />
@@ -110,14 +110,17 @@ export function ChoiceCard({ choice, pending, locked, onReply, position, total, 
             onChange={() => { setCustomOpen(true); setSelected(null); }} />
           <span>{t("choice.other")}</span>
         </label>
-      </div>
+      </div>}
+    </div>
+    {!terminal && <>
       {customOpen && <input ref={input} id={inputId} className="choice-custom" type="text" value={custom} maxLength={2000}
         placeholder={t("choice.otherPlaceholder")} aria-label={t("choice.other")} disabled={disabled}
         onChange={event => setCustom(event.target.value)}
         onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); confirm(); } }} />}
       <div className="choice-actions">
         {locked && <span className="choice-card-status" role="status">{t("choice.locked")}</span>}
-        <button type="button" className="primary" disabled={!canConfirm} onClick={confirm}>
+        <button type="button" className="primary choice-confirm" disabled={!canConfirm} onClick={confirm}>
+          {!pending && <Check size={16} aria-hidden="true" />}
           {pending ? t("choice.sending") : t("choice.confirm")}
         </button>
       </div>

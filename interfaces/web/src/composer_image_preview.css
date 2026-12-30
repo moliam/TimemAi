@@ -1,0 +1,16 @@
+/* Image preview of a composer attachment (local File, decoded in the browser
+   for this look only). Native dialog: backdrop, Esc, focus trap. */
+.composer-image-preview { padding: 0; border: 1px solid #2e5a60; border-radius: 10px; background: #0c1117; color: #e9eef5; max-width: min(92vw, 1200px); max-height: 92dvh; overflow: hidden; }
+.composer-image-preview::backdrop { background: #020609b3; }
+.composer-image-preview-bar { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-bottom: 1px solid #202b35; }
+.composer-image-preview-bar h2 { flex: 1; min-width: 0; margin: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.composer-image-preview-bar small { flex: none; color: #7e8b94; font-size: 11px; font-variant-numeric: tabular-nums; }
+.composer-image-preview-image { display: block; box-sizing: border-box; max-width: 100%; max-height: calc(92dvh - 44px); object-fit: contain; user-select: none; }
+.composer-image-preview-status { padding: 32px 24px; color: #7e8b94; font-size: 13px; }
+:root[data-theme="light"] .composer-image-preview { border-color: #afc8cf; background: #fff; color: #172229; }
+:root[data-theme="light"] .composer-image-preview::backdrop { background: #10202a80; }
+:root[data-theme="light"] .composer-image-preview-bar { border-color: #e3eaed; }
+:root[data-theme="light"] .composer-image-preview-bar small, :root[data-theme="light"] .composer-image-preview-status { color: #5f6f69; }
+/* The attachment name keeps its chip geometry when it becomes a button. */
+button.pending-attachment-name.attachment-preview-open { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+button.pending-attachment-name.attachment-preview-open:focus-visible { outline: 2px solid var(--management-accent); outline-offset: 1px; border-radius: 3px; }

@@ -472,6 +472,25 @@ It may contain:
   pre-open draft. This is pure presentation convenience: it is not a command
   outbox, never replays commands, and cross-tab behavior is last-writer-wins
   without storage-event sync.
+- Composer image preview before send in `src/composer_image_preview.ts` and
+  `src/composer_image_preview_component.tsx`: an attachment's name is a button
+  only while the ORIGINAL local `File` of a pasted or picked raster image
+  (PNG/JPEG/WebP/GIF, <=16 MiB, newest 16 per draft) is still held in UI state
+  under the Host-assigned attachment id, or while that upload is in flight.
+  The Host's attachment list is the only authority: a finished upload's File
+  joins only once the Host lists its id, and leaves as soon as the id is gone
+  (sent, removed, queued away); every Agent switch releases all kept and
+  in-flight Files and advances the draft generation, so a late upload response
+  from a draft the user already left (also A -> B -> A) inserts nothing.
+  Clicking decodes the File to a data URL for a native modal dialog
+  (Esc/backdrop/close, focus returned to the opener); the URL is dropped on
+  close. The byte cap is the only pre-decode bound; the 24 MP cap is decided
+  AFTER decoding and only hides the result, so it is display eligibility, not
+  a memory bound. Nothing is persisted, re-uploaded, or sent; no Host/Bridge
+  route is involved, so attachments restored from a refreshed path (File no
+  longer in memory), SVG, HTML and octet streams stay plain names. This is
+  presentation-only state beside the Host's authoritative attachment list,
+  never a second attachment source.
 - Per-tab semantic event cursors and strict sequenced delivery. In cursor mode,
   authoritative state is reduced only from `semantic_event` envelopes; raw
   legacy duplicates are ignored. The cursor advances only after the reducer
@@ -539,7 +558,12 @@ It must not contain:
   keyboard-operable; a terminal projection does not pull focus from the
   composer. The dock
   is height-capped (lower cap on narrow screens) so
-  it never covers the composer.
+  it never covers the composer. The Choice confirmation is labeled explicitly
+  and anchored at the dock’s start with a 44px minimum hit height, apart from
+  the composer’s Stop lane. Folding or settling a question must not put Stop
+  under its previous confirm target. Neither action adds a delay or a lock to
+  the other; the existing reply and cancellation rules still apply. The question
+  and options can scroll to keep custom input and confirmation accessible.
 - A settled (answered / timed out / cancelled) question has no card and no
   header. The Host records the user's reply as a user entry stamped with
   `command_id = choice:{asking turn}:{card}` (`server/choice.rs`: a
