@@ -1,7 +1,11 @@
 # TimemAi Development Contract
 
 本文件是仓库级开发契约。修改代码前必须阅读；进入具体模块时，还必须阅读该目录的
-`module_boundary.md`。详细设计、迁移记录和测试矩阵放在 `docs/`，不要堆入本文件。
+`module_boundary.md`。详细设计、迁移记录和测试矩阵从[文档总览](docs/README.md)进入，不要堆入本文件。
+
+[产品入口](README.md)面向用户，[架构](docs/architecture.md)与模块边界描述现行契约，
+[开发验证](docs/development.md)说明构建和门禁。修改行为或迁移文档时，同步入口、引用和测试证据；
+历史发布说明只记录当时版本，不作为当前操作指南。
 
 ## 1. 目录结构与归属
 

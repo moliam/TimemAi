@@ -4,7 +4,12 @@
 TimemAi 是本地优先的 AI Agent。Rust 工作区只交付一个 `timem`，默认运行内嵌的 React Web 界面，`--shell` 选择终端，`attach` 连接已有 Web Host。
 
 先读仓库契约 [AGENTS.md](AGENTS.md)，进入模块再读该目录 `module_boundary.md`。本文件是导航和工作习惯，不替代契约。
-知识索引入口为 `.claude/MEMORY.md`，各主题按需读取：
+## 文档导航
+- 从[文档总览](docs/README.md)定位现行文档。用户操作看[安装与配置](docs/install-and-configuration.md)，开发与验收看[开发验证](docs/development.md)和[测试策略](docs/test-strategy.md)。
+- 归属和依赖看[项目布局](docs/semantic-project-layout.md)；状态与交互看[架构](docs/architecture.md)和[Core/UI 协议](docs/core-ui-topic-protocol.md)。
+- 接入点看[模型接入点架构](docs/model-endpoint-architecture.md)，内置指引与用户 Skill 看[Skill 说明](docs/session-skills.md)。产品操作不能依赖源码或本地知识库。
+
+`.claude/MEMORY.md` 是开发知识索引，不代替现行产品契约。各主题按需读取：
 
 @.claude/MEMORY.md
 
