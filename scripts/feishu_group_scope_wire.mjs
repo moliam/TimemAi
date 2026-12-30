@@ -126,6 +126,7 @@ export const connectTargets = (current, profiles, edits = []) => {
 // displayed ID): the caller must then not pretend — the Host would refuse
 // with feishu_app_id_expected.
 export const expectedAppIds = (current, targets) => {
+  if (!targets.length) return undefined; // "for every target": no target, no echo field at all
   const shown = displayedAppIds(current);
   const out = {};
   for (const t of targets) { const id = shown.get(t); if (!id) return null; out[t] = id; }

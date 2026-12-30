@@ -33,7 +33,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { MAX_CONNECT_TARGETS, MAX_GROUP_IDS, connectFlagWithoutBindings, connectPutBody, connectTargets, draftScope, groupsScope, privatePutBody, scopeIds, sameAuthority, scopeEditsPutBody, scopePutBody, startBody, wireScope } from "./feishu_group_scope_wire.mjs";
+import { MAX_CONNECT_TARGETS, MAX_GROUP_IDS, bindingsOf, connectFlagWithoutBindings, connectPutBody, connectTargets, draftScope, groupsScope, privatePutBody, scopeIds, sameAuthority, scopeEditsPutBody, scopePutBody, startBody, wireScope } from "./feishu_group_scope_wire.mjs";
 
 const binary = resolve(process.argv[2]);
 const evidencePath = resolve(process.argv[3]);
@@ -755,7 +755,13 @@ try {
     // ---------------------------------------------------------------- S1. positive: new bot saved AND connected in one PUT
     phase = "S1 new bot saved and connected";
     const ledgerBeforeS1 = await consumers();
-    const pidFileS1 = await readFile(`${repliesPath}.stop.pid`, "utf8").catch(() => null);
+    // The sibling's live consumer child: its last start in the ledger. (The
+    // mock's `.stop.pid` file names the NEWEST consumer, whichever profile
+    // started last, so it can never identify the sibling once a second bot
+    // connects.) "Not restarted" = no new start for the sibling AND this
+    // very child still alive after the PUT.
+    const siblingPidS1 = (await consumersFor("smoke-profile")).at(-1)?.pid ?? null;
+    assert(siblingPidS1 && process.kill(siblingPidS1, 0), `S1: the sibling's consumer child is alive before the PUT (pid ${siblingPidS1})`);
     const s1 = await connectPut(id, S0.body, ["smoke-profile", SECOND]);
     record("connect_put_result", { status: s1.status, bindings: s1.body.feishu_bindings, error: s1.body.error ?? null });
     assert.equal(s1.status, 200, `S1 PUT: ${s1.status} ${JSON.stringify(s1.body).slice(0, 300)}`);
@@ -778,7 +784,8 @@ try {
     await waitFor(async () => (await consumers()).length === ledgerBeforeS1.length + 1, "exactly one new consumer started (for the new bot)");
     const started = (await consumers()).slice(ledgerBeforeS1.length);
     assert.deepEqual(started.map((c) => [c.profile, c.fail]), [[SECOND, false]], `only the new bot's consumer was started: ${JSON.stringify(started)}`);
-    assert.equal(await readFile(`${repliesPath}.stop.pid`, "utf8").catch(() => null), pidFileS1, "the sibling's consumer process is the same child (not restarted)");
+    assert.deepEqual((await consumersFor("smoke-profile")).map((c) => c.pid), ledgerBeforeS1.filter((c) => c.profile === "smoke-profile").map((c) => c.pid), "S1: no new consumer start for the sibling");
+    assert(process.kill(siblingPidS1, 0), `S1: the sibling's consumer child is the SAME live process after the PUT (pid ${siblingPidS1})`);
     // Real traffic through the new bot's own listener: its owner's DM is
     // admitted and answered through w3-second (profile recorded per reply).
     const sinceS1 = mark(); const repliesBeforeS1 = readReplies().length;
@@ -940,11 +947,17 @@ try {
     assert.deepEqual([bindingOf(s5.body, SECOND)?.running, bindingOf(s5.body, SECOND)?.error], [true, null], `S5: connected, error cleared: ${JSON.stringify(bindingOf(s5.body, SECOND))}`);
     assert.equal(bindingOf(s5.body, "smoke-profile")?.running, true, "S5: sibling untouched by the retry");
     assert.equal(host.pid, pid0, "same Host PID");
-    // A replayed identical PUT would name no target (the binding is now saved): nothing is started, nothing refused.
+    // A replayed identical PUT (the saved list AND the saved scope) names no
+    // target: nothing is started, nothing refused. The scope comes from the
+    // GET projection (the client's picture of what is saved).
     const ledgerBeforeS5 = await consumers();
-    const s5replay = await connectPut(id, s5.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope(["oc_group_a"])]]);
-    assert.equal(s5replay.status, 200, `S5: a replayed PUT is not an error: ${s5replay.status}`);
-    assert.deepEqual(connectTargets(s5.body, ["smoke-profile", SECOND], [["smoke-profile", draftScope(["oc_group_a"])]]), [], "S5: the replay names no start target (same scope)");
+    const savedScopes = (body) => bindingsOf(body).map((b) => [b.profile, wireScope(b.scope)]);
+    const replayBody = connectPutBody(s5.body, ["smoke-profile", SECOND], savedScopes(s5.body));
+    assert.deepEqual(connectTargets(s5.body, ["smoke-profile", SECOND], savedScopes(s5.body)), [], "S5: the replay names no start target (same list, same scopes)");
+    assert.ok(!("expected_app_ids" in replayBody), "S5: the replay carries no echo (no target)");
+    const s5replay = await connectPutRaw(id, s5.body, replayBody);
+    assert.equal(s5replay.status, 200, `S5: a replayed PUT is not an error: ${s5replay.status} ${JSON.stringify(s5replay.body).slice(0, 200)}`);
+    assert.deepEqual(savedScopes(s5replay.body), savedScopes(s5.body), "S5: the replay changed no scope");
     assert.deepEqual(await consumers(), ledgerBeforeS5, "S5: the replay started nothing");
     summary.saveAndConnectRetry = "retry = existing claim/Start on the failed binding (offered, connected, error cleared); a replayed identical PUT names no target and starts nothing";
 

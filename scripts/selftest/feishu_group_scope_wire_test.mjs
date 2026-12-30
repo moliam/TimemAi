@@ -153,6 +153,9 @@ assert.deepEqual(connectTargets(GET_MULTI_RUNNING, ["smoke-profile"], [["smoke-p
 const blind = connectPutBody({ ...GET_RUNNING, profiles: [] }, ["smoke-profile", "w3-second"]);
 assert.ok(!("expected_app_ids" in blind), "a target without a displayed App ID produces no echo (never a guessed ID)");
 assert.equal(expectedAppIds({ profiles: [] }, ["w3-second"]), null, "expectedAppIds reports the gap instead of guessing");
+assert.equal(expectedAppIds(GET_RUNNING, []), undefined, "no target ⇒ no echo (the field is for every target)");
+const sameAgain = connectPutBody(GET_RUNNING, ["smoke-profile"]);
+assert.ok(!("expected_app_ids" in sameAgain) && !("feishu_scopes" in sameAgain), "the saved list again + flag: no echo field, no scope field (nothing to start, nothing to pin)");
 // 7h. the two refusals the driver must be able to produce: flag without binding content; more than four targets
 const flagOnly = connectFlagWithoutBindings(GET_RUNNING);
 assert.deepEqual(Object.keys(flagOnly).sort(), ["general_enabled", "mem_epoch", "previous", "save_and_connect"], "a general-flags-only PUT with the flag");
