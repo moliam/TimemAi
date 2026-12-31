@@ -221,6 +221,8 @@ In Web model endpoint settings, open **我要搭建 codex接入点** to prepare 
 
 The guide gives you a one-line share code and readable settings **before** offering a save. You can stop there, rename `Codex_CLI`, or choose another absolute MEM directory. Confirm the Host's active MEM (normally `~/.timem/mem`, or the exact custom `--space` directory). The guided create checks that space for collisions: `Codex_CLI_20261231`, then `Codex_CLI_20261231_2` for a second collision on that date. Manual import has its own naming policy. Do not import again after a successful save.
 
+A share code transfers public settings, not a warm prompt cache. After import or direct save, use the guide’s consent-based comparison of consecutive requests. Missing upstream usage can look like zero; see [cache reporting](model-endpoint-architecture.md#用量与缓存透传).
+
 Packaged regression: run `node scripts/codex_guide_smoke.mjs <absolute-path-to-timem>` from the development tree against an isolated release binary, with a loopback-only network namespace on Linux. The executable itself runs outside the tree with an empty PATH and a fresh HOME.
 
 ### Session endpoint binding and editor

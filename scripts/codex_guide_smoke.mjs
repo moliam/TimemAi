@@ -62,6 +62,7 @@ try {
   assert.equal(share.name, 'Codex_CLI');
   assert.deepEqual(Object.keys(share).sort(), ['basic', 'format', 'name', 'version']);
   assert(!('api_key' in share.basic));
+  for (const key of ['prompt_cache_key', 'cached_tokens', 'cache_control']) assert(!(key in share.basic), `per-request cache data cannot be shared: ${key}`);
   const embedded = execFileSync(binary, ['--codex-guide'], { cwd, env, encoding: 'utf8', timeout: 5000 });
   assert.equal(embedded, `请按下面的指南，为这台电脑上已有的 Codex 构建一个常驻 API 代理.\n\n${guideSource}`);
   assert.match(execFileSync(binary, ['--help'], { cwd, env, encoding: 'utf8', timeout: 5000 }), /--codex-guide/);
