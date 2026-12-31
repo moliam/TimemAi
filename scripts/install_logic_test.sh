@@ -100,7 +100,7 @@ fi
   install_proxy_guide
   cmp "$guide" "$ROOT_DIR/resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
   prompt="$(print_install_success)"
-  grep -Fxq "请按「$(cd "$(dirname "$guide")" && pwd -P)/local-proxy-workflow.md」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理." <<< "$prompt"
+  grep -Fxq "请按「$(cd "$(dirname "$guide")" && pwd -P)/local-proxy-workflow.md」里的指引，帮我为这台电脑上的 Codex 构建代理。" <<< "$prompt"
   touch "$(dirname "$guide")/custom.md"
   bash "$ROOT_DIR/uninstall.sh" >/dev/null
   [[ ! -e "$guide" && -e "$(dirname "$guide")/custom.md" ]]

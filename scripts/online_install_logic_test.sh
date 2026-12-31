@@ -126,7 +126,7 @@ for mode in file pipe; do
   cmp "$fixture/resources/capabilities/$guide_rel" "$resource_dir/$guide_rel"
   [ ! -x "$resource_dir/$guide_rel" ]
   guide_path="$(cd "$(dirname "$resource_dir/$guide_rel")" && pwd -P)/local-proxy-workflow.md"
-  grep -Fxq "请按「$guide_path」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理." "$output"
+  grep -Fxq "请按「$guide_path」里的指引，帮我为这台电脑上的 Codex 构建代理。" "$output"
   grep -Fq 'Version:   v9.8.7' "$output"
   grep -Fq 'Run Timem:  timem' "$output"
   grep -Fxq "$(printf 'Without PATH: %q' "$install_dir/timem")" "$output"

@@ -19,7 +19,7 @@ const env = { HOME: home, USERPROFILE: home, TMPDIR: root, PATH: '', LANG: 'C.UT
 let base;
 const guideName = 'timem-codex-guide.md';
 const endpointName = 'model_endpoints.json';
-const hint = (path) => `请按「${path}」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.`;
+const hint = (path) => `请按「${path}」里的指引，帮我为这台电脑上的 Codex 构建代理。`;
 
 async function runHost(mem, inspect, fails = false) {
   const args = ['--no-open', ...(mem ? ['--space', mem] : [])];
@@ -65,12 +65,12 @@ try {
   assert.equal(share.format, 'timem.endpoint');
   assert.equal(share.version, 1);
   assert.equal(share.name, 'Codex_CLI');
-  assert.deepEqual(Object.keys(share).sort(), ['basic', 'format', 'name', 'personal', 'version']);
+  assert.deepEqual(Object.keys(share).sort(), ['advanced', 'basic', 'format', 'name', 'personal', 'version']);
   assert.deepEqual(share.personal, { api_key: '<NEW_PROXY_CLIENT_KEY>', http_headers: {}, private_ca_pem: '' });
   assert(!('api_key' in share.basic));
   for (const key of ['prompt_cache_key', 'cached_tokens', 'cache_control']) assert(!(key in share.basic), `per-request cache data cannot be shared: ${key}`);
   const embedded = execFileSync(binary, ['--codex-guide'], { cwd, env, encoding: 'utf8', timeout: 5000 });
-  assert.equal(embedded, `请按下面的指南，为这台电脑上已有的 Codex 构建一个常驻 API 代理.\n\n${guideSource}`);
+  assert.equal(embedded, `请按下面的指南，帮我为这台电脑上的 Codex 构建代理。\n\n${guideSource}`);
   assert.match(execFileSync(binary, ['--help'], { cwd, env, encoding: 'utf8', timeout: 5000 }), /--codex-guide/);
   assert.throws(() => execFileSync(binary, ['--codex-guide', '--space', join(cwd, 'no write')], { cwd, env, stdio: 'pipe', timeout: 5000 }), (error) => typeof error.status === 'number' && error.status !== 0);
   assert.deepEqual(statSync(home).isDirectory(), true);
@@ -91,46 +91,79 @@ try {
   mkdirSync(privateMem);
   const key = randomBytes(24).toString('hex');
   const data = Buffer.from(JSON.stringify({ ...share, basic: { ...share.basic, base_url: 'http://127.0.0.1:1/v1' }, personal: { ...share.personal, api_key: key } })).toString('base64');
-  const checkPrivate = async () => {
+  const checkEntry = async (name = share.name, keyed = true) => {
     const raw = await (await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) })).text();
     assert(!raw.includes(key) && !raw.includes(data), 'private share leaked into snapshot');
-    const entry = JSON.parse(raw).server.model_endpoints.find(e => e.name === share.name);
-    return entry?.api_key_configured === true && entry.model === share.basic.model;
+    const entry = JSON.parse(raw).server.model_endpoints.find(e => e.name === name);
+    if (entry) {
+      assert.equal(entry.max_llm_input_tokens, 270000);
+      assert.equal(entry.max_llm_output_tokens, 10000);
+      assert.equal(entry.reasoning_effort, 'medium');
+      assert.equal(entry.requirements.provider, 'openai');
+      assert.deepEqual(entry.requirements.allowed_reasoning, ['low', 'medium', 'high', 'xhigh', 'max']);
+    }
+    return entry?.api_key_configured === keyed && entry.model === share.basic.model;
   };
+  let publicName;
   await runHost(privateMem, async () => {
     const ws = new WebSocket(`${base.replace('http:', 'ws:')}/ws`);
     try {
       ws.binaryType = 'arraybuffer';
       let sent = false;
-      ws.onmessage = ({data: bytes}) => {
+      ws.onmessage = async ({data: bytes}) => {
         const buf = Buffer.from(bytes);
         const event = JSON.parse(buf.subarray(0, 4).toString() === 'GZ1\n' ? gunzipSync(buf.subarray(4)) : buf);
         if (!sent && event.type === 'hello' && !event.snapshot.server.restoring) {
           sent = true;
           ws.send(JSON.stringify({ type: 'model_endpoint_share_import', command_id: 'guide-import', request_id: 'guide-import', data }));
         }
+        if (event.type === 'model_endpoint_share_imported' && event.request_id === 'guide-import') {
+          const { server } = await (await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) })).json();
+          const source = server.model_endpoints.find(e => e.name === event.name);
+          ws.send(JSON.stringify({ type: 'model_endpoint_share_export', command_id: 'basic-export', request_id: 'basic-export', endpoint_id: source.id, basic: true, advanced: false, personal: false }));
+        }
+        if (event.type === 'model_endpoint_share_exported') {
+          const decoded = Buffer.from(event.data, 'base64').toString('utf8');
+          assert(!decoded.includes(key) && !JSON.parse(decoded).personal, 'basic export included private settings');
+          ws.send(JSON.stringify({ type: 'model_endpoint_share_import', command_id: 'basic-import', request_id: 'basic-import', data: event.data }));
+        }
+        if (event.type === 'model_endpoint_share_imported' && event.request_id === 'basic-import') publicName = event.name;
         if (event.type === 'command_ack') assert.notEqual(event.status, 'rejected', event.error);
       };
       for (let n = 0; n < 100; n++) {
-        if (await checkPrivate()) return;
+        if (publicName && await checkEntry() && await checkEntry(publicName, false)) return;
         await delay(30);
       }
-      assert.fail('guide share did not produce a keyed endpoint');
+      assert.fail('guide private import or basic export/import failed');
     } finally { ws.close(); }
   });
-  await runHost(privateMem, async () => assert(await checkPrivate(), 'imported key missing after restart'));
+  await runHost(privateMem, async () => {
+    assert(await checkEntry(), 'imported key missing after restart');
+    assert(await checkEntry(publicName, false), 'basic share missing after restart');
+  });
   // The direct-save path uses flat records, not share envelopes. On the next
   // startup both the old entry and the new keyed one must be visible in the Host snapshot.
   const direct = join(cwd, 'direct-save');
   mkdirSync(direct, { mode: 0o700 });
-  const { name, basic, personal } = JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
-  const row = { id: 'endpoint_' + randomBytes(16).toString('hex'), name, ...basic, ...personal };
+  const { name, basic, advanced, personal } = JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
+  const row = { id: 'endpoint_' + randomBytes(16).toString('hex'), name, ...basic, ...advanced, ...personal };
   writeFileSync(join(direct, endpointName), JSON.stringify([endpoint, row]), { mode: 0o600 });
   await runHost(direct, async () => {
-    assert(await checkPrivate(), 'direct save not loaded on restart');
+    assert(await checkEntry(), 'direct save not loaded on restart');
     const { server } = await (await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) })).json();
     assert(server.model_endpoints.some(e => e.id === endpoint.id && e.name === endpoint.name));
   });
+  // Verify actual stored values on both paths, not just the configured flag.
+  for (const dir of [privateMem, direct]) {
+    const saved = JSON.parse(readFileSync(join(dir, endpointName), 'utf8')).find(e => e.name === name);
+    assert(saved && saved.api_key === key, 'dedicated key did not survive delivery');
+    for (const [field, value] of Object.entries({ ...basic, ...advanced, ...personal })) {
+      if (field === 'api_key') continue;
+      if (field === 'requirements') {
+        for (const [k, v] of Object.entries(value)) assert.deepEqual(saved.requirements[k], v);
+      } else assert.deepEqual(saved[field], value, field);
+    }
+  }
   const mem = join(cwd, '现有 MEM');
   mkdirSync(mem);
   const path = join(mem, guideName);
@@ -157,22 +190,21 @@ try {
     assert.deepEqual(readFileSync(path), previous);
     unlinkSync(path);
   }
-  if (process.argv[3] && process.argv[4]) {
-    const second = join(mem, 'timem-codex-guide-v2.md');
-    const third = join(mem, 'timem-codex-guide-v3.md');
-    writeFileSync(path, readFileSync(process.argv[3]));
-    writeFileSync(second, readFileSync(process.argv[4]));
+  const slots = [path, ...[2, 3, 4].map(n => join(mem, `timem-codex-guide-v${n}.md`))];
+  const originals = process.argv.slice(3).map(file => readFileSync(file));
+  for (let count = 2; count <= originals.length; count++) {
+    const target = slots[count];
+    for (let i = 0; i < count; i++) writeFileSync(slots[i], originals[i]);
     await runHost(mem, async (_, err) => {
-      assert(err.includes(hint(third)), err);
-      assert.deepEqual(await (await prepare(mem)).json(), { path: third });
-      assert.equal(readFileSync(third, 'utf8'), guideSource);
-      assert.deepEqual(readFileSync(path), readFileSync(process.argv[3]));
-      assert.deepEqual(readFileSync(second), readFileSync(process.argv[4]));
-      writeFileSync(third, 'edited');
+      assert(err.includes(hint(target)), err);
+      assert.deepEqual(await (await prepare(mem)).json(), { path: target });
+      assert.equal(readFileSync(target, 'utf8'), guideSource);
+      for (let i = 0; i < count; i++) assert.deepEqual(readFileSync(slots[i]), originals[i]);
+      writeFileSync(target, 'edited');
       assert.equal((await prepare(mem)).status, 503);
-      assert.equal(readFileSync(third, 'utf8'), 'edited');
+      assert.equal(readFileSync(target, 'utf8'), 'edited');
     });
-    for (const file of [path, second, third]) unlinkSync(file);
+    for (const file of slots.slice(0, count + 1)) unlinkSync(file);
   }
   const orphan = join(mem, '.timem-codex-guide.stage-0');
   writeFileSync(orphan, 'interrupted');

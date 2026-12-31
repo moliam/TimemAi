@@ -2761,6 +2761,9 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .endpoint-chain-pick small { color: #93a7b3; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .endpoint-chain-protocol { display: inline-flex; align-items: center; vertical-align: -1px; }
 .endpoint-chain-protocol svg { display: block; }
+.endpoint-chain-col.available .endpoint-chain-pick small { display: flex; align-items: center; gap: 3px; }
+.endpoint-chain-model { overflow: hidden; text-overflow: ellipsis; }
+.endpoint-chain-token-cap { flex: none; }
 .endpoint-chain-token-cap { font-variant-numeric: tabular-nums; }
 .endpoint-chain-tuning { display: flex; gap: 4px; align-items: center; }
 .endpoint-chain-effort { min-width: 0; max-width: 84px; min-height: 22px; font-size: 10.5px; border: 1px solid #35505b; border-radius: 4px; background: #0d1b22; color: var(--management-text); padding: 1px 3px; }

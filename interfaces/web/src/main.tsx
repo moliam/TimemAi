@@ -22952,11 +22952,7 @@ function SortableEndpointChainRow({
             onPointerDown={(event) => event.stopPropagation()}
             aria-label={t("endpoints.chainEffortLabel")}
             title={t("endpoints.chainEffortLabel")}
-            value={
-              reasoningOptions.includes(reasoningValue)
-                ? reasoningValue
-                : (reasoningOptions[0] ?? "")
-            }
+            value={reasoningValue}
             onChange={(event) =>
               onReasoningChange(endpoint.id, event.target.value)
             }
@@ -23036,8 +23032,15 @@ function ModelEndpointPanel({
   useT();
   const endpoints = server?.model_endpoints ?? [];
   const boundChain = session?.runtime_profile?.model_endpoint_ids ?? [];
-  const endpointReasoningEfforts =
-    session?.runtime_profile?.endpoint_reasoning_efforts ?? {};
+  const chainReasoning = (endpoint: ModelEndpoint) => {
+    const catalog = server?.model_catalog ?? [];
+    const options = sessionReasoningOptions(endpoint, catalog);
+    const saved = savedReasoningLevel(session?.runtime_profile, endpoint.id, endpoint, catalog);
+    return {
+      reasoningOptions: options,
+      reasoningValue: options.includes(saved) ? saved : (options[0] ?? ""),
+    };
+  };
   const endpointMaxInputTokens =
     session?.runtime_profile?.endpoint_max_input_tokens ?? {};
   const [chain, setChain] = useState<string[]>(boundChain);
@@ -23184,6 +23187,7 @@ function ModelEndpointPanel({
               </div>
             ) : (
               endpoints.map((endpoint) => {
+                const { reasoningValue } = chainReasoning(endpoint);
                 const inChain = chain.includes(endpoint.id);
                 return (
                   <button
@@ -23207,7 +23211,7 @@ function ModelEndpointPanel({
                         <EndpointChainRateFlag endpoint={endpoint} />
                       </strong>
                       <small>
-                        {endpoint.model} ·{" "}
+                        <span className="endpoint-chain-model">{endpoint.model}</span> ·{" "}
                         <span
                           className="endpoint-chain-protocol"
                           title={t(
@@ -23222,6 +23226,7 @@ function ModelEndpointPanel({
                             <MessageSquareText size={11} aria-hidden="true" />
                           )}
                         </span>
+                        {reasoningValue && ` · ${reasoningValue[0].toUpperCase()}${reasoningValue.slice(1)}`}
                         {" · "}
                         <span
                           className="endpoint-chain-token-cap"
@@ -23272,15 +23277,7 @@ function ModelEndpointPanel({
                       index={index + 1}
                       current={endpoint.id === currentEndpointId}
                       onRemove={toggleChainMember}
-                      reasoningValue={
-                        endpointReasoningEfforts[endpoint.id] ??
-                        endpoint.reasoning_effort ??
-                        ""
-                      }
-                      reasoningOptions={sessionReasoningOptions(
-                        endpoint,
-                        server?.model_catalog ?? [],
-                      )}
+                      {...chainReasoning(endpoint)}
                       maxInputValue={String(
                         endpointMaxInputTokens[endpoint.id] ??
                           endpoint.max_llm_input_tokens,

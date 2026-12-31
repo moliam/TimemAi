@@ -509,7 +509,7 @@ async function saveActionFlow() {
     const sentence = await browser.evaluate(`document.querySelector('.codex-sentence').textContent`);
     await press('Enter', 13);
     await waitFor(() => browser.evaluate(`document.querySelector('.codex-dialog .primary')?.textContent.includes('已复制')`), 'copy confirmation');
-    assert(sentence === '请按「/Host/中文 空间/timem-codex-guide.md」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.' && await browser.evaluate('window.copiedGuide') === sentence, 'copies only the visible Host sentence');
+    assert(sentence === '请按「/Host/中文 空间/timem-codex-guide.md」里的指引，帮我为这台电脑上的 Codex 构建代理。' && await browser.evaluate('window.copiedGuide') === sentence, 'copies only the visible Host sentence');
     assert(await browser.evaluate(`document.querySelectorAll('.codex-dialog footer button').length === 1`), 'single copy action');
     await browser.call('Emulation.setDeviceMetricsOverride', {width:320,height:568,deviceScaleFactor:1,mobile:false});
     await browser.evaluate(`navigator.clipboard.writeText=async()=>{throw new Error('denied')};document.execCommand=()=>false;document.querySelector('.codex-dialog .primary').click()`);

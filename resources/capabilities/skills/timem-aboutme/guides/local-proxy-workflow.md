@@ -1,33 +1,72 @@
-# Codex → resident API proxy → Timem
+# Codex → resident API proxy (optional Timem setup)
+
+**先遵守这两条交互规则，全程有效：**
+
+1. 与用户的询问界面使用选项模式，言简意赅，方便用户选择，且允许输入其他内容。
+2. **让用户知道你在忙什么、测什么。** 每个阶段开始时用一句话说明正在做的事和要验证的结果。耗时较长时简报进度，结束后说明结果和下一步。例如：“正在通过代理逐个测试 Codex 的 4 个模型，确认能否正常回复。” 不刷屏，不展示密钥或原始日志作为进度。
 
 Use shipped software, no development. Read to EOF. In Timem keep the guide URI, step and non-secret evidence in a memo; after compaction reopen and recheck state. Clear on completion.
 
-## 1. Inspect first; ask only what changes the plan
+## 1. Inspect and ask only about decisions
 
-- Read-only: locate Codex, proxy, Timem Host and browser (including WSL/containers). Check OS/CPU, service user, versions, login status and listeners. Loopback must work from the Host, not just the browser. Wrong machine? Redirect the user, don't expose a port.
-- In the user's language recommend the smallest change. Ask one unresolved question at a time; wait. Example: “发现可复用的本机代理。先验证，不重装，可以吗？” For diagnosis only, report findings and stop. On resume check before repeating writes.
-- Reuse healthy services without disrupting existing clients. Otherwise agree on separate instance or replacement, downtime and rollback. Confirm expected concurrency.
-- Confirm one exact model ID or all authorized Codex models plus initial ID. Enforce scope including aliases/fallbacks; stop if impossible. Default `127.0.0.1`. Non-loopback requires agreed clients/address/port, restricted ingress, authentication and valid TLS. Keep management local. Never give clients `0.0.0.0`.
-- Confirm downloads, installs and service changes first. For each off-machine or potentially billable request explain destination, data and cost; obtain explicit permission, including automatic probes. Keep diagnostics free of secrets and raw logs.
+- Inspect the target machine read-only. Check Codex and CLIProxyAPI installations separately from active services. Match service, executable and listener (including WSL/containers). A binary on PATH does not mean a proxy is running. For diagnosis only, report and stop.
+- Use the user's language. Ask about decisions and permissions, not technical settings. On resume recheck before repeating writes.
+- If an active proxy exists, show its address and status and ask below. Default to **new** but wait for confirmation. If several run, identify which to reuse. A new instance gets a separate port, config, client key and service; leave existing clients untouched. Reuse the installed program where compatible, not its running instance.
 
-## 2. Configure only what is missing
+  > **发现正在运行的代理，怎么处理？**
+  > 1. 新建一个，保留现有代理（默认）
+  > 2. 复用现有代理
+  > 3. 其他（自行输入）
+
+## 2. Check versions and models before changing anything
+
+- Locate the actual CLIProxyAPI executable and version, including the running service path. Check OS/CPU and Codex login status, not credentials. If absent, offer a trusted install. Ask before downloads, installs, upgrades, service changes or network calls.
+- Identify the **four newest visible models in this user's Codex**, using its picker and current account metadata (`models_cache.json` under `CODEX_HOME`, normally `~/.codex`; read only model metadata). Prefer reliable release dates; if uncertain, label the ordering provisional. Use fewer if fewer exist. Do not invent models, filter by the proxy catalog or treat `/v1/models` as a capability test.
+- Compare these models against the installed release and known routing support. If the proxy significantly predates them, ask **先更新 CLIProxyAPI / 先试当前版本**. A stale list alone is not a rejection. For upgrades check for a newer trusted build, preserve settings, agree downtime and rollback, and obtain approval before changes.
+
+## 3. Choose where to listen
+
+Check a free local port and substitute its actual number. For reuse show the existing address instead; do not rebind without consent. Recheck at startup; if occupied, offer another port.
+
+> **代理要在哪儿用？**
+> 1. 仅本机：`127.0.0.1:<可用端口>`（推荐）
+> 2. 公网访问（需配置安全连接和访问权限）
+> 3. 自定义 IP 和端口
+
+For public access confirm the intended clients and exposure first. Require authentication, valid TLS and restricted ingress before opening access. Keep management local. Use a reachable client URL, never `0.0.0.0`. If protections are unavailable, stop before exposure.
+
+## 4. Set up the resident proxy
 
 - Check PATH and service identity before installing. Offer official Codex with private interactive login or an approved existing gateway. Use a trusted OS/CPU-matched proxy binary (e.g. CLIProxyAPI); verify publisher/checksum. Offline or corporate: use approved packages, egress and CA per hop. Never bypass TLS or policy. If blocked, give the next user/admin action and defer affected steps.
-- Keep Codex intact. Never access login, upstream or management secrets. For a new proxy, generate a random, revocable client key locally and register it for Timem. For reuse, ask before provisioning a dedicated client key; never extract stored keys or rotate other clients. No supported issuance? Request admin provisioning; report blocked, not ready.
-- Keep the proxy running as a resident service in a way suited to this machine and the user's needs.
+- Keep Codex intact. Never access login, upstream or management secrets. For a new proxy, generate a random, revocable client key locally and register it for the intended client. For reuse, ask before provisioning a dedicated client key; never extract stored keys or rotate other clients. No supported issuance? Request admin provisioning; report blocked, not ready.
+- Keep the proxy running as a supervised resident service suited to the OS. Verify it survives closing the setup terminal, starts at the agreed login/boot point and recovers from failure with bounded restart backoff. Check status and a local health request. Never disrupt a live service to test recovery.
 - For migration, stage separately with a free port, distinct config and credentials, and a private backup. Verify replacement before approved cutover; on failure stop only your instance and restore prior settings.
 - Prefer streaming Responses with native tools. Confirm tradeoffs before changing protocol/model. 401/403: identify failing hop and check access. 404: check base path, protocol and model. 429: respect `Retry-After`; never rotate accounts to evade limits.
 
 **Efficiency**
-- KV cache: keep one working account or use supported per-conversation affinity. Continue the same conversation instead of starting a fresh CLI thread per request. Keep model, protocol, static prefix and tool order stable; append deltas, not timestamps in the prefix. Preserve real tool changes. Timem sends no `prompt_cache_key` by default. Preserve supported scoped keys only; never share or force a global key. Leave `prompt_cache_retention` at provider default.
-- Concurrency: one service, overlapping independent requests; no CLI per call or global serialization. Bound queues and in-flight work within quota where supported. Report configured limits separately from observed peak in-flight requests, not total POSTs or parallel tools. Never load-test user accounts.
-- Reliability only: for idle drops on CLIProxyAPI v7.2.109 try `streaming.keepalive-seconds: 15`; for transient failures align `transient-error-cooldown-seconds: 30` and `max-retry-interval: 30`. Check version support. Heartbeats aren't progress. `max-retry-credentials` isn't concurrency. Bound combined retries; never replay partial streams or side effects.
+- KV cache (sticky routing): with one account keep it stable. With multiple accounts enable the installed version’s documented per-conversation affinity so each conversation stays on its original healthy upstream. Verify the effective setting and consistent routing across follow-ups without exposing identifiers. If unsupported, report that limitation; do not invent a flag or claim a cache hit. Continue the same conversation instead of starting a fresh CLI thread per request. Keep model, protocol, static prefix and tool order stable; append deltas, not timestamps in the prefix. Preserve real tool changes. Timem sends no `prompt_cache_key` by default. Preserve supported scoped keys only; never share or force a global key. Leave `prompt_cache_retention` at provider default.
+- Concurrency: **请在代理能力范围内把并发能力调整到最大。** Do not ask users to estimate simultaneous requests. Respect upstream quotas and local policy. If no maximum is documented, impose no extra cap. Use one service, overlapping independent requests; no CLI per call or global serialization. Bound queues and in-flight work within quota where supported. Report configured limits separately from observed peak in-flight requests, not total POSTs or parallel tools. Never load-test user accounts.
 
-## 3. Verify without writing Timem
+**Stable connections — CLIProxyAPI v7.2.109 reference.** Check installed version support. Merge the supported settings without replacing unrelated configuration. Preserve working overrides unless a change is approved.
 
-Start with isolated fixtures. Prioritize authorized chat, streaming and a harmless tool round trip. Compare sanitized evidence per hop. Report passed, failed, unsupported or pending; fixtures don't prove live readiness. Defer checks requiring enrollment. Never save just to test.
+```yaml
+streaming:
+  keepalive-seconds: 15
+  bootstrap-retries: 0
+transient-error-cooldown-seconds: 30
+max-retry-interval: 30
+request-retry: 1
+```
 
-- Routes: POST `/v1/responses`, `/v1/chat/completions` or `/v1/messages` as supported. Omit action suffixes from base URL. Timem adds `/v1/messages` to Anthropic bases without `/v1`. Verify model scope and denial outside it; a model listing proves no inference.
+The 15 s heartbeat protects quiet streams; avoid intermediary buffering and shorter idle timeouts. Align the retry wait with the 30 s cooldown. The retry counts are starting values, not a universal optimum. Bound total retries across hops; never replay a partial stream or side effect. `max-retry-credentials` is not concurrency. Verify effective values and overlap with isolated fixtures; report the actual settings and limitations.
+
+## 5. Test those four models through the proxy, then resolve failures
+
+- Show the model names, destination, harmless test input and potential cost. Get explicit permission for the batch (one minimal request per authorized model). Without consent, mark pending. Never exceed authorized scope, substitute models, test direct upstream instead, or claim success from a listing.
+- For each, send the exact ID through the configured proxy, normally POST `/v1/responses`. Require a completed answer, check returned model identity where provided, and record success, failure or pending separately. Check the other authorized models even if one fails. Omit action suffixes from the client base URL.
+- Locate failures by hop: service and port, API path and protocol, proxy version/routing, login, access, quota and upstream model availability. Fix within approval, then retest affected models with permission. For incompatibility offer **重新选择模型 / 升级 CLIProxyAPI 后重试**. Respect permission denials. Never silently downgrade. Clearly identify unresolved failures.
+- Additional checks below are not four full suites. Use isolated fixtures or separate permission for live checks; fixtures do not prove live readiness.
+
 - Auth: verify valid access and rejection of missing/invalid credentials. OpenAI defaults to Bearer; check mapped headers. Anthropic needs `x-api-key` and `anthropic-version`. Verify TLS/ingress before remote use.
 - Native: preserve `tools`, `tool_choice`, `parallel_tool_calls`, IDs, arguments, results and errors. Auto may send `timem_capability_probe` with required/auto choice, parallel false then true. Anthropic uses `any` and inverted `disable_parallel_tool_use`. Responses usually skips the probe. Never fake it. Skips, timeouts and text alone are inconclusive; parallel rejection alone doesn't rule out native tools.
 - Verify actual Native, not Inline or JSON text. Test one read-only call then two independent calls. Responses: complete `function_call` arguments, unique `call_id`s, matching `function_call_output`s next request and final answer using both. Never execute fragments.
@@ -36,32 +75,50 @@ Start with isolated fixtures. Prioritize authorized chat, streaming and a harmle
 - Only if advertised: verify budgets, reasoning levels and safe image input on wire. Native compaction: normal Responses input ends with `compaction_trigger`, `store:false`, `stream:false`, no tools/images. Preserve opaque `compaction.encrypted_content` only for matching protocol/gateway/model. No separate compact route required.
 - Faults/limits/concurrency: isolated fixtures only. Check overload, pre-output and persistent errors, status/backoff and per-hop attempts. During long streams verify short calls and tool continuations complete; cancellation frees capacity.
 
-## 4. Finish: ask to save, paste the share code, show the settings
+## 6. Deliver the running proxy independently
 
-Use the owner's language. If the route failed or required values are missing, explain how to unblock it; don't save or issue a broken code. Otherwise **only the write is optional**. Use two turns in the owner's private conversation. **First reply: ask only the save question and end the turn. No code or table yet.** After the answer, report the write result and deliver 2 and 3 together, even if saving was declined or blocked.
+Show the owner a short **Setting | Effective value | Verification** table: reachable Base URL, API Key (only the newly issued dedicated proxy client key in a verified private owner conversation), protocol, bind address, model results, streaming/tools, cache, concurrency, retry/heartbeat, service status and stop/start instructions. Never disclose Codex login, upstream, management or other clients’ secrets. Keep credentials out of arguments, logs, groups and third parties. If the channel is not private, use an owner-only local handoff. Leave the service running. No Timem installation is required.
 
-### 1. Ask once, then write on approval
+## 7. Offer Timem and model choice
 
-- Confirm the Host MEM (`server.mem` or `self_tool` path: `space_dir`, store under `memory_dir`). Offline use the confirmed absolute `--space` / `TIMEM_SPACE` or Host user's expanded `~/.timem/mem`. Never infer from the guide location. Resolve uncertainty first.
-- Inspect names locally without printing the store. Default `Codex_CLI`; on exact collision append Host-local `_YYYYMMDD`, then `_2`, `_3` until free. Substitute the actual name and path: “要把「<名称>」和代理访问密钥写入「<绝对路径>/model_endpoints.json」吗？此 MEM 内共享，如有运行中的 Timem Host，请先停好再确认，写完再启动，启动可能触发探测。不写也会给你分享码和配置。” Wait for explicit consent. Reconfirm changes; never restart or switch bindings yourself.
-- Yes → first verify no Host is running on this MEM (check Host status and local processes). An active Host can overwrite external edits during background probes. If running or uncertain, skip writing, explain why and still deliver 2 and 3. Otherwise read the current UTF-8 JSON array (missing file only → `[]`). Append one **flat** object: fresh unique `id` (`endpoint_` + random UUID), `name`, and all fields of `basic` and `personal` below at top level. Preserve every other entry and unknown field. Never write the share envelope to disk.
-- Require a private owner-controlled directory and no concurrent writers. Reject links, malformed stores or changed inputs. Write an exclusive same-directory temporary file (0600 or owner-only ACL), flush and sync, recheck original and name, atomically replace, reread and verify. Clean up temporary files. On uncertainty check before retrying; never duplicate.
-- Report saved vs not saved. After success: “请现在重新启动一次 Timem Host，加载新接入点。” The Host loads the file at startup, not on external edits. Don't wait for restart before delivering 2 and 3.
+Ask **要为 Timem 配置哪个模型？** List the same four newest Codex models first, with test results, then **自定义模型** and **暂不配置 Timem**. On decline stop here without opening MEM. Test a custom or pending choice through the proxy with permission. If the chosen route fails, diagnose as above; never issue a broken code. Reuse valid test results.
 
-### 2. Paste the complete 分享码
+## 8. Provide a complete private share code before asking about MEM
 
-Replace the example with the same effective settings. Include verified daily `basic.reasoning_effort` or omit it and mark pending.
+Build one complete endpoint for both delivery paths. Both must work from an empty MEM with no further endpoint setup. Include the registered dedicated proxy client key in both, never a blank, masked value or placeholder. In the Timem summary show only key status; do not repeat the key separately. **Codex defaults: 270,000 input tokens, 10,000 output tokens, daily reasoning `medium`.** These are configured budgets, not measured limits. Respect explicit user choices. If a documented model or proxy limit conflicts, explain and agree on compatible values before saving or sharing.
+
+Set `requirements.provider` to `openai` for OpenAI Codex models. Include `requirements.allowed_reasoning` with the supported levels for the exact model and route, including the daily level. For `gpt-6.2-sol` and `gpt-6.3-astra` use `low`, `medium`, `high`, `xhigh`, `max` unless restricted. Don't copy this list to unrelated models. A daily level alone does not populate the Agent's selector.
+
+Replace the example model, address and key with the real values. Keep the agreed budgets, `basic.reasoning_effort` and `basic.requirements` intact.
 
 ```json
-{"format":"timem.endpoint","version":1,"name":"Codex_CLI","basic":{"model":"example-model","api_protocol":"openai-responses","response_protocol":"json","base_url":"http://127.0.0.1:8317/v1","max_llm_input_tokens":32000,"max_llm_output_tokens":4096,"stream":true,"requirements":{"version":1},"function_calling":true,"native_compaction":false},"personal":{"api_key":"<NEW_PROXY_CLIENT_KEY>","http_headers":{},"private_ca_pem":""}}
+{"format":"timem.endpoint","version":1,"name":"Codex_CLI","basic":{"model":"gpt-6.3-astra","api_protocol":"openai-responses","response_protocol":"json","base_url":"http://127.0.0.1:8317/v1","max_llm_input_tokens":270000,"max_llm_output_tokens":10000,"stream":true,"reasoning_effort":"medium","requirements":{"version":1,"provider":"openai","allowed_reasoning":["low","medium","high","xhigh","max"]},"function_calling":true,"native_compaction":false},"advanced":{"request_fields":{},"allow_cross_origin_redirects":false},"personal":{"api_key":"<NEW_PROXY_CLIENT_KEY>","http_headers":{},"private_ca_pem":""}}
 ```
 
-Insert only the dedicated registered proxy client key in `personal.api_key`. Encode UTF-8 JSON as standard padded Base64 without prefix. Decode locally to verify all fields. **Paste the exact full single line in a code block**, never a path, placeholder or shortened text. Base64 is reversible: warn the owner to treat it as a password. Use private output only; never print the raw key separately or send credentials to logs, command arguments, group chats or third parties. Revoke on exposure.
+Use the approved route, streaming and native tools, with native compaction off by default. Include required headers and approved CA certificates only; never include a private key. Encode UTF-8 JSON as standard padded Base64 without prefix. Decode locally and verify every field including the registered key. Paste the entire single line in a code block in the owner's private conversation. No path-only, blank or truncated code. Treat it as a password; revoke on exposure.
 
-If not saved, paste once in 设置 → 模型接入点 → 导入分享; no second key needed. If saved, don't import again. Loopback works only on the proxy host.
+Show the chosen name, URL, model, input/output budgets, daily and selectable reasoning, streaming and tool settings. Explain: **WebUI → 设置 → 模型接入点 → 导入分享**，粘贴整行并导入一次，再从候选区选择该接入点，无需补填密钥。若稍后选择代写，请勿重复导入。 Loopback works only on the proxy machine.
 
-### 3. Show readable connection details
+## 9. Offer direct MEM write last
 
-**Setting | Effective value | Verification**: show name, full `base_url` link, bind/port, API and response protocols, model scope/ID, input/output budgets, reasoning, streaming, tools, cache policy, concurrency, timeouts, retries/cooldown/heartbeat, persistence and key configured (yes/no only). Separate measured, configured and pending. Give stop/rollback steps. After restart or import verify the actual entry; distinguish saved from loaded and tested. Obtain permission for probes and live chat/tool checks.
+Only after showing the code and instructions, ask the owner about saving. If the name changes, refresh the code and confirm the new name. Do not duplicate a completed import.
 
-Optional cache check after successful load or import: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem, separating first request from follow-ups. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.
+- Confirm the Host MEM (`server.mem` or `self_tool` path: `space_dir`, store under `memory_dir`). Offline use the confirmed absolute `--space` / `TIMEM_SPACE` or Host user's expanded `~/.timem/mem`. Never infer from the guide location. Resolve uncertainty first.
+- Inspect names locally without printing the store. Default `Codex_CLI`; on exact collision append Host-local `_YYYYMMDD`, then `_2`, `_3` until free. Substitute the actual name, levels, budgets and path. Wait for explicit consent; reconfirm changes. Never restart or switch bindings yourself.
+
+> **要写入 Timem 吗？**
+>
+> 接入点：`<名称>` · Medium · 270K/10K
+>
+> 位置：`<绝对路径>/model_endpoints.json`
+>
+> 此空间内共享代理密钥。重新启动后可能自动检查连接。
+>
+> 1. 已退出 Timem 服务，帮我写入，之后我再启动
+> 2. 不用写入，我自己导入
+
+- Yes → first verify no Host is running on this MEM (check Host status and local processes). An active Host can overwrite external edits during background probes. If running or uncertain, skip writing and explain how to use the code already provided. Otherwise read the current UTF-8 JSON array (missing file only → `[]`). Append one **flat** object: fresh unique `id` (`endpoint_` + random UUID), `name`, and all fields of `basic`, `advanced` and `personal` above at top level (including `api_key`). Preserve every other entry and unknown field. Never write the share envelope to disk.
+- Require a private owner-controlled directory and no concurrent writers. Reject links, malformed stores or changed inputs. Write an exclusive same-directory temporary file (0600 or owner-only ACL), flush and sync, recheck original and name, atomically replace, reread and verify. Clean up temporary files. On uncertainty check before retrying; never duplicate.
+- Report saved vs not saved. After success: “请现在重新启动一次 Timem Host，加载新接入点。” The Host loads the file at startup, not on external edits. Never import twice. After restart verify the actual entry, distinguishing saved, loaded and tested. Verify the reread fields against the decoded share, including the key, before reporting success.
+
+Optional end-to-end cache check after successful load or import: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem, separating first request from follow-ups. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.

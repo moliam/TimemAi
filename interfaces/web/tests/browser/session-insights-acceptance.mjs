@@ -1201,6 +1201,12 @@ async function main() {
     );
     assert(endpointPanelLayout.availableBorder === 'rgba(0, 0, 0, 0)' && endpointPanelLayout.availableBackground === 'rgba(0, 0, 0, 0)', `available endpoint rows are flat at rest, not buttons: ${JSON.stringify(endpointPanelLayout)}`);
     assert(await browser.evaluate(`document.querySelectorAll('.endpoint-chain-active-badge').length === 0`), "no in-use check badge in either column");
+    assert(await browser.evaluate(`(() => {
+      const candidate = document.querySelector('.endpoint-chain-col.available .endpoint-chain-pick small');
+      const selected = document.querySelector('.endpoint-chain-col.selected .endpoint-chain-effort');
+      return selected?.value === 'high' && candidate.innerText.includes('High') &&
+        candidate.innerText.includes('16K/4.1K') && candidate.scrollWidth <= candidate.clientWidth;
+    })()`), "candidate shows the Agent override beside the token limits without clipping");
     const selectedCurrentRow = await browser.evaluate(`(() => {
       const row = document.querySelector('.endpoint-chain-col.selected .endpoint-chain-row.current');
       if (!row) return null;

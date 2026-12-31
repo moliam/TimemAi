@@ -8,7 +8,7 @@ const GUIDE: &str = include_str!(
     "../../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
 );
 
-const REQUEST: &str = "请按下面的指南，为这台电脑上已有的 Codex 构建一个常驻 API 代理.";
+const REQUEST: &str = "请按下面的指南，帮我为这台电脑上的 Codex 构建代理。";
 
 pub fn print() {
     print!("{REQUEST}\n\n{GUIDE}");
@@ -27,9 +27,9 @@ fn materialize(mem: &Path) -> io::Result<PathBuf> {
     publish(&mem, NAME)
 }
 
-// Keep unmodified shipped guides intact and use two bounded alternate
-// slots, never a user-chosen path.
-const LEGACY_GUIDES: [(u64, [u8; 32]); 2] = [
+// Keep unmodified shipped guides intact; fall back only to the fixed slots
+// below, never a user-chosen path.
+const LEGACY_GUIDES: [(u64, [u8; 32]); 3] = [
     (
         12_875,
         [
@@ -45,6 +45,15 @@ const LEGACY_GUIDES: [(u64, [u8; 32]); 2] = [
             0x07, 0x30, 0xd0, 0x19, 0xff, 0x91, 0xcf, 0xb5, 0x40, 0xf8, 0x55, 0x57, 0x7f, 0x24,
             0xe2, 0x92, 0x4f, 0xa5, 0x54, 0x52, 0x1a, 0x0e, 0x7d, 0xd4, 0xff, 0x5c, 0xe2, 0xa1,
             0xee, 0x40, 0xd1, 0x02,
+        ],
+    ),
+    // Guide shipped at ccdcfca4.
+    (
+        11_432,
+        [
+            0x36, 0x85, 0x87, 0xd8, 0x6e, 0x50, 0xfe, 0x5b, 0xb5, 0x80, 0x9e, 0xc3, 0xad, 0x2b,
+            0x42, 0x44, 0x15, 0x9c, 0xf3, 0x67, 0xc9, 0x88, 0xc2, 0x85, 0x99, 0x34, 0x4e, 0xc6,
+            0xd7, 0x24, 0x11, 0xa1,
         ],
     ),
 ];
@@ -80,21 +89,20 @@ fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
                 if contents == GUIDE.as_bytes() {
                     return Ok(path);
                 }
-                if matches!(name, NAME | "timem-codex-guide-v2.md")
-                    && LEGACY_GUIDES.iter().any(|(len, expected)| {
+                let next = match name {
+                    NAME => Some("timem-codex-guide-v2.md"),
+                    "timem-codex-guide-v2.md" => Some("timem-codex-guide-v3.md"),
+                    "timem-codex-guide-v3.md" => Some("timem-codex-guide-v4.md"),
+                    _ => None,
+                };
+                if let Some(next) = next.filter(|_| {
+                    LEGACY_GUIDES.iter().any(|(len, expected)| {
                         contents.len() as u64 == *len
                             && ring::digest::digest(&ring::digest::SHA256, &contents).as_ref()
                                 == expected.as_slice()
                     })
-                {
-                    return publish(
-                        mem,
-                        if name == NAME {
-                            "timem-codex-guide-v2.md"
-                        } else {
-                            "timem-codex-guide-v3.md"
-                        },
-                    );
+                }) {
+                    return publish(mem, next);
                 }
             }
         }
@@ -160,7 +168,7 @@ pub(crate) fn prepare(mem: &Path) -> io::Result<String> {
 pub(crate) fn print_startup_hint(mem: &Path) {
     match prepare(mem) {
         Ok(path) => eprintln!(
-            "请按「{}」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.",
+            "请按「{}」里的指引，帮我为这台电脑上的 Codex 构建代理。",
             crate::server::windows_verbatim_path_for_user_display(&path)
         ),
         Err(error) => eprintln!(
