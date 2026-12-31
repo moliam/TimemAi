@@ -190,7 +190,7 @@ try {
     assert.deepEqual(readFileSync(path), previous);
     unlinkSync(path);
   }
-  const slots = [path, ...[2, 3, 4].map(n => join(mem, `timem-codex-guide-v${n}.md`))];
+  const slots = [path, ...[2, 3, 4, 5].map(n => join(mem, `timem-codex-guide-v${n}.md`))];
   const originals = process.argv.slice(3).map(file => readFileSync(file));
   for (let count = 2; count <= originals.length; count++) {
     const target = slots[count];

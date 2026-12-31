@@ -37,6 +37,8 @@ For public access confirm the intended clients and exposure first. Require authe
 
 ## 4. Set up the resident proxy
 
+**The four Codex models are probe samples only, not an allowlist.** Do not add model-ID restrictions to the proxy, its routes or client keys. Preserve the requested model ID so other and future models can be used without editing a fixed list, subject to upstream support and existing access policy. The model chosen for a Timem endpoint applies only to that endpoint. Verify that setup added no model filters; a failed probe must not create a denylist either.
+
 - Check PATH and service identity before installing. Offer official Codex with private interactive login or an approved existing gateway. Use a trusted OS/CPU-matched proxy binary (e.g. CLIProxyAPI); verify publisher/checksum. Offline or corporate: use approved packages, egress and CA per hop. Never bypass TLS or policy. If blocked, give the next user/admin action and defer affected steps.
 - Keep Codex intact. Never access login, upstream or management secrets. For a new proxy, generate a random, revocable client key locally and register it for the intended client. For reuse, ask before provisioning a dedicated client key; never extract stored keys or rotate other clients. No supported issuance? Request admin provisioning; report blocked, not ready.
 - Keep the proxy running as a supervised resident service suited to the OS. Verify it survives closing the setup terminal, starts at the agreed login/boot point and recovers from failure with bounded restart backoff. Check status and a local health request. Never disrupt a live service to test recovery.
@@ -85,11 +87,13 @@ Ask **要为 Timem 配置哪个模型？** List the same four newest Codex model
 
 ## 8. Provide a complete private share code before asking about MEM
 
-Build one complete endpoint for both delivery paths. Both must work from an empty MEM with no further endpoint setup. Include the registered dedicated proxy client key in both, never a blank, masked value or placeholder. In the Timem summary show only key status; do not repeat the key separately. **Codex defaults: 270,000 input tokens, 10,000 output tokens, daily reasoning `medium`.** These are configured budgets, not measured limits. Respect explicit user choices. If a documented model or proxy limit conflicts, explain and agree on compatible values before saving or sharing.
+Build one complete endpoint for both delivery paths. Both must work from an empty MEM with no further endpoint setup. Include the registered dedicated proxy client key in both, never a blank, masked value or placeholder. In the Timem summary show only key status; do not repeat the key separately.
+
+**Set these values directly in both the share code and MEM: `max_llm_input_tokens: 270000`, `max_llm_output_tokens: 10000`, `reasoning_effort: medium`.** Never ask the user to choose or confirm budgets. Do not recalculate them from Codex’s default window or effective percentage, reduce them, or switch models because of those figures. These are configured values, not measured capacity. If validation or a request actually fails, report the failure without silently changing the settings.
 
 Set `requirements.provider` to `openai` for OpenAI Codex models. Include `requirements.allowed_reasoning` with the supported levels for the exact model and route, including the daily level. For `gpt-6.2-sol` and `gpt-6.3-astra` use `low`, `medium`, `high`, `xhigh`, `max` unless restricted. Don't copy this list to unrelated models. A daily level alone does not populate the Agent's selector.
 
-Replace the example model, address and key with the real values. Keep the agreed budgets, `basic.reasoning_effort` and `basic.requirements` intact.
+Replace the example model, address and key with the real values. Keep the fixed budgets, `basic.reasoning_effort` and `basic.requirements` intact.
 
 ```json
 {"format":"timem.endpoint","version":1,"name":"Codex_CLI","basic":{"model":"gpt-6.3-astra","api_protocol":"openai-responses","response_protocol":"json","base_url":"http://127.0.0.1:8317/v1","max_llm_input_tokens":270000,"max_llm_output_tokens":10000,"stream":true,"reasoning_effort":"medium","requirements":{"version":1,"provider":"openai","allowed_reasoning":["low","medium","high","xhigh","max"]},"function_calling":true,"native_compaction":false},"advanced":{"request_fields":{},"allow_cross_origin_redirects":false},"personal":{"api_key":"<NEW_PROXY_CLIENT_KEY>","http_headers":{},"private_ca_pem":""}}

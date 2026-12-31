@@ -29,7 +29,7 @@ fn materialize(mem: &Path) -> io::Result<PathBuf> {
 
 // Keep unmodified shipped guides intact; fall back only to the fixed slots
 // below, never a user-chosen path.
-const LEGACY_GUIDES: [(u64, [u8; 32]); 3] = [
+const LEGACY_GUIDES: [(u64, [u8; 32]); 4] = [
     (
         12_875,
         [
@@ -54,6 +54,15 @@ const LEGACY_GUIDES: [(u64, [u8; 32]); 3] = [
             0x36, 0x85, 0x87, 0xd8, 0x6e, 0x50, 0xfe, 0x5b, 0xb5, 0x80, 0x9e, 0xc3, 0xad, 0x2b,
             0x42, 0x44, 0x15, 0x9c, 0xf3, 0x67, 0xc9, 0x88, 0xc2, 0x85, 0x99, 0x34, 0x4e, 0xc6,
             0xd7, 0x24, 0x11, 0xa1,
+        ],
+    ),
+    // Guide shipped at cbb85459.
+    (
+        16_979,
+        [
+            0xf3, 0xf0, 0xaa, 0x46, 0x70, 0xe9, 0x25, 0xcd, 0x29, 0x33, 0xc2, 0x50, 0xe0, 0xbf,
+            0xa2, 0xd9, 0xbc, 0xc6, 0xb5, 0xac, 0x5d, 0x5d, 0xed, 0x05, 0x14, 0x06, 0x41, 0x51,
+            0x90, 0x4a, 0x72, 0x44,
         ],
     ),
 ];
@@ -93,6 +102,7 @@ fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
                     NAME => Some("timem-codex-guide-v2.md"),
                     "timem-codex-guide-v2.md" => Some("timem-codex-guide-v3.md"),
                     "timem-codex-guide-v3.md" => Some("timem-codex-guide-v4.md"),
+                    "timem-codex-guide-v4.md" => Some("timem-codex-guide-v5.md"),
                     _ => None,
                 };
                 if let Some(next) = next.filter(|_| {
