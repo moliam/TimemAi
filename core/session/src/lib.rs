@@ -4125,24 +4125,22 @@ impl TurnUi for WorkerTurnUi {
     }
 
     fn on_turn_projection(&mut self, projection: &agent_core::TurnProjection) {
-        if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
-            let turn_id = match projection {
-                agent_core::TurnProjection::Active(active)
-                    if !active.stop_requested
-                        && !self.cancel_requested.load(Ordering::SeqCst)
-                        && active.input_admission == agent_core::TurnInputAdmission::Open =>
-                {
-                    Some(active.token.turn_id.as_str())
-                }
-                _ => None,
-            };
-            mailbox.live_mcp.set_turn(turn_id);
-        }
         if let agent_core::TurnProjection::Active(active) = projection {
             // The token is allocated before the first model request; publish
             // the authoritative start here (once per Turn) instead of letting
             // the worker loop guess an id before Core has one.
             if self.active_core_turn_id.is_none() {
+                // Bind once. Mid-request projections must never wait for a
+                // supplement producer that may itself be awaiting model parse.
+                if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
+                    if mailbox.accepting
+                        && !active.stop_requested
+                        && !self.cancel_requested.load(Ordering::SeqCst)
+                        && active.input_admission == agent_core::TurnInputAdmission::Open
+                    {
+                        mailbox.live_mcp.set_turn(Some(&active.token.turn_id));
+                    }
+                }
                 self.active_core_turn_id = Some(active.token.turn_id.clone());
                 let _ = self.event_tx.send(CoreSessionWorkerEvent::TurnStarted {
                     command_id: self.starting_command_id.take(),
@@ -4739,6 +4737,7 @@ impl WorkerTurnUi {
                 if supplements.is_empty() {
                     mailbox.accepting = false;
                     mailbox.resident_work_refresh = None;
+                    mailbox.live_mcp.set_turn(None);
                 }
                 self.accept_queued_supplements(supplements)
             })
