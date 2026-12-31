@@ -38,7 +38,7 @@ Start with isolated fixtures. Prioritize authorized chat, streaming and a harmle
 
 ## 4. Finish: ask to save, paste the share code, show the settings
 
-Use the owner's language. If the route failed or required values are missing, explain how to unblock it; don't save or issue a broken code. Otherwise **only the write is optional**. Even if declined or blocked, deliver 2 and 3 together in the owner's private conversation.
+Use the owner's language. If the route failed or required values are missing, explain how to unblock it; don't save or issue a broken code. Otherwise **only the write is optional**. Use two turns in the owner's private conversation. **First reply: ask only the save question and end the turn. No code or table yet.** After the answer, report the write result and deliver 2 and 3 together, even if saving was declined or blocked.
 
 ### 1. Ask once, then write on approval
 
