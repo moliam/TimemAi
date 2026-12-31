@@ -8,8 +8,7 @@ const GUIDE: &str = include_str!(
     "../../../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md"
 );
 
-const REQUEST: &str =
-    "请按下面的指南，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。";
+const REQUEST: &str = "请按下面的指南，为这台电脑上已有的 Codex 构建一个常驻 API 代理.";
 
 pub fn print() {
     print!("{REQUEST}\n\n{GUIDE}");
@@ -25,9 +24,24 @@ fn materialize(mem: &Path) -> io::Result<PathBuf> {
         ));
     }
     let mem = fs::canonicalize(mem)?;
-    let path = mem.join(NAME);
+    publish(&mem, NAME)
+}
+
+// An unmodified first-generation guide may already be in a running user's MEM.
+// Keep it intact and use one bounded alternate slot, never a user-chosen path.
+const PREVIOUS_GUIDE_LEN: u64 = 12_875;
+const PREVIOUS_GUIDE_SHA256: [u8; 32] = [
+    0xa6, 0xe8, 0x43, 0x2f, 0x6c, 0x1e, 0x16, 0x16, 0xd4, 0xfa, 0x7f, 0x5c, 0x6c, 0x7d, 0x85, 0xba,
+    0x73, 0xfc, 0x0b, 0x91, 0xf4, 0xc2, 0xf2, 0xdc, 0x37, 0x99, 0x20, 0xa4, 0x53, 0xe1, 0x4e, 0x2d,
+];
+
+fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = mem.join(name);
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() == GUIDE.len() as u64 => {
+        Ok(meta)
+            if meta.is_file()
+                && (meta.len() == GUIDE.len() as u64 || meta.len() == PREVIOUS_GUIDE_LEN) =>
+        {
             let mut options = fs::OpenOptions::new();
             options.read(true);
             #[cfg(unix)]
@@ -43,10 +57,16 @@ fn materialize(mem: &Path) -> io::Result<PathBuf> {
             let file = options.open(&path)?;
             if file.metadata()?.is_file() {
                 let mut contents = Vec::new();
-                file.take(GUIDE.len() as u64 + 1)
+                file.take((GUIDE.len() as u64).max(PREVIOUS_GUIDE_LEN) + 1)
                     .read_to_end(&mut contents)?;
                 if contents == GUIDE.as_bytes() {
                     return Ok(path);
+                }
+                if name == NAME && contents.len() as u64 == PREVIOUS_GUIDE_LEN {
+                    let digest = ring::digest::digest(&ring::digest::SHA256, &contents);
+                    if digest.as_ref() == PREVIOUS_GUIDE_SHA256 {
+                        return publish(mem, "timem-codex-guide-v2.md");
+                    }
                 }
             }
         }
@@ -111,7 +131,12 @@ pub(crate) fn prepare(mem: &Path) -> io::Result<String> {
 
 pub(crate) fn print_startup_hint(mem: &Path) {
     match prepare(mem) {
-        Ok(path) => eprintln!("请按「{}」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。", crate::server::windows_verbatim_path_for_user_display(&path)),
-        Err(error) => eprintln!("[codex_guide_unavailable] {error}; run timem --codex-guide for the embedded guide."),
+        Ok(path) => eprintln!(
+            "请按「{}」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.",
+            crate::server::windows_verbatim_path_for_user_display(&path)
+        ),
+        Err(error) => eprintln!(
+            "[codex_guide_unavailable] {error}; run timem --codex-guide for the embedded guide."
+        ),
     }
 }

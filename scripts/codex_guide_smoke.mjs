@@ -18,7 +18,7 @@ const port = 18701;
 const base = `http://127.0.0.1:${port}`;
 const guideName = 'timem-codex-guide.md';
 const endpointName = 'model_endpoints.json';
-const hint = (path) => `请按「${path}」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。`;
+const hint = (path) => `请按「${path}」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.`;
 
 async function runHost(mem, inspect, fails = false) {
   const args = ['--no-open', '--port', String(port), ...(mem ? ['--space', mem] : [])];
@@ -45,7 +45,7 @@ async function runHost(mem, inspect, fails = false) {
 
 const endpoint = { id: 'local-keyless', name: 'Local keyless', model: 'fixture', api_protocol: 'openai-compatible', response_protocol: 'json', base_url: 'http://127.0.0.1:1/v1', api_key: '' };
 const noHint = (stdout, stderr) => {
-  assert(!`${stdout}${stderr}`.includes('里的指引，帮我'));
+  assert(!`${stdout}${stderr}`.includes('里的指引，为'));
   assert(!stderr.includes('[codex_guide_unavailable]'));
 };
 const prepare = (space, origin = base) => fetch(`${base}/api/codex-guide`, {
@@ -55,8 +55,15 @@ const prepare = (space, origin = base) => fetch(`${base}/api/codex-guide`, {
 
 try {
   const guideSource = readFileSync(new URL('../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md', import.meta.url), 'utf8');
+  // A share must work before the recipient has a running Host or chooses a MEM.
+  const share = JSON.parse(guideSource.match(/```json\s*([\s\S]*?)```/)[1]);
+  assert.equal(share.format, 'timem.endpoint');
+  assert.equal(share.version, 1);
+  assert.equal(share.name, 'Codex_CLI');
+  assert.deepEqual(Object.keys(share).sort(), ['basic', 'format', 'name', 'version']);
+  assert(!('api_key' in share.basic));
   const embedded = execFileSync(binary, ['--codex-guide'], { cwd, env, encoding: 'utf8', timeout: 5000 });
-  assert.equal(embedded, `请按下面的指南，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。\n\n${guideSource}`);
+  assert.equal(embedded, `请按下面的指南，为这台电脑上已有的 Codex 构建一个常驻 API 代理.\n\n${guideSource}`);
   assert.match(execFileSync(binary, ['--help'], { cwd, env, encoding: 'utf8', timeout: 5000 }), /--codex-guide/);
   assert.throws(() => execFileSync(binary, ['--codex-guide', '--space', join(cwd, 'no write')], { cwd, env, stdio: 'pipe', timeout: 5000 }), (error) => typeof error.status === 'number' && error.status !== 0);
   assert.deepEqual(statSync(home).isDirectory(), true);
@@ -75,6 +82,28 @@ try {
   mkdirSync(mem);
   const path = join(mem, guideName);
   const store = join(mem, endpointName);
+  // For upgrade coverage supply the previous release's extracted guide as argv[3].
+  if (process.argv[3]) {
+    const previous = readFileSync(process.argv[3]);
+    const alternate = join(mem, 'timem-codex-guide-v2.md');
+    writeFileSync(path, previous);
+    await runHost(mem, async (_, err) => {
+      assert(err.includes(hint(alternate)), err);
+      assert.equal(readFileSync(alternate, 'utf8'), guideSource);
+      assert.deepEqual(await (await prepare(mem)).json(), { path: alternate });
+      assert.deepEqual(readFileSync(path), previous);
+      writeFileSync(alternate, 'user edit');
+      assert.equal((await prepare(mem)).status, 503);
+      assert.equal(readFileSync(alternate, 'utf8'), 'user edit');
+    });
+    unlinkSync(alternate);
+    previous[0] ^= 1;
+    writeFileSync(path, previous);
+    await runHost(mem, (_, err) => assert(err.includes('[codex_guide_unavailable]'), err));
+    assert(!existsSync(alternate));
+    assert.deepEqual(readFileSync(path), previous);
+    unlinkSync(path);
+  }
   const orphan = join(mem, '.timem-codex-guide.stage-0');
   writeFileSync(orphan, 'interrupted');
   writeFileSync(store, '[]');

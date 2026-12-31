@@ -1145,7 +1145,7 @@ export const en: Strings = {
     shareExport: "Share",
     codexHelp: "Set up a Codex endpoint",
     codexHint: "Copy this sentence to Codex",
-    codexSentence: "Follow the guide at “{path}” to connect Codex on this computer to Timem and verify chat and tools work.",
+    codexSentence: "Follow the guide at “{path}” to build a persistent API proxy for Codex on this computer.",
     codexCopy: "Copy sentence",
     codexManual: "Copy the text above manually",
     codexLoading: "Preparing guide…",

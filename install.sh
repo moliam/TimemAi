@@ -372,7 +372,7 @@ print_install_success() {
   printf 'Without PATH: %q\n' "$INSTALL_DIR/$COMMAND_NAME"
   local guide="$RESOURCE_DIR/skills/timem-aboutme/guides/local-proxy-workflow.md"
   if [ -r "$guide" ]; then
-    printf '请按「%s/local-proxy-workflow.md」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。\n' "$(cd -- "$(dirname "$guide")" && pwd -P)"
+    printf '请按「%s/local-proxy-workflow.md」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.\n' "$(cd -- "$(dirname "$guide")" && pwd -P)"
   fi
   if [ "${TIMEM_INSTALL_SOURCE_KIND:-checkout}" = "online" ]; then
     echo "Update:    rerun the same one-line install command"

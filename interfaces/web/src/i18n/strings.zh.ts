@@ -1142,7 +1142,7 @@ export const zh = {
     shareExport: "分享",
     codexHelp: "我要搭建 codex接入点",
     codexHint: "请复制这句话给 Codex",
-    codexSentence: "请按「{path}」里的指引，帮我把这台电脑上已有的 Codex 接到 Timem，并验证能正常聊天和使用工具。",
+    codexSentence: "请按「{path}」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.",
     codexCopy: "复制这句话",
     codexManual: "请手动复制上方文字",
     codexLoading: "正在准备指南…",
