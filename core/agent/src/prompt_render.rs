@@ -59,7 +59,7 @@ pub(crate) const MANUAL_CONTEXT_COMPRESS_TRAILER: &str = concat!(
 /// One Guide bullet. It is rendered only while the `reason_effort` tool is
 /// actually offered, and the tool's own description carries the usage detail.
 pub(crate) const REASON_EFFORT_GUIDANCE: &str = "Adjust reasoning effort only when needed: 'boost' for difficult work or repeated avoidable mistakes; 'decrease' for routine steps that are taking too long.";
-const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nBatch independent calls when useful. Text alongside calls is visible progress; text alone cannot finish the turn.";
+const NATIVE_PROTOCOL_SECTION: &str = "## Tool Calling\n\nYou can make multiple tool calls in a single response, including calls to different tools. Group independent calls for parallel execution. If a call depends on another’s result, wait for that result first. Text alongside calls is visible progress; text alone cannot finish the turn.";
 const NATIVE_RESPONSE_MODE_INSTRUCTION: &str =
     "Use the API tool-call channel for runtime capabilities; ordinary response text is user-visible progress or answers.";
 const INLINE_RESPONSE_MODE_INSTRUCTION: &str =
