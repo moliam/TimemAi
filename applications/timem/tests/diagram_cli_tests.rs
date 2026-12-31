@@ -326,6 +326,7 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
         writes: usize,
         cwd: std::path::PathBuf,
         toggle_id: std::cell::RefCell<String>,
+        library: Option<agent_core::skills::SkillLibrary>,
     }
     impl ActionRuntime for Settings {
         fn should_cancel(&mut self) -> bool {
@@ -337,15 +338,7 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
             // One confirmation per write, naming exactly what changes and that
             // it is scoped to this Agent only.
             assert!(message.contains("仅修改当前 Agent"));
-            if message.contains("Skill") {
-                assert!(
-                    message.contains("ordinary")
-                        && message.contains("off → on")
-                        && message.contains("不改共享默认值")
-                );
-            } else {
-                assert!(message.contains("medium") && message.contains("high"));
-            }
+            assert!(message.contains("medium") && message.contains("high"));
             self.confirmations += 1;
             if self.accept {
                 HostDecision::Accept
@@ -367,18 +360,19 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
                     enabled,
                     expected,
                 } => {
-                    assert_eq!(
-                        (id.as_str(), enabled),
-                        (self.toggle_id.borrow().as_str(), true)
-                    );
-                    assert_eq!(expected["enabled"], false);
+                    assert_eq!(id.as_str(), self.toggle_id.borrow().as_str());
+                    assert_eq!(expected["enabled"], !enabled);
                     // The CLI reports the directory it resolved, so compare
                     // against the same canonical form: on macOS `/var` is a
                     // symlink to `/private/var`, and Windows adds a verbatim
                     // prefix, so the raw fixture path never matches.
                     assert_eq!(expected["cwd"], json!(self.cwd.canonicalize().unwrap()));
                     self.writes += 1;
-                    Ok(json!({"result": {"kind": "changed"}, "effective": "next_turn"}))
+                    self.library
+                        .as_ref()
+                        .unwrap()
+                        .toggle(&self.cwd, &id, enabled)?;
+                    Ok(json!({"result": {"kind": "changed"}}))
                 }
                 Op::ApplyCurrent {
                     expected,
@@ -425,14 +419,17 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
     core.bind_skill_library(library.clone());
     let mut runtime = Settings {
         cwd: root.clone(),
+        library: Some(library.clone()),
         ..Settings::default()
     };
-    let call = |core: &mut AgentCore, runtime: &mut Settings, args: &str| {
+    let foreground = |core: &mut AgentCore, runtime: &mut Settings, args: &str| {
         #[cfg(unix)]
         let cmd = format!("'{}' {args}", BIN.replace('\'', "'\\''"));
         #[cfg(windows)]
         let cmd = format!("& '{}' {args}; exit $LASTEXITCODE", BIN.replace('\'', "''"));
-        core.apply_model_response_with_action_runtime(shell(&[&cmd]), runtime);
+        core.apply_model_response_with_action_runtime(shell(&[&cmd]), runtime)
+    };
+    let latest_output = |core: &mut AgentCore| {
         core.model_interaction_request("")
             .native_exchanges
             .pop()
@@ -440,6 +437,10 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
             .results
             .remove(0)
             .content
+    };
+    let call = |core: &mut AgentCore, runtime: &mut Settings, args: &str| {
+        foreground(core, runtime, args);
+        latest_output(core)
     };
     let set = "self set reasoning_effort high";
     assert!(call(&mut core, &mut runtime, set).contains("timem_aboutme_unavailable"));
@@ -485,7 +486,7 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
         let out = serde_json::from_str::<Value>(out.as_str().unwrap()).unwrap();
         assert_eq!(
             out["note"],
-            "builtin Skills are always on, are not listed and cannot be toggled here; a saved toggle takes effect next Turn"
+            "builtin Skills are always on, are not listed and cannot be toggled here; catalog reflects saved selections"
         );
         out["catalog"]["directories"]
             .as_array()
@@ -526,15 +527,6 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
         skills.contains("skill_stale") && runtime.confirmations == 0,
         "{skills}"
     );
-    let skills = call(
-        &mut core,
-        &mut runtime,
-        &format!("self skill toggle {ordinary} on"),
-    );
-    assert!(
-        skills.contains("endpoint_not_approved") && runtime.confirmations == 1,
-        "{skills}"
-    );
     assert!(call(&mut core, &mut runtime, "self get").contains("medium"));
     assert!(call(&mut core, &mut runtime, "self endpoint list").contains("endpoints"));
     // A level outside the bound endpoint's allowance is refused before any
@@ -549,25 +541,70 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
         "an unsupported level never asks for confirmation"
     );
     assert!(call(&mut core, &mut runtime, set).contains("endpoint_not_approved"));
-    assert_eq!((runtime.confirmations, runtime.writes), (2, 0));
+    assert_eq!((runtime.confirmations, runtime.writes), (1, 0));
     assert_eq!(
         listed(&mut core, &mut runtime),
         [(ordinary.clone(), false)],
-        "a declined write saves nothing"
+        "invalid Skill writes and declined reasoning writes save nothing"
     );
-    runtime.accept = true;
-    let result = call(
+    let skill_row = "[\"ordinary\",\"an ordinary test Skill\",";
+    assert!(!core.render_prompt().contains(skill_row));
+    let CoreStep::NeedModel { prompt, .. } = foreground(
         &mut core,
         &mut runtime,
         &format!("self skill toggle {ordinary} on"),
-    );
+    ) else {
+        panic!("Skill enable did not continue the same Turn");
+    };
+    let result = latest_output(&mut core);
     assert!(
-        result.contains("next_turn") && result.contains("changed"),
+        result.contains("next_request") && result.contains("changed"),
         "{result}"
     );
-    assert_eq!((runtime.confirmations, runtime.writes), (3, 1));
+    assert!(
+        prompt.contains(skill_row),
+        "next request omits enabled Skill"
+    );
+    assert_eq!((runtime.confirmations, runtime.writes), (1, 1));
+    let catalog = library.self_catalog(&root).unwrap();
+    let entry = catalog
+        .directories
+        .iter()
+        .flat_map(|d| &d.entries)
+        .find(|e| e.id == ordinary)
+        .unwrap();
+    let arguments = json!({"path": entry.path});
+    let mut read = shell(&[]);
+    read.tool_calls.push(NativeToolCall {
+        assistant_continuation: None,
+        id: "read_ordinary_skill".into(),
+        name: "readfile".into(),
+        raw_arguments: arguments.to_string(),
+        arguments,
+    });
+    assert!(matches!(
+        core.apply_model_response_with_action_runtime(read, &mut runtime),
+        CoreStep::NeedModel { .. }
+    ));
+    assert!(latest_output(&mut core).contains("# ordinary"));
+    assert_eq!(listed(&mut core, &mut runtime), [(ordinary.clone(), true)]);
+    let CoreStep::NeedModel { prompt, .. } = foreground(
+        &mut core,
+        &mut runtime,
+        &format!("self skill toggle {ordinary} off"),
+    ) else {
+        panic!("Skill disable did not continue the same Turn");
+    };
+    assert!(
+        !prompt.contains(skill_row),
+        "next request still indexes disabled Skill"
+    );
+    assert!(latest_output(&mut core).contains("next_request"));
+    assert_eq!(listed(&mut core, &mut runtime), [(ordinary, false)]);
+    assert_eq!((runtime.confirmations, runtime.writes), (1, 2));
+    runtime.accept = true;
     let result = call(&mut core, &mut runtime, set);
     assert!(result.contains("high"), "{result}");
-    assert_eq!((runtime.confirmations, runtime.writes), (4, 2));
+    assert_eq!((runtime.confirmations, runtime.writes), (2, 3));
     fs::remove_dir_all(root).unwrap();
 }

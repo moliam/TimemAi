@@ -249,9 +249,9 @@ fn valid_path(path: &Path) -> bool {
             .is_some_and(|s| s.len() <= MAX_PATH && !s.contains(char::is_control))
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct SkillPrompt {
-    pub names: Vec<String>,
+    pub entries: Vec<SkillEntry>,
     pub inactive_count: usize,
     pub index: Option<String>,
     pub diagram: bool,
@@ -490,13 +490,13 @@ impl Settings {
             .filter(|choice| choice.enabled)
             .count();
         let mut prompt = render_entries(self.enabled_entries(roots))?;
-        prompt.inactive_count = selected - prompt.names.len();
+        prompt.inactive_count = selected - prompt.entries.len();
         Ok(prompt)
     }
 }
 
 fn render_entries(entries: impl IntoIterator<Item = SkillEntry>) -> Result<SkillPrompt, String> {
-    let mut names = Vec::new();
+    let mut rendered_entries = Vec::new();
     let mut diagram = false;
     let mut timem_aboutme = false;
     let mut section = String::new();
@@ -533,18 +533,53 @@ No extra permissions, rule overrides or automatic script execution.",
                 builtin_bytes += guide.len() + 1;
             }
         }
-        names.push(entry.name);
+        rendered_entries.push(entry);
         if section.len() - builtin_bytes > MAX_PROMPT {
             return Err("skill_prompt_limit".into());
         }
     }
     Ok(SkillPrompt {
-        names,
+        entries: rendered_entries,
         inactive_count: 0,
         index: (!section.is_empty()).then_some(section),
         diagram,
         timem_aboutme,
     })
+}
+
+/// One worker's loaded selection, shared only with its foreground channels.
+/// A successful write stages one replacement index, not a queue of changes.
+#[derive(Debug, Default)]
+pub(crate) struct LiveSkillIndex {
+    pub entries: Vec<SkillEntry>,
+    pub pending: Option<Option<String>>,
+}
+
+impl LiveSkillIndex {
+    pub(crate) fn apply(&mut self, approved: SkillEntry, enabled: bool) -> Result<(), String> {
+        let mut entries = self.entries.clone();
+        entries.retain(|entry| {
+            builtin::URIS.contains(&entry.path.as_str())
+                || if enabled {
+                    entry.name != approved.name
+                } else {
+                    entry.id != approved.id
+                }
+        });
+        if enabled {
+            if entries.len() >= MAX_CHOICES + builtin::URIS.len()
+                || entries.iter().any(|entry| entry.name == approved.name)
+            {
+                return Err("skill_prompt_limit".into());
+            }
+            entries.push(approved);
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        let rendered = render_entries(entries)?;
+        self.entries = rendered.entries;
+        self.pending = Some(rendered.index);
+        Ok(())
+    }
 }
 
 impl DefaultSkills {
@@ -1039,6 +1074,35 @@ impl SkillLibrary {
                 .is_some()
         });
         self.render(cwd, &config)
+    }
+
+    /// Resolve only the exact committed ordinary pin. A changed file, later
+    /// selection, or different root cannot enter the ongoing Turn.
+    pub(crate) fn committed_turn_entry(
+        &self,
+        cwd: &Path,
+        approved: &SkillEntry,
+    ) -> Result<SkillEntry, String> {
+        let config = self.defaults.effective(self.load()?)?;
+        let choice = config
+            .choices
+            .get(&approved.name)
+            .filter(|choice| {
+                choice.enabled
+                    && choice.id == approved.id
+                    && choice.path == Path::new(&approved.path)
+                    && !builtin::is_reference(&choice.root, &choice.path)
+            })
+            .ok_or("skill_stale")?;
+        scan::selected_resolved(&self.roots(cwd, &config), &approved.name, choice)
+            .filter(|(_, physical)| {
+                choice
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|pinned| physical.as_ref() == Some(pinned))
+            })
+            .map(|(entry, _)| entry)
+            .ok_or_else(|| "skill_stale".into())
     }
 
     /// The Agent's own view of its Skills: the session catalog with every

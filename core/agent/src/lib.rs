@@ -2480,7 +2480,7 @@ pub struct AgentCore {
     // consume a Turn's invalidation before its actual selected pins load.
     last_turn_skill_load_unhealthy: bool,
     turn_skill_load_changed: bool,
-    active_skill_names: Arc<[String]>,
+    live_skill_index: Arc<std::sync::Mutex<skills::LiveSkillIndex>>,
     diagram_renderer: Option<diagram::Renderer>,
     diagram_selected: bool,
     endpoint_available: bool,
@@ -2753,7 +2753,7 @@ impl AgentCore {
             skill_library: None,
             last_turn_skill_load_unhealthy: false,
             turn_skill_load_changed: false,
-            active_skill_names: Arc::default(),
+            live_skill_index: Arc::default(),
             diagram_renderer: None,
             diagram_selected: false,
             endpoint_available: false,
@@ -4167,7 +4167,10 @@ impl AgentCore {
             eprintln!("[timem_skill_warning] {error}");
             skills::SkillPrompt::default()
         });
-        self.active_skill_names = next.names.into();
+        self.live_skill_index = Arc::new(std::sync::Mutex::new(skills::LiveSkillIndex {
+            entries: next.entries,
+            pending: None,
+        }));
         self.residents.session_skills = next.index;
         self.diagram_selected = next.diagram;
         self.endpoint_selected = next.timem_aboutme;
@@ -7270,6 +7273,14 @@ impl AgentCore {
     /// it on every round: the section travels once and then rides the cached
     /// request history until the tool set changes again.
     pub fn render_request_prompt(&mut self) -> String {
+        if let Some(index) = self
+            .live_skill_index
+            .lock()
+            .ok()
+            .and_then(|mut live| live.pending.take())
+        {
+            self.residents.session_skills = index;
+        }
         let prompt = self.render_prompt();
         self.rendered_native_mcp_section = self.native_mcp_request_section();
         prompt

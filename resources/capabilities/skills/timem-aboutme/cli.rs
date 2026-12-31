@@ -13,7 +13,7 @@ pub(crate) const UNAVAILABLE: &str =
 const INVALID: &str = "invalid_self_arguments: see timem self --help";
 const HELP: &str = "timem self — via the current Agent’s live foreground Skill channel
   self get | skills | mcp | timers
-  self skill toggle <id> <on|off>          (ordinary Skills only; takes effect next Turn)
+  self skill toggle <id> <on|off>          (ordinary Skills of this Agent only)
   self timer get <id> | edit <id> (JSON patch from stdin)
   self set reasoning_effort <level|default>
   self set reasoning_auto_adjust <true|false>
@@ -310,6 +310,7 @@ pub(crate) struct Scope {
     /// scans nothing; the catalog is computed only when a `self skills` or
     /// `self skill toggle` request actually runs.
     skills_library: Option<(crate::skills::SkillLibrary, std::path::PathBuf)>,
+    live_skill_index: std::sync::Arc<std::sync::Mutex<crate::skills::LiveSkillIndex>>,
 }
 impl Scope {
     pub(crate) fn current(core: &AgentCore) -> Option<Self> {
@@ -320,6 +321,7 @@ impl Scope {
             session: core.current_session_id.clone()?,
             turn: core.current_action_turn_id.clone()?,
             skills_library: core.self_skill_library(),
+            live_skill_index: std::sync::Arc::clone(&core.live_skill_index),
         })
     }
     /// The self view: Builtin directories removed, computed on demand.
@@ -345,13 +347,12 @@ impl Scope {
         match request {
             Request::Current => runtime.endpoint_command(Command::Current),
             Request::Skills => {
-                // Only the saved selection (a toggle saved this Turn applies
-                // from the next Turn). What this Turn loaded is not reported:
-                // by name it could not be told apart from a same-named builtin.
+                // This is the saved catalog, not a claim about every pin
+                // the current Turn loaded at its opening boundary.
                 let catalog = self.skills_catalog()?;
                 Ok(json!({
                     "catalog": catalog,
-                    "note": "builtin Skills are always on, are not listed and cannot be toggled here; a saved toggle takes effect next Turn"
+                    "note": "builtin Skills are always on, are not listed and cannot be toggled here; catalog reflects saved selections"
                 }))
             }
             Request::ToggleSkill { id, enabled } if valid(&id) => {
@@ -368,14 +369,7 @@ impl Scope {
                 if entry.enabled == enabled {
                     return Err("skill_stale".into());
                 }
-                let message = format!(
-                    "仅修改当前 Agent 的 Skill 选择（不改共享默认值；内置 Skill 不在此列）\n{} ({}): {} → {}",
-                    entry.name, id,
-                    if enabled { "off" } else { "on" },
-                    if enabled { "on" } else { "off" }
-                );
-                endpoint::confirm(&self.session, &json!({"confirmation":message}), runtime)?;
-                runtime.endpoint_command(Command::ToggleSkill {
+                let mut reply = runtime.endpoint_command(Command::ToggleSkill {
                     id,
                     enabled,
                     // The cwd the preview was computed in travels with the
@@ -385,7 +379,33 @@ impl Scope {
                         "enabled": entry.enabled,
                         "cwd": self.skills_library.as_ref().map(|(_, cwd)| cwd),
                     }),
-                })
+                })?;
+                let fields = reply.as_object_mut().ok_or("skill_invalid_host_result")?;
+                let loaded = (|| {
+                    let (library, cwd) = self
+                        .skills_library
+                        .as_ref()
+                        .ok_or("skill_library_unavailable")?;
+                    let entry = if enabled {
+                        library.committed_turn_entry(cwd, entry)?
+                    } else {
+                        entry.clone()
+                    };
+                    self.live_skill_index
+                        .lock()
+                        .map_err(|_| "skill_index_unavailable")?
+                        .apply(entry, enabled)
+                })();
+                match loaded {
+                    Ok(()) => {
+                        fields.insert("effective".into(), json!("next_request"));
+                    }
+                    Err(error) => {
+                        fields.insert("effective".into(), json!("saved_not_loaded"));
+                        fields.insert("load_error".into(), json!(error));
+                    }
+                }
+                Ok(reply)
             }
             Request::Mcp => runtime.endpoint_command(Command::Mcp),
             Request::Timers => runtime.endpoint_command(Command::Timers),

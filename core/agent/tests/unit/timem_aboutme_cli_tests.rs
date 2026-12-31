@@ -1,7 +1,7 @@
 //! `timem self skills` / `self skill toggle`: the self channel only ever
 //! speaks about ordinary Skills. Builtins are neither listed nor toggleable,
 //! the previewed state travels with the write, and nothing is sent to the
-//! Host before the user confirms.
+//! Host for a rejected Skill selection.
 use crate::session_store::SessionStore;
 use crate::skills::SkillLocations;
 use crate::timem_aboutme_cli::{Request, Scope};
@@ -283,54 +283,83 @@ fn toggle_same_state_is_stale_without_asking() {
 }
 
 #[test]
-fn toggle_asks_once_and_sends_the_previewed_state_only_after_approval() {
-    let fixture = Fixture::new("approve");
+fn toggle_sends_exact_preview_without_configuration_confirmation() {
+    let fixture = Fixture::new("preview");
     let (scope, cwd) = scope(&fixture);
-    let catalog = scope.skills_catalog().unwrap();
-    let entry = catalog
+    let entry = scope
+        .skills_catalog()
+        .unwrap()
         .directories
-        .iter()
-        .flat_map(|d| d.entries.iter())
+        .into_iter()
+        .flat_map(|d| d.entries)
         .find(|e| e.name == "ordinary")
-        .cloned()
         .unwrap();
-    // Declined: nothing reaches the Host.
     let mut runtime = HostRuntime::new(HostDecision::Decline);
-    let error = scope
-        .execute(
-            parse(&["skill", "toggle", &entry.id, "on"]).unwrap(),
-            &mut runtime,
-        )
-        .unwrap_err();
-    assert_eq!(error, "endpoint_not_approved");
-    assert!(runtime.commands.borrow().is_empty());
-    let message = runtime.confirms.borrow()[0].clone();
-    assert!(message.contains("仅修改当前 Agent"));
-    assert!(message.contains("内置 Skill 不在此列"));
-    assert!(message.contains("ordinary") && message.contains("off → on"));
-    // Approved: exactly one command carrying the previewed state.
-    let mut runtime = HostRuntime::new(HostDecision::Accept);
-    scope
+    let reply = scope
         .execute(
             parse(&["skill", "toggle", &entry.id, "on"]).unwrap(),
             &mut runtime,
         )
         .unwrap();
-    assert_eq!(runtime.confirms.borrow().len(), 1);
+    assert!(runtime.confirms.borrow().is_empty());
+    assert_eq!(
+        reply["effective"], "saved_not_loaded",
+        "an echo without a committed pin cannot update the prompt"
+    );
     let commands = runtime.commands.borrow();
     assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["ToggleSkill"]["id"], entry.id);
-    assert_eq!(commands[0]["ToggleSkill"]["enabled"], true);
-    // The previewed cwd travels with the write: the Host refuses a preview
-    // that was computed in any other directory.
-    // The CLI reports the directory it resolved (canonicalized), while the
-    // fixture cwd is the un-canonicalized path; on Windows those differ by the
-    // verbatim prefix and 8.3 short names, so compare against the same
-    // canonical form instead of the raw fixture path.
     assert_eq!(
-        commands[0]["ToggleSkill"]["expected"],
-        json!({"path": entry.path, "enabled": false, "cwd": cwd.canonicalize().unwrap()})
+        commands[0]["ToggleSkill"],
+        json!({"id": entry.id, "enabled": true, "expected": {"path": entry.path, "enabled": false, "cwd": cwd.canonicalize().unwrap()}})
     );
+}
+
+#[test]
+fn live_skill_delta_does_not_admit_unrelated_new_versions() {
+    let fixture = Fixture::new("version-isolation");
+    let (_scope, cwd) = scope(&fixture);
+    let library = fixture.library();
+    let entry = |name: &str| {
+        library
+            .self_catalog(&cwd)
+            .unwrap()
+            .directories
+            .into_iter()
+            .flat_map(|d| d.entries)
+            .find(|e| e.name == name)
+            .unwrap()
+    };
+    let old = entry("personal");
+    library.toggle(&cwd, &old.id, true).unwrap();
+    let old = library.committed_turn_entry(&cwd, &old).unwrap();
+    let mut live = crate::skills::LiveSkillIndex {
+        entries: vec![old.clone()],
+        pending: None,
+    };
+    std::fs::write(
+        &old.path,
+        "---\nname: personal\ndescription: changed outside this worker\n---\nchanged",
+    )
+    .unwrap();
+    let new = entry("personal");
+    assert_ne!(old.id, new.id);
+    library.toggle(&cwd, &new.id, true).unwrap();
+    assert!(library.committed_turn_entry(&cwd, &old).is_err());
+
+    let ordinary = entry("ordinary");
+    library.toggle(&cwd, &ordinary.id, true).unwrap();
+    live.apply(library.committed_turn_entry(&cwd, &ordinary).unwrap(), true)
+        .unwrap();
+    assert!(live.entries.iter().any(|e| e.id == ordinary.id));
+    assert!(live.entries.iter().any(|e| e.id == old.id));
+    assert!(!live.entries.iter().any(|e| e.id == new.id));
+    assert!(!live
+        .pending
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .contains("changed outside this worker"));
 }
 
 #[test]
