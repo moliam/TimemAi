@@ -1309,6 +1309,8 @@ struct WebTurn {
     /// fact from an event stream that is trimmed for transport.
     #[serde(skip_serializing_if = "Option::is_none")]
     file_changes: Option<WebTurnFileChanges>,
+    #[serde(default, skip_serializing_if = "CapabilityChanges::is_empty")]
+    capability_changes: CapabilityChanges,
     /// Ordered publications and direct diagrams, independent of the event tail.
     #[serde(skip_serializing_if = "WorkDiagrams::is_empty")]
     work_diagrams: WorkDiagrams,
@@ -1321,6 +1323,127 @@ struct WebTurn {
     /// persisted (an older JSON without it still deserializes).
     #[serde(skip)]
     core_turn_id: Option<String>,
+}
+
+const CAPABILITY_CHANGED: &str = "core.capability.changed";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CapabilityKind {
+    Skill,
+    Mcp,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CapabilityAction {
+    Added,
+    Enabled,
+    Disabled,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CapabilityChange {
+    kind: CapabilityKind,
+    name: String,
+    action: CapabilityAction,
+}
+impl CapabilityChange {
+    fn skill(name: &str, enabled: bool) -> Self {
+        Self::new(CapabilityKind::Skill, name, enabled, false)
+    }
+    fn mcp(name: &str, enabled: bool, added: bool) -> Self {
+        Self::new(CapabilityKind::Mcp, name, enabled, added)
+    }
+    fn new(kind: CapabilityKind, name: &str, enabled: bool, added: bool) -> Self {
+        Self {
+            kind,
+            name: name.chars().take(128).collect(),
+            action: if added {
+                CapabilityAction::Added
+            } else if enabled {
+                CapabilityAction::Enabled
+            } else {
+                CapabilityAction::Disabled
+            },
+        }
+    }
+}
+
+/// Fold actual writes, not attempted commands. Persist one delta per mutation;
+/// the full projection is only sent live and in snapshots, never in the ledger.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+struct CapabilityChanges {
+    total: usize,
+    items: Vec<CapabilityChange>,
+}
+impl CapabilityChanges {
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+    fn observe(&mut self, source: &str, event: &Value) {
+        if source != "core_topic" || event["topic"]["name"] != CAPABILITY_CHANGED {
+            return;
+        }
+        if let Ok(mut change) =
+            serde_json::from_value::<CapabilityChange>(event["payload"]["change"].clone())
+        {
+            change.name = change.name.chars().take(128).collect();
+            self.total = self.total.saturating_add(1);
+            if self.items.len() >= 64 {
+                self.items.remove(0);
+            }
+            self.items.push(change);
+        }
+    }
+}
+
+fn publish_capability_change(
+    state: &AppState,
+    session_id: &str,
+    core_turn_id: &str,
+    change: CapabilityChange,
+) {
+    let target = state.sessions.lock().ok().and_then(|sessions| {
+        sessions
+            .get(session_id)?
+            .turns
+            .iter()
+            .find(|turn| turn.core_turn_id.as_deref() == Some(core_turn_id))
+            .map(|turn| turn.turn_id.clone())
+    });
+    let Some(target) = target else {
+        state.runtime_log.record(
+            "capability_change_turn_missing",
+            json!({"session_id":session_id}),
+        );
+        return;
+    };
+    let mut event = json!({"session_id":session_id,"topic":{"name":CAPABILITY_CHANGED,"attributes":{}},"state":{"name":"running"},"payload":{"turn_id":target,"change":change}});
+    let Some(reference) = append_turn_event(
+        state,
+        session_id,
+        Some(&target),
+        "core_topic",
+        event.clone(),
+    ) else {
+        state.runtime_log.record(
+            "capability_change_not_recorded",
+            json!({"session_id":session_id}),
+        );
+        return;
+    };
+    event["payload"]["capability_changes"] = json!(reference.capability_changes);
+    publish_core_semantic(
+        state,
+        session_id,
+        WireEvent::CoreTopic {
+            session_id: session_id.into(),
+            turn_id: Some(reference.turn_id),
+            timeline_seq: Some(reference.timeline_seq),
+            created_at_ms: Some(reference.created_at_ms),
+            turn_event_id: Some(reference.event_id),
+            event,
+        },
+    );
 }
 
 /// Turn-level file-change summary. Bounded: at most `TURN_FILE_CHANGES_LIMIT`
@@ -11797,6 +11920,7 @@ fn interrupted_turn_from_queued_message(
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -12643,6 +12767,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                     events_slimmed: false,
                     history_event_count: 0,
 
+                    capability_changes: Default::default(),
                     file_changes: None,
                     work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
@@ -12767,6 +12892,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                     events_slimmed: false,
                     history_event_count: 0,
 
+                    capability_changes: Default::default(),
                     file_changes: None,
                     work_diagrams: WorkDiagrams::default(),
                     file_change_state: TurnFileChangeAccumulator::default(),
@@ -12784,6 +12910,7 @@ fn restored_turns_from_history_records(records: Vec<ChatHistoryRecord>) -> Vec<W
                     turn.completion = Some(completion);
                 }
                 turn.work_diagrams.observe(&source, &raw_payload);
+                turn.capability_changes.observe(&source, &raw_payload);
                 turn.file_change_state.observe_payload(&raw_payload);
                 // Removing the folded ledger is lossless; do it before the
                 // preview comparison so it cannot trigger a history fetch.
@@ -22949,6 +23076,7 @@ fn start_web_turn_with_native_attachments(
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -23133,6 +23261,7 @@ fn start_web_toolgen_turn(
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -23411,6 +23540,7 @@ fn rollback_web_turn(
 }
 
 struct ActiveTurnEventRef {
+    capability_changes: Option<CapabilityChanges>,
     turn_id: String,
     event_id: String,
     timeline_seq: u64,
@@ -23485,7 +23615,10 @@ fn append_turn_event(
         next_turn_timeline_seq(turn)
     };
     let created_at_ms = now_ms();
-    // Fold both summaries before the event window is trimmed for transport.
+    turn.capability_changes.observe(source, &payload);
+    let capability_changes =
+        (payload["topic"]["name"] == CAPABILITY_CHANGED).then(|| turn.capability_changes.clone());
+    // Fold the other summaries before the event window is trimmed for transport.
     turn.work_diagrams.observe(source, &payload);
     if turn.file_change_state.observe_payload(&payload) {
         turn.file_changes = turn.file_change_state.summary_if_any();
@@ -23531,6 +23664,7 @@ fn append_turn_event(
         );
     }
     Some(ActiveTurnEventRef {
+        capability_changes,
         turn_id: active_turn_id,
         event_id,
         timeline_seq,
@@ -24941,6 +25075,7 @@ fn activate_core_started_turn(
                 events_slimmed: false,
                 history_event_count: 0,
 
+                capability_changes: Default::default(),
                 file_changes: None,
                 work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
@@ -26115,6 +26250,10 @@ fn handle_scoped_worker_event(
                             }
                             // Live clients may receive no further snapshot. Send the folded
                             // projection even when a revert left an explicit empty edit list.
+                            if !turn.capability_changes.is_empty() {
+                                terminal_outcome["capability_changes"] =
+                                    json!(&turn.capability_changes);
+                            }
                             if let Some(changes) = &turn.file_changes {
                                 terminal_outcome["file_changes"] = json!(changes);
                             }
@@ -26443,6 +26582,7 @@ fn submit_unconsumed_supplement_handoff(
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),

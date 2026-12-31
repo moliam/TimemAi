@@ -1813,6 +1813,7 @@ mod tests {
             completion: None,
             events_slimmed: false,
             history_event_count: 0,
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: Default::default(),
             file_change_state: Default::default(),

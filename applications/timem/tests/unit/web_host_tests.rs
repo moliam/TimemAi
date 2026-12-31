@@ -779,6 +779,7 @@ fn snapshot_trimming_keeps_the_turn_file_change_summary() {
         state.observe(action_event_edits(&event.payload));
     }
     let turn = WebTurn {
+        capability_changes: Default::default(),
         preview: None,
         turn_id: "turn_long".to_string(),
         state: "completed".to_string(),
@@ -852,6 +853,7 @@ fn snapshot_transport_trim_keeps_duplicated_ledger_and_huge_diffs_out_of_hello()
         overflow_count: 0,
     };
     let live_turn = WebTurn {
+        capability_changes: Default::default(),
         preview: None,
         turn_id: "turn_live".to_string(),
         state: "working".to_string(),
@@ -2492,6 +2494,7 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -2510,6 +2513,7 @@ fn restored_interrupted_session_marks_every_unfinished_turn() {
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -2543,6 +2547,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -2561,6 +2566,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -2586,6 +2592,7 @@ fn restored_interrupted_session_preserves_terminal_turns_and_needs_no_last_turn(
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -2667,6 +2674,7 @@ fn interrupted_session_persists_without_an_active_or_pending_turn() {
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -2908,6 +2916,7 @@ fn stale_turn_started_without_command_id_cannot_revive_an_interrupted_session() 
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -2989,6 +2998,7 @@ fn stale_turn_started_cannot_revive_an_interrupted_turn_but_new_pending_turn_can
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -6211,6 +6221,7 @@ fn session_runtime_update_is_allowed_during_an_active_turn() {
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -6282,6 +6293,7 @@ fn session_api_key_update_is_rejected_during_an_active_turn() {
         events_slimmed: false,
         history_event_count: 0,
 
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -18540,6 +18552,7 @@ fn background_exit_event_is_appended_to_its_original_turn() {
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -23685,6 +23698,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
             events_slimmed: false,
             history_event_count: 0,
 
+            capability_changes: Default::default(),
             file_changes: None,
             work_diagrams: WorkDiagrams::default(),
             file_change_state: TurnFileChangeAccumulator::default(),
@@ -34199,6 +34213,7 @@ mod session_work_file_update_persistence_tests {
                 events_slimmed: false,
                 history_event_count: 0,
 
+                capability_changes: Default::default(),
                 file_changes: None,
                 work_diagrams: WorkDiagrams::default(),
                 file_change_state: TurnFileChangeAccumulator::default(),
@@ -34724,6 +34739,7 @@ fn snapshot_orders_sessions_by_lru_and_fits_each_turns_independently() {
         completion: None,
         events_slimmed: false,
         history_event_count: 0,
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -34826,6 +34842,7 @@ fn snapshot_ships_working_sessions_before_lru_within_turns_budget() {
         completion: None,
         events_slimmed: false,
         history_event_count: 0,
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -34921,6 +34938,7 @@ fn session_view_recency_prefers_the_latest_of_focus_and_turn_activity() {
         completion: None,
         events_slimmed: false,
         history_event_count: 0,
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -41520,6 +41538,7 @@ fn bug_b_turn(turn_id: &str, state: &str, completion: Option<Value>) -> WebTurn 
         completion,
         events_slimmed: false,
         history_event_count: 0,
+        capability_changes: Default::default(),
         file_changes: None,
         work_diagrams: WorkDiagrams::default(),
         file_change_state: TurnFileChangeAccumulator::default(),
@@ -42817,4 +42836,26 @@ fn model_watchdog_worker_event_is_recorded_in_runtime_log_without_touching_worke
         .unwrap();
     std::fs::remove_dir_all(&state.template.data_dir).unwrap();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn capability_changes_survive_event_trimming_without_replaying_tool_attempts() {
+    let records=(0..130).map(|index| {
+ let change=if index%2==0{ CapabilityChange::skill("Maps",true) } else {CapabilityChange::mcp("Local",false,false)};
+ ChatHistoryRecord::Event {role:ChatHistoryRole::System,turn_id:"turn_caps".into(),created_at_ms:index,kind:ChatHistoryEventKind::RuntimeNotice,content:String::new(),extra:BTreeMap::from([("source".into(),json!("core_topic")),("payload".into(),json!({"topic":{"name":if index<70{CAPABILITY_CHANGED}else{"core.action"}},"payload":{"change":change}}))])}
+ }).collect();
+    let turns = restored_turns_from_history_records(records);
+    let restored = slim_restored_turn_for_snapshot(&turns[0]);
+    let result = json!(restored);
+    assert_eq!(result["capability_changes"]["total"], 70);
+    let rows = result["capability_changes"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 64);
+    assert_eq!(
+        rows[62],
+        json!({"kind":"skill","name":"Maps","action":"enabled"})
+    );
+    assert_eq!(
+        rows[63],
+        json!({"kind":"mcp","name":"Local","action":"disabled"})
+    );
 }
