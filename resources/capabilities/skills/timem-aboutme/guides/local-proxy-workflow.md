@@ -37,9 +37,9 @@ Start with isolated fixtures. Prioritize authorized chat, streaming and a harmle
 
 ## 4. Share first, offer to save last
 
-If the route failed or required fields are unknown, report blockers and next action instead of issuing a broken code or saving. Otherwise deliver both outputs in the user's language before asking about MEM. Mark untested values.
+If the route failed or required fields are unknown, report blockers and next action instead of issuing a broken code or saving. Otherwise use the user's language in this exact order: share code first, settings table second, optional MEM question last. Never put the table before the code. Mark untested values.
 
-1. **分享码**: replace example values. Default name `Codex_CLI`. Encode UTF-8 JSON as standard padded Base64 without prefix, decode to verify, present one line in a code block. QR if used carries the same code. Public `basic` only: no credentials, URL query, headers, `personal` or `advanced`. Base64 isn't encryption. Manual import: 设置 → 模型接入点 → 导入分享. Loopback works only on the proxy host.
+1. **分享码**: replace example values. For a verified daily reasoning level, set `basic.reasoning_effort` and show the identical value in the table. If unverified, omit the field and mark the table row pending, not Off. Default name `Codex_CLI`. Encode UTF-8 JSON as standard padded Base64 without prefix, decode to verify, present one line in a code block. QR if used carries the same code. Public `basic` only: no credentials, URL query, headers, `personal` or `advanced`. Base64 isn't encryption. Manual import: 设置 → 模型接入点 → 导入分享. Loopback works only on the proxy host.
 
 ```json
 {"format":"timem.endpoint","version":1,"name":"Codex_CLI","basic":{"model":"example-model","api_protocol":"openai-responses","response_protocol":"json","base_url":"http://127.0.0.1:8317/v1","max_llm_input_tokens":32000,"max_llm_output_tokens":4096,"stream":true,"requirements":{"version":1},"function_calling":true,"native_compaction":false}}
