@@ -463,7 +463,7 @@ fn timem_aboutme_cli_is_scoped_and_requires_fresh_confirmation() {
             .unwrap_err(),
         "skill_builtin_managed"
     );
-    core.bind_skill_library(library);
+    core.bind_skill_library(library.clone());
     // Positive control: the diagram CLI is reached and answers with its own
     // argument error for a malformed id — not the unavailable refusal.
     let out = call(&mut core, &mut runtime, "diagram publish not-an-artifact");
