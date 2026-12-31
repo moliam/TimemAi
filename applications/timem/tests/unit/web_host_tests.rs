@@ -38662,7 +38662,7 @@ async fn session_delete_closes_the_gate_before_any_irreversible_step() {
 /// cannot tell a zombie from a live process. Any other observation error
 /// is reported, never read as "exited".
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub(super) fn alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -38715,7 +38715,7 @@ fn alive(pid: u32) -> bool {
 /// Wait, bounded, until the process is gone (a zombie counts as gone):
 /// the kill was sent, but the exit is only observed, never assumed.
 #[cfg(unix)]
-async fn assert_dead(pid: u32) {
+pub(super) async fn assert_dead(pid: u32) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while alive(pid) {
         assert!(

@@ -4,7 +4,7 @@ import { createStartupDiagnostics, sessionButton } from "./browser-startup.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { networkInterfaces, tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
@@ -719,7 +719,8 @@ async function verifyHtmlReader(browser, chatUrl) {
 }
 
 async function main() {
-  const mem = await mkdtemp(join(tmpdir(), "timem-stream-product-"));
+  // Match the Host's canonical Skill preview paths (macOS /var -> /private/var).
+  const mem = await mkdtemp(join(await realpath(tmpdir()), "timem-stream-product-"));
   // Every byte selector below must address this fixture, not an incidental
   // repository file. Keep enough ASCII bytes for the inclusive 199 endpoint.
   const readFixture = "stream readfile acceptance fixture\n".repeat(8);

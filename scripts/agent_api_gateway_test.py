@@ -248,14 +248,18 @@ class LegacyGatewayTest(unittest.TestCase):
                 self.assertEqual([job["request_id"] for job in gateway.waiting], ["feishu_5", "feishu_9"])
                 # Round robin: the first four slices return pending and go to the back of
                 # the queue, so 5 and 9 get their turn and complete without any of 1-4 ending.
-                settle(gateway, lambda: ("om_5", "feishu_5") in replies and ("om_9", "feishu_9") in replies)
-                self.assertIn(("om_5", "feishu_5"), replies, f"the fifth request answered while 1-4 hang: {replies}")
-                self.assertIn(("om_9", "feishu_9"), replies, f"the ninth request answered while 1-4 hang: {replies}")
-                self.assertEqual([m for m, _ in replies], ["om_5", "om_9"], "only 5 and 9 answered; none of 1-4 is terminal")
+                # Admission and queue order are fixed above. Independent waiters
+                # can finish in either order, and reply before collect_replies
+                # has retired their futures. Check both records and retirement.
+                def in_flight():
+                    return {job["request_id"] for job in gateway.waiting} | {job["request_id"] for _, job in gateway.pending.values()}
+
+                settle(gateway, lambda: len(replies) >= 2 and in_flight() == hanging)
+                self.assertCountEqual(replies, [("om_5", "feishu_5"), ("om_9", "feishu_9")],
+                                      "only 5 and 9 answer, each once and to its own message")
                 self.assertTrue(all(request_id in hanging for request_id, _ in hanging_slices), "only the hanging requests used slices")
                 # 1-4 are still in flight, each with a cursor and nothing terminal.
-                in_flight = {job["request_id"] for job in gateway.waiting} | {job["request_id"] for _, job in gateway.pending.values()}
-                self.assertEqual(in_flight, hanging, "1-4 keep waiting after 5 and 9 answered")
+                self.assertEqual(in_flight(), hanging, "1-4 keep waiting after 5 and 9 answered")
                 for job in list(gateway.waiting) + [job for _, job in gateway.pending.values()]:
                     self.assertIsNone(job.get("outcome"))
             finally:

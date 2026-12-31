@@ -1137,7 +1137,7 @@ pub(super) fn confirm_roles(
         let index = mapped.allocate_index(&key);
         // A later admin (roles confirmation) or member (edit) gets no
         // creation prompts: those are set once, when the team is created.
-        match create_member_agent(
+        let member = create_member_agent(
             state,
             group_id,
             &key,
@@ -1145,13 +1145,9 @@ pub(super) fn confirm_roles(
             index,
             SessionInitialPrompts::default(),
             None,
-        ) {
-            Ok(member) => {
-                mapped.members.push(member.clone());
-                created.push(member);
-            }
-            Err(error) => return Err(error),
-        }
+        )?;
+        mapped.members.push(member.clone());
+        created.push(member);
     }
     // Manifest first (the authority), then the Session files. An interrupted
     // confirm is healed from the manifest on the next start.

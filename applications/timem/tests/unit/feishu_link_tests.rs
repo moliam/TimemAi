@@ -8,7 +8,7 @@ use crate::server::external_access::test_api::{self, FakeCli};
 use crate::server::{
     agent_api::test_api as api,
     external_access::{Binding, Key},
-    tests,
+    tests::{self, alive, assert_dead},
 };
 use agent_core::session_store::{ExternalAccessSettings, FeishuBinding};
 use serde_json::json;
@@ -625,7 +625,7 @@ async fn a_revoked_binding_stops_its_task_and_kills_the_consumer() {
     // The settings PUT that removes the binding takes the row away.
     assert!(test_api::take_binding(&state, &Key::new(&id, "team-a")));
     // The signal is delivered by the kernel; give it a bounded moment.
-    until(|| !alive(pid)).await;
+    assert_dead(pid).await;
     assert!(
         !alive(pid),
         "dropping the row killed the consumer's process group"
@@ -636,16 +636,6 @@ async fn a_revoked_binding_stops_its_task_and_kills_the_consumer() {
         None,
         "a deliberate stop is not a failure"
     );
-}
-
-/// Whether the process is still running: a zombie (already killed, not yet
-/// reaped by the runtime) counts as gone.
-fn alive(pid: u32) -> bool {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    status
-        .lines()
-        .find(|l| l.starts_with("State:"))
-        .is_some_and(|l| !l.contains('Z'))
 }
 
 #[tokio::test]
@@ -734,7 +724,7 @@ async fn an_overlong_line_without_a_newline_ends_the_connection_at_the_bound() {
         .trim()
         .parse::<u32>()
         .unwrap();
-    until(|| !alive(pid)).await;
+    assert_dead(pid).await;
 }
 
 /// Diagnostics keep coming on stderr for the whole life of the connection:
@@ -1984,7 +1974,7 @@ async fn a_consumer_alive_after_its_stream_ended_is_reaped_before_it_is_replaced
         .unwrap();
     assert!(alive(old_pid));
     std::fs::write(cli.root.join("close_stream"), "").unwrap();
-    until(|| !alive(old_pid)).await;
+    assert_dead(old_pid).await;
     // First the EOF is seen (the child is reaped: dead), then the replacement.
     until(|| state.external_access.running_binding(&id, "team-a", epoch)).await;
     let new_pid: u32 = std::fs::read_to_string(cli.root.join("consume_pid.team-a"))

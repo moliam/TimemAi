@@ -6532,6 +6532,8 @@ fn truncated_catalog_retry_has_one_attempt_local_ceiling_on_actual_http_requests
                     Err(error) => panic!("missing fixture POST: {error}"),
                 }
             };
+            // macOS inherits the listener's nonblocking mode across accept.
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -11918,8 +11920,13 @@ fn check_external_http(redirect: bool, revoke: bool, identical: bool) {
                     Err(e) => panic!("no request {attempt}: {e}"),
                 }
             };
+            // macOS inherits the listener's nonblocking mode across accept.
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut reader = BufReader::new(&socket);
             let mut size = None;

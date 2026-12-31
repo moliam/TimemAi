@@ -1187,12 +1187,17 @@ mod tests {
                 "#!/bin/sh\necho \"$$ 1.0.0\" > \"$TIMEM_UPGRADE_READY_FILE\"\nread value\n",
                 "successor_handshake_mismatch",
             ),
-            ("not an executable", "successor_launch_failed"),
+            ("#!/bin/sh\nexit 0\n", "successor_launch_failed"),
         ] {
             let dir = temp_dir("rollback");
             let installed = executable_script(&dir, "timem", "original");
             let staged = executable_script(&dir, "candidate", script);
-            if reason == "successor_start_failed" {
+            if reason == "successor_launch_failed" {
+                // Executable text without a shebang can run via /bin/sh on macOS.
+                // Deny execution so spawn itself fails, not the running child.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).unwrap();
+            } else if reason == "successor_start_failed" {
                 verify_staged_binary(&staged).unwrap();
             }
             let error = install_and_launch(&staged, &installed, &[], None, "v2.0.0").unwrap_err();

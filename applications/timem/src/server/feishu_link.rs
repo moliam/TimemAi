@@ -2563,8 +2563,7 @@ fn id_ok(value: &str, prefix: &str) -> bool {
     })
 }
 
-// The fixtures spawn a real `sh` CLI and observe its exit through Linux's
-// `/proc`; both the fake and the observation are Linux-only.
-#[cfg(all(test, target_os = "linux"))]
+// Exercise the real shell consumer and process group on Unix, including macOS.
+#[cfg(all(test, unix))]
 #[path = "../../tests/unit/feishu_link_tests.rs"]
 mod tests;

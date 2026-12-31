@@ -14,14 +14,14 @@
 import { createStartupDiagnostics, hostRestored } from "./browser-startup.mjs";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
-const chromeCandidates = [process.env.CHROME_BIN, "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].filter(Boolean);
+const chromeCandidates = [process.env.CHROME_BIN, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"].filter(Boolean);
 const chrome = chromeCandidates.find((candidate) => existsSync(candidate));
 if (!chrome) throw new Error("Chrome/Chromium not found");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -39,6 +39,7 @@ const hostBinary = process.env.TIMEM_STREAM_TEST_BINARY || resolve(root, "../../
 
 async function main() {
   const mem = await mkdtemp(join(tmpdir(), "timem-team-e2e-"));
+  const failStart = join(mem, "fail-first-start");
   const mockBin = join(mem, "bin");
   const replies = join(mem, "feishu-replies.ndjson");
   await mkdir(mockBin);
@@ -84,7 +85,7 @@ async function main() {
   await new Promise((r) => model.listen(0, "127.0.0.1", r));
   const host = spawn(hostBinary, ["--no-open", "--space", mem, "--port", String(PORT)], {
     cwd: mem,
-    env: { PATH: `${mockBin}:${process.env.PATH}`, LARK_MOCK_REPLIES: replies, HOME: mem, USERPROFILE: mem, TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "team-e2e", TIMEM_WORK_INSTRUCTIONS: "off", TIMEM_MAILBOX_RECEIPT_WAIT_MS: "0" },
+    env: { PATH: `${mockBin}:${process.env.PATH}`, LARK_MOCK_REPLIES: replies, LARK_MOCK_CONSUMER_FAIL_FILE: failStart, HOME: mem, USERPROFILE: mem, TIMEM_API_KEY: "dummy", TIMEM_API_PROTOCOL: "openai-compatible", TIMEM_RESPONSE_PROTOCOL: "xml", TIMEM_TOOL_CALL_MODE: "native", TIMEM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, TIMEM_MODEL: "team-e2e", TIMEM_WORK_INSTRUCTIONS: "off", TIMEM_MAILBOX_RECEIPT_WAIT_MS: "0" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let logs = ""; host.stdout.on("data", (x) => (logs += x)); host.stderr.on("data", (x) => (logs += x));
@@ -245,7 +246,8 @@ async function main() {
     await browser.evaluate(`Array.from(document.querySelectorAll('.split-button-item')).find((el) => el.textContent === 'New team')?.click()`);
     const createDialog = "dialog[data-testid='team-create-dialog'][open]";
     await waitFor(() => exists(createDialog), "creation dialog");
-    assert((await browser.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")})`)) === true, "the team name takes the focus");
+    // The dialog focuses the name on the next animation frame after opening.
+    await waitFor(() => browser.evaluate(`document.activeElement === document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")})`), "the team name takes the focus");
     await browser.evaluate(`(() => { const input = document.querySelector(${JSON.stringify(createDialog + " .team-create-name input")}); const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'Second'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     const createSent = () => client.inbox.filter((e) => e.type === "command_ack" && e.command_id && e.status === "accepted").length;
     await browser.evaluate(`document.querySelector(${JSON.stringify(createDialog + " [data-testid='team-create-submit']")}).click()`);
@@ -533,7 +535,7 @@ async function main() {
     assert((await untitled()) === 1, `reload must not add a default Session: ${await untitled()}`);
     // Every team block keeps its heading above its member rows and never
     // nests another block (a member row belongs to exactly one block).
-    assert(await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.every((b) => { const heading = b.querySelector(':scope > .session-group-heading'); const rows = Array.from(b.querrySelectorAll?.(':scope > .session-group-list > [data-session-id]') ?? []); return !!heading && !b.querySelector('.session-team-block') && rows.every((row) => !row.closest('.session-team-block:not([data-team-id="' + b.dataset.teamId + '"])')); }); })()`), "block structure: heading, own rows, no nesting");
+    assert(await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.every((b) => { const heading = b.querySelector(':scope > .session-group-heading'); const rows = Array.from(b.querySelectorAll(':scope > .session-group-list > [data-session-id]') ?? []); return !!heading && !b.querySelector('.session-team-block') && rows.every((row) => !row.closest('.session-team-block:not([data-team-id="' + b.dataset.teamId + '"])')); }); })()`), "block structure: heading, own rows, no nesting");
     assert(await browser.evaluate(`Array.from(document.querySelectorAll('.session-list [data-session-id]')).every((row) => row.closest('.session-team-block') === row.closest('.session-team-block') && (row.closest('.session-team-block') ? row.closest('.session-team-block').querySelectorAll('[data-session-id]').length >= 1 : true))`), "every row is in at most one block");
     // Real Chrome + embedded WebUI + real Host. Only model and lark-cli are mocked.
     const zoe = await browser.evaluate(`(${rowFor("Zoe")}).dataset.sessionId`);
@@ -549,7 +551,12 @@ async function main() {
     };
     const choose = (name, value) => browser.evaluate(`document.querySelector('dialog.external-access input[name="${name}"][value="${value}"]').click()`);
     const checked = (name, value) => browser.evaluate(`document.querySelector('dialog.external-access input[name="${name}"][value="${value}"]')?.checked === true`);
-    const tab = (n) => browser.evaluate(`document.querySelector('dialog.external-access [role=tab]:nth-child(${n})').click()`);
+    const tab = async (n) => {
+      const selector = `dialog.external-access [role=tab]:nth-child(${n}):enabled`;
+      await waitFor(() => exists(selector), "settings ready to switch tabs");
+      await browser.evaluate(`document.querySelector('${selector}').click()`);
+      await waitFor(() => exists(`${selector}[aria-selected=true]`), "tab selected");
+    };
     const save = () => browser.evaluate(`document.querySelector('dialog.external-access .external-access-actions .primary').click()`);
     const status = (id) => fetch(`http://127.0.0.1:${PORT}/api/agent/v1/sessions/${id}/status`).then(r => r.status);
     await openPanel();
@@ -564,6 +571,9 @@ async function main() {
     await openPanel();
     assert(await checked("external-access-general", "on"), "General saved setting reads back after page refresh");
     await choose("external-access-general", "off");
+    // The Feishu tab never submits an unrelated General draft.
+    await save();
+    await waitFor(async () => await status(zoe) === 404, "General disabled on Zoe");
     await tab(2);
     const feishuOff = () => browser.evaluate(`(() => {
       const inputs = [...document.querySelectorAll('dialog.external-access input[name="external-access-feishu"]')];
@@ -572,10 +582,12 @@ async function main() {
     assert(await feishuOff(), "Feishu initially off");
     await browser.evaluate(`(() => { const el = document.querySelector('dialog.external-access .external-access-appid input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'cli_smoke'); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await waitFor(() => checked("external-access-feishu", "smoke-profile"), "CLI application ID selects local profile");
+    // Save-and-connect starts a newly added bot. Fail the mock consumer
+    // before ready to exercise the saved-but-idle recovery path explicitly.
+    await writeFile(failStart, "smoke-profile");
     await save();
-    // Saving a binding never starts it (explicit connection): the row must
-    // first read back as saved and not listening, then the user connects it
-    // through the panel's own button and confirms the Host's offer list.
+    await waitFor(() => exists("dialog.external-access .external-access-notice.connection-failed"), "saved binding reports the failed start");
+    await rm(failStart);
     // The connect button's accessible name is the localized verb plus the
     // profile; match on the profile suffix so the step does not depend on locale.
     const connectButton = (profile) => `document.querySelector('dialog.external-access .external-access-connect[aria-label$=" ${profile}"]')`;

@@ -103,6 +103,9 @@ fi
 fake_tag="v999.0.0"
 fake_version="${fake_tag#v}"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/timem-self-upgrade-smoke.XXXXXX")"
+# macOS ps reports the launch path, while readlink -f resolves /var to
+# /private/var. Launch from the physical path so identity checks agree.
+test_root="$(cd "$test_root" && pwd -P)"
 server_pid=""
 host_pid=""
 host_api=""
@@ -484,11 +487,12 @@ original_digest="$(file_digest "$binary")"
 # ---------------------------------------------------------------------------
 publish_release "$fake_tag" "$successor_binary"
 first_log="$test_root/first.log"
-public_args=()
+# Keep this array nonempty under Bash 3.2's nounset, even on loopback.
+first_args=(--no-open --space "$test_root/smoke-mem")
 if [ "$netns_mode" = "1" ]; then
-  public_args=(--public --public-host 127.0.0.1)
+  first_args=(--public --public-host 127.0.0.1 "${first_args[@]}")
 fi
-TIMEM_UPGRADE_BASE_URL="$base_url" "$binary" "${public_args[@]}" --no-open --space "$test_root/smoke-mem" >"$first_log" 2>&1 &
+TIMEM_UPGRADE_BASE_URL="$base_url" "$binary" "${first_args[@]}" >"$first_log" 2>&1 &
 host_pid=$!
 first_url="$(wait_for_url "$first_log")"
 first_port="${first_url#http://127.0.0.1:}"; first_port="${first_port%%/*}"

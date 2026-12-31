@@ -505,6 +505,32 @@ fn watchdog_report_collector() -> std::sync::Arc<std::sync::Mutex<Vec<crate::Mod
     std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
 }
 
+// macOS inherits O_NONBLOCK from the listener. Poll accept with a deadline,
+// then use bounded blocking I/O even if the client has not sent its bytes yet.
+fn blocking_fixture_stream(stream: &std::net::TcpStream, timeout: Duration) {
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+}
+
+fn accept_watchdog_request(listener: &TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                blocking_fixture_stream(&stream, Duration::from_secs(3));
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("watchdog fixture accept failed: {error}"),
+        }
+    }
+}
+
 /// Simulates the production wedge: the transport thread is stuck inside a
 /// synchronous callback (not parked), so the inactivity timer inside
 /// `block_on` is never polled and the request never returns on its own.
@@ -521,15 +547,7 @@ fn watchdog_reports_a_wedged_callback_and_poisons_the_next_execute() {
     };
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let start = Instant::now();
-        let (mut stream, _) = loop {
-            if let Ok(accepted) = listener.accept() {
-                break accepted;
-            }
-            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
-            thread::sleep(Duration::from_millis(5));
-        };
+        let mut stream = accept_watchdog_request(&listener);
         let _ = read_http_request(&mut stream);
         // Answer normally; the wedge is on our side, inside should_cancel.
         let body = success_body("late");
@@ -733,7 +751,7 @@ fn watchdog_stays_quiet_for_a_progressing_stream_and_does_not_poison() {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(2) {
             if let Ok((mut next, _)) = listener.accept() {
-                next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                blocking_fixture_stream(&next, Duration::from_secs(3));
                 let _ = read_http_request(&mut next);
                 next.write_all(&http_json_response("200 OK", &success_body("second")))
                     .unwrap();
@@ -834,15 +852,7 @@ fn watchdog_thread_never_writes_the_audit_and_the_owner_writes_it_on_return() {
     };
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let start = Instant::now();
-        let (mut stream, _) = loop {
-            if let Ok(accepted) = listener.accept() {
-                break accepted;
-            }
-            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
-            thread::sleep(Duration::from_millis(5));
-        };
+        let mut stream = accept_watchdog_request(&listener);
         let _ = read_http_request(&mut stream);
         let body = success_body("late");
         write!(
@@ -982,15 +992,7 @@ fn watchdog_diagnostic_does_not_wait_for_the_audit_lock() {
     };
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let start = Instant::now();
-        let (mut stream, _) = loop {
-            if let Ok(accepted) = listener.accept() {
-                break accepted;
-            }
-            assert!(start.elapsed() < Duration::from_secs(5), "no connection");
-            thread::sleep(Duration::from_millis(5));
-        };
+        let mut stream = accept_watchdog_request(&listener);
         let _ = read_http_request(&mut stream);
         let body = success_body("late");
         write!(
@@ -1277,7 +1279,7 @@ fn a_winning_watchdog_poisons_the_client_before_the_owner_lets_the_next_request_
         let Some(mut second) = second else {
             return;
         };
-        second.set_read_timeout(Some(wait)).unwrap();
+        blocking_fixture_stream(&second, wait);
         assert!(read_http_request(&mut second).contains("owner-two"));
         second_wire_tx.send(()).unwrap();
         let _ = second_send_rx.recv_timeout(wait);
@@ -2938,9 +2940,7 @@ fn controlled_post_rechecks_after_audit_before_submission() {
             assert!(start.elapsed() < Duration::from_secs(4));
             thread::sleep(Duration::from_millis(5));
         };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        blocking_fixture_stream(&stream, Duration::from_secs(3));
         let wire = read_http_request(&mut stream);
         stream
             .write_all(&http_json_response(

@@ -19,7 +19,7 @@
 import { createStartupDiagnostics, hostRestored } from "./browser-startup.mjs";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -292,7 +292,7 @@ async function startBrowser(url) {
 }
 
 async function main() {
-  space = await mkdtemp(join(tmpdir(), "timem-team-roster-space-"));
+  space = await mkdtemp(join(await realpath(tmpdir()), "timem-team-roster-space-"));
   await new Promise((r) => model.listen(0, "127.0.0.1", r));
   let host = null; let browser = null; let client = null;
   const old = {};

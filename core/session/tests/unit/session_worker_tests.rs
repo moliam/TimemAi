@@ -6544,15 +6544,14 @@ fn stress_marker(worker_idx: usize, turn_idx: usize, step_idx: usize) -> String 
 }
 
 fn latest_stress_turn(prompt: &str, worker_idx: usize, turns_per_worker: usize) -> usize {
-    (0..turns_per_worker)
-        .filter_map(|turn_idx| {
-            prompt
-                .rfind(&format!("stress worker {worker_idx} turn {turn_idx}"))
-                .map(|pos| (pos, turn_idx))
-        })
-        .max_by_key(|(pos, _)| *pos)
-        .map(|(_, turn_idx)| turn_idx)
-        .unwrap_or(0)
+    // Parse the fixture marker once instead of rescanning a growing prompt
+    // for every possible turn number on every simulated model call.
+    let marker = format!("stress worker {worker_idx} turn ");
+    let (_, tail) = prompt.rsplit_once(&marker).expect("missing stress input");
+    let digits = tail.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+    let turn: usize = digits.parse().expect("invalid stress turn");
+    assert!(turn < turns_per_worker, "stress turn out of range: {turn}");
+    turn
 }
 
 #[cfg(unix)]

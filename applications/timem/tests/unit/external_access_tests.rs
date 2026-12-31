@@ -259,13 +259,15 @@ case "$1" in
         # Like the CLI under RLIMIT_FSIZE, a write past the limit fails the
         # child; a missing payload fails too (never a silent empty file).
         if [ -f "$FAKE_DIR/oversize" ]; then
-          head -c 2097153 /dev/zero > "$out" 2>/dev/null
-          [ "$(stat -c %s "$out" 2>/dev/null || echo 0)" -le 2097152 ] || { rm -f "$out"; echo "write failed: file too large" >&2; exit 1; }
+          head -c 2097153 /dev/zero > "$out" 2>/dev/null || { rm -f "$out"; echo "write failed: file too large" >&2; exit 1; }
         else
           cp "$payload" "$out" || exit 1
         fi
+        # wc works on BSD and GNU; missing/unreadable output is a failed download.
+        size=$(wc -c < "$out") || exit 1
+        if [ -f "$FAKE_DIR/oversize" ] && [ "$size" -gt 2097152 ]; then rm -f "$out"; echo "write failed: file too large" >&2; exit 1; fi
         if [ -f "$FAKE_DIR/saved_path_escape" ]; then saved="$FAKE_DIR/payload.bin"; else saved="$out"; fi
-        echo "{\"ok\":true,\"data\":{\"saved_path\":\"$saved\",\"size_bytes\":$(stat -c %s "$out" 2>/dev/null || echo 0)}}" ;;
+        echo "{\"ok\":true,\"data\":{\"saved_path\":\"$saved\",\"size_bytes\":$size}}" ;;
       *) exit 1 ;;
     esac ;;
   *) exit 1 ;;
@@ -1983,23 +1985,13 @@ async fn a_claim_during_a_failed_start_write_back_completes() {
     );
 }
 
-fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .map(|status| {
-            status
-                .lines()
-                .find(|line| line.starts_with("State:"))
-                .is_some_and(|line| !line.contains('Z'))
-        })
-        .unwrap_or(false)
-}
+#[cfg(unix)]
+use crate::server::tests::{alive, assert_dead};
 
 /// A child that already exists (the fixture spawns it, standing in for one
 /// the gate let through), whose Agent's deletion then closed the gate
 /// before the landing, is neither registered nor left running: the
-/// adoption refuses and the child is killed outside the lock. Linux only:
-/// the exit is observed through `/proc`.
-#[cfg(target_os = "linux")]
+/// adoption refuses and the child is killed outside the lock.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies() {
@@ -2025,30 +2017,7 @@ async fn a_child_whose_gate_closed_before_its_landing_is_not_registered_and_dies
     drop(cli);
     assert_eq!(refused, Err("external_access_conflict"));
     assert!(state.external_access.locked().unwrap().bindings.is_empty());
-    // Dropping the refused child kills its process group; the reaper of the
-    // runtime that spawned it may lag, so a zombie counts as dead.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            // Gone, or a zombie whose group leader was killed: dead either way.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Ok(stat)
-                if stat
-                    .rsplit(')')
-                    .next()
-                    .is_some_and(|rest| rest.trim_start().starts_with('Z')) =>
-            {
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => panic!("cannot read the refused child's status: {err}"),
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the refused child lives on"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    assert_dead(pid).await;
 }
 
 /// The restart case (a field report): the Host comes back with the Agent
@@ -2483,6 +2452,7 @@ fn project_like_a_put(state: &AppState, id: &str) {
 /// The next `session_external_input_changed` of `id` after `after`, as
 /// JSON. Subscribe before the step that publishes: a broadcast channel
 /// delivers to the receivers that exist when the event is published.
+#[cfg(unix)]
 async fn input_event_after(
     _state: &AppState,
     mut receiver: tokio::sync::broadcast::Receiver<crate::server::WireEvent>,
@@ -2512,6 +2482,7 @@ async fn input_event_after(
 }
 
 /// Insert a connection for `(id, profile)` and project as the adopt does.
+#[cfg(unix)]
 async fn connect(state: &AppState, id: &str, profile: &str, app_id: &str) -> u64 {
     let epoch = *state.mem_epoch.read().unwrap();
     let link = test_api::live_link(state, id, profile, app_id, epoch).await;
@@ -2939,21 +2910,14 @@ async fn a_frozen_row_refuses_the_start_the_spawn_and_the_adoption_before_its_ga
     // marker landed in the window) is refused at the adoption as well.
     let link = test_api::live_link(&state, "session-0", "team-b", "cli_b", epoch).await;
     let pid = link.pid_for_test();
+    assert!(alive(pid));
     let adopted = test_api::adopt(&state, "session-0", "team-b", "cli_b", "cli_b", epoch, link);
     assert_eq!(
         adopted,
         Err("external_access_conflict"),
         "a frozen row adopts no listener"
     );
-    // The kill follows the drop; wait for the exit, bounded, instead of
-    // reading /proc once.
-    {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        while alive(pid) && Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(!alive(pid), "the refused child is killed with its link");
-    }
+    assert_dead(pid).await;
     assert!(
         !state
             .external_access
