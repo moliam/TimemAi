@@ -506,10 +506,21 @@ async function verifyTurnSummaries(browser, host) {
   await browser.call("Page.reload", {ignoreCache:true});
   await waitFor(() => evalJs(`document.body.innerText.includes('Summary test')`), "work summary fixture missing");
   assert(await evalJs(`!${head} && !${files}`), "a summary leaked while working");
+  const changes = `document.querySelector('.turn-capability-changes')`;
+  assert(await evalJs(`!${changes}`), "empty capability summary");
+  const skill = { kind: "skill", name: "Notes", action: "enabled" };
+  const service = { kind: "mcp", name: "Library", action: "added" };
+  const live = { total: 1, items: [skill] };
+  host.send({ type: "core_topic", turn_id: task.turn_id, event: { ...topic, topic: { name: "core.capability.changed" },
+    payload: { turn_id: task.turn_id, change: skill, capability_changes: live } } });
+  await waitFor(() => evalJs(`${changes}?.innerText.includes('Notes') && !${changes}.querySelector('button,details')`), "missing nonfolding live capability change");
+  const capability_changes = { total: 2, items: [skill, service] };
+  const checkChanges = `(${changes}?.querySelectorAll('li').length === 2 && ${changes}.innerText.includes('Library') && ${changes}.nextElementSibling?.matches('.turn-edits-summary'))`;
   const work_diagrams = { items: [{ language: "mermaid", source: diagram }], truncated: false };
-  host.send({ type: "turn_finished", session_id: "session-1", turn_id: task.turn_id, outcome: { text: "Short conclusion", work_diagrams, file_changes, completion: {} } });
+  host.send({ type: "turn_finished", session_id: "session-1", turn_id: task.turn_id, outcome: { text: "Short conclusion", work_diagrams, file_changes, capability_changes, completion: {} } });
   await waitFor(() => evalJs(`${open(head)} === 'false' && ${open(files)} === 'true'`), "default summary states: diagrams closed, files open");
   await waitFor(() => evalJs(`${open(work)} === 'false' && !document.body.innerText.includes('A hidden work note') && document.querySelector('.turn-edits-summary')?.innerText.includes('one.rs')`), "live file changes missing beside folded work");
+  assert(await evalJs(checkChanges), "terminal changes missing before files");
   assert(await evalJs(`!document.querySelector('.turn-diagrams-summary figure') && ${head}.textContent.includes('1')`), "collapsed diagrams mounted a renderer or lost count");
   await evalJs(`${files}.click()`);
   await waitFor(() => evalJs(`${open(files)} === 'false' && !document.querySelector('.turn-edits-summary .file-edits-panel') && ${files}.textContent.includes('+1')`), "file fold lost counts or kept heavy rows");
@@ -522,16 +533,17 @@ async function verifyTurnSummaries(browser, host) {
   assert(await evalJs(`${open(files)} === 'false' && !document.querySelector('.turn-diagrams-summary').textContent.includes('hidden work note')`), "diagram disclosure opened files or repeated work prose");
   await evalJs(`${head}.click(); ${files}.click()`);
   await waitFor(() => evalJs(`!document.querySelector('.turn-diagrams-summary figure') && !!document.querySelector('.turn-edits-summary .file-edit-section')`), "second toggle did not close diagrams and restore files");
-  const complete = { ...task, state: "finished", completion: {}, final_answer: "Done", work_diagrams, file_changes, history_event_count: 67, events_slimmed: true,
+  const complete = { ...task, state: "finished", completion: {}, final_answer: "Done", work_diagrams, file_changes, capability_changes, history_event_count: 67, events_slimmed: true,
     events: [{ ...task.events[0], payload: { ...topic, payload: { free_talk: "later work" } } }] };
   send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [complete] }));
   await evalJs(`localStorage.setItem('timem-web-stream-archive-v1', 'true'); localStorage.setItem('timem-web-stream-ui-mode-v1', 'true')`);
   await browser.call("Page.reload", {ignoreCache:true});
   await waitFor(() => evalJs(`${open(work)} === 'false' && ${open(head)} === 'false' && ${open(files)} === 'true' && document.querySelector('.turn-edits-summary').textContent.includes('one.rs')`), "archived reload hid summary or expanded work");
+  assert(await evalJs(checkChanges), "history lost capability summary");
   await evalJs(`${head}.click()`);
   await waitFor(() => evalJs(`${open(work)} === 'false' && !!document.querySelector('.turn-diagrams-summary .mermaid-diagram')`), "summary depended on a full history fetch");
-  send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [{ ...complete, work_diagrams: undefined, file_changes: undefined, final_answer: content }] }));
-  await waitFor(() => evalJs(`!${head} && !${files} && !!document.querySelector('.mermaid-diagram')`), "final-only diagram created an empty or duplicate work summary");
+  send(makeSession({ state: "ready", workers: [worker("ready")], active_turn_id: null, turns: [{ ...complete, work_diagrams: undefined, file_changes: undefined, capability_changes: { total: 0, items: [] }, final_answer: content }] }));
+  await waitFor(() => evalJs(`!${head} && !${files} && !${changes} && !!document.querySelector('.mermaid-diagram')`), "final-only diagram created an empty or duplicate work summary");
   const oldId = 'svg_' + 'a'.repeat(32);
   const picture = color => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><circle cx="60" cy="40" r="20" fill="${color}"/></svg>`;
   const legacy = picture('#345678'), source = picture('#6bb172');

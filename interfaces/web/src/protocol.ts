@@ -532,6 +532,7 @@ export type WebTurn = {
   history_event_count?: number;
   /** Host-folded begin-to-end file changes of this turn. Authoritative: the
    * event list is a trimmed transport window and must not be re-aggregated. */
+  capability_changes?: WebCapabilityChanges;
   file_changes?: WebTurnFileChanges | null;
   /** Published IDs and inline work diagrams in display order before history trimming. */
   work_diagrams?: WebWorkDiagrams | null;
@@ -554,6 +555,15 @@ export type WebTurnFileChange = {
   truncated?: boolean;
   skip_reason?: string | null;
   size_bytes?: number | null;
+};
+
+export type WebCapabilityChanges = {
+  total: number;
+  items: Array<{
+    kind: "skill" | "mcp";
+    name: string;
+    action: "added" | "enabled" | "disabled";
+  }>;
 };
 
 export type WebTurnFileChanges = {
@@ -1208,6 +1218,7 @@ export type WireEvent =
         message_id?: string | null;
         completion?: TurnCompletion;
         work_diagrams?: WebWorkDiagrams | null;
+        capability_changes?: WebCapabilityChanges;
         file_changes?: WebTurnFileChanges;
       };
     }

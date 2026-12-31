@@ -1690,7 +1690,7 @@ export function finishTurn(
   turnId: string | null | undefined,
   completion: TurnCompletion,
   outcomeText?: string,
-  summaries?: Pick<WebTurn, "work_diagrams" | "file_changes">,
+  summaries?: Pick<WebTurn, "work_diagrams" | "file_changes" | "capability_changes">,
   /** The Host's `turn_finished.created_at_ms`: the same wall-clock moment it
    * persisted with the Turn's stats record. Absent on an older Host; the
    * client never fills it with a local time. */
@@ -1727,6 +1727,7 @@ export function finishTurn(
             completion: finished,
             final_answer: turn.final_answer ?? (summary || undefined),
             work_diagrams: summaries?.work_diagrams ?? turn.work_diagrams,
+            capability_changes: summaries?.capability_changes ?? turn.capability_changes,
             file_changes: summaries?.file_changes ?? turn.file_changes,
           }
         : turn,
@@ -2351,6 +2352,16 @@ export function applyCoreTopicToSession(
     !session.contexts.some((context) => context.context_id === event.context_id)
   )
     return session;
+  if (event.topic.name === "core.capability.changed") {
+    const id = turnId ?? event.payload.turn_id;
+    const summary = event.payload.capability_changes as WebTurn["capability_changes"];
+    if (!id || !Array.isArray(summary?.items)) return session;
+    return {
+      ...session,
+      turns: session.turns.map(turn => turn.turn_id === id
+        ? { ...turn, capability_changes: summary } : turn),
+    };
+  }
   if (event.topic.name === "core.model.preview") {
     if (event.worker_id && event.worker_id !== session.primary_worker_id) return session;
     if (event.payload.runtime_phase === "toolgen") return session;

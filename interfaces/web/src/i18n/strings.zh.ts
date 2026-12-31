@@ -969,6 +969,13 @@ export const zh = {
     waitEndedRunning: "等待结束 · 进程仍在运行 · pid {pid}",
     waitEndedMaybe: "等待结束 · 进程可能仍在运行",
   },
+  capabilityChanges: {
+    title: "Skill / MCP 修改",
+    latest: "最近 {count} 条，共 {total} 条",
+    added: "已添加并启用",
+    enabled: "已启用",
+    disabled: "已停用",
+  },
   skills: {
     openSystemSettings: "打开系统设置",
     independent: "普通 Skill 使用独立配置，内置 Skill 跟随系统设置。",

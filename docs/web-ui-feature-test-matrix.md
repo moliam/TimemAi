@@ -89,3 +89,7 @@ code and tests. If a row cannot be fully automated, record the manual smoke in
 - **WebKitGTK and Chrome, AR PL UKai CN available**: Compare Han pixels with a direct local sample, then change Latin font and switch roles. Kai matches the reference, Latin follows its own setting, no role leakage.
 
 The feature query chooses a preferred source order, not a font availability test. Simulating an Apple-first source with a known local substitute does not verify native Safari.
+
+## Skill / MCP 修改
+
+`tests/view_model.test.ts` 检查同轮整份替换、重送不重复、空列表清除；在 `interfaces/web` 运行 `TURN_SUMMARY_ONLY=1 node tests/browser/stream-preview-acceptance.mjs` 验证实时通知不折叠、完成和精简历史中的修改列在文件修改之前、空记录不留区块。模拟 Host 只验证投影展示，不验证保存与连接。

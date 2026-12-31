@@ -4063,7 +4063,8 @@ function TimemApp() {
         if (sessionIndex < 0) return current;
         const session = current[sessionIndex];
         const nextSession = applyCoreTopicToSession(
-          topic.topic.name === "core.model.preview" ? session : appendTurnEvent(session, event.turn_id, {
+          (topic.topic.name === "core.model.preview" || topic.topic.name === "core.capability.changed")
+            ? session : appendTurnEvent(session, event.turn_id, {
             event_id: event.turn_event_id ?? clientId(),
             source: "core_topic",
             payload: topic as unknown as Record<string, unknown>,
@@ -15228,6 +15229,29 @@ function TimemThread({
 // buffering unbounded payloads on the socket.
 const MAX_SOCKET_BUFFERED_BYTES = 1_048_576;
 
+function CapabilityChanges({ summary }: { summary: WebTurn["capability_changes"] }) {
+  const t = useT();
+  if (!summary?.items.length) return null;
+  const title = t("capabilityChanges.title");
+  return (
+    <section className="turn-summary turn-capability-changes" aria-label={title} aria-live="polite">
+      <strong>{title}</strong>
+      {summary.total > summary.items.length && (
+        <span>{t("capabilityChanges.latest", { count: summary.items.length, total: summary.total })}</span>
+      )}
+      <ol>
+        {summary.items.map(({ kind, name, action }, index) => (
+          <li key={summary.total - summary.items.length + index}>
+            <span>{kind === "skill" ? "Skill" : "MCP"}</span>
+            <bdi>{name}</bdi>
+            <strong>{t(`capabilityChanges.${action}`)}</strong>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 function countTurnModelRequests(turn: WebTurn): number {
   return turn.events.reduce(
     (count, event) =>
@@ -16024,6 +16048,7 @@ const TurnInteraction = memo(function TurnInteraction({
       {/* 用户反馈：重启后「本轮文件修改」总结卡片不见了——它原来只在归档布局里
           渲染，一旦「任务完成后收起中间对话」是关的就整块消失。总结是这一轮改了
           哪些文件的独立信息，不该取决于过程区怎么展示，所以两种布局都渲染。 */}
+      <CapabilityChanges summary={turn.capability_changes} />
       {showWorkFrame && !isWorking && turnEditsSummary.edits.length > 0 && (
         <TurnEditsSummaryBox summary={turnEditsSummary} />
       )}

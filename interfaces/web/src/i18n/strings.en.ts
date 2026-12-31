@@ -972,6 +972,13 @@ export const en: Strings = {
     waitEndedRunning: "wait ended · process still running · pid {pid}",
     waitEndedMaybe: "wait ended · process may still be running",
   },
+  capabilityChanges: {
+    title: "Skill / MCP changes",
+    latest: "Latest {count} of {total}",
+    added: "Added and enabled",
+    enabled: "Enabled",
+    disabled: "Disabled",
+  },
   skills: {
     openSystemSettings: "Open system settings",
     independent: "This Agent manages its other skills independently; built-in skills follow system settings.",

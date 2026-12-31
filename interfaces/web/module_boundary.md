@@ -306,6 +306,9 @@ It may contain:
   Use the matching Turn's Host-projected `file_changes` from completion or
   snapshot, never the event tail. An empty list replaces earlier changes;
   omission by an older Host leaves the snapshot intact.
+- Render nonempty `capability_changes` outside the collapsible process, before
+  file changes. Replace the matching Turn's summary from `core.capability.changed`,
+  completion or history; never infer changes from tool attempts or readiness.
 - The completion card's end clock renders only the Host's own end stamp,
   from exactly two Host-authored sources: the live `turn_finished.created_at_ms`
   (stored as `completion.finished_at_ms`) and the typed `stats` history record's

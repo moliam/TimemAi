@@ -5113,6 +5113,20 @@ describe("web topic view model", () => {
     expect(kept.turns[0]?.final_answer).toBe("streamed answer");
   });
 
+  it("replaces the matching turn's capability changes without replaying actions", () => {
+    const active = upsertTurn(upsertTurn(session("session_1"), turn("first")), turn("second"));
+    const change = { kind: "skill", name: "Notes", action: "enabled" };
+    const summary = { total: 1, items: [change] };
+    const event = topic("core.capability.changed", { turn_id: "second", change, capability_changes: summary });
+    const live = applyCoreTopicToSession(active, event, assistantMessage, "second");
+    const replay = applyCoreTopicToSession(live, event, assistantMessage);
+    expect(replay.turns.find(t => t.turn_id === "first")?.capability_changes).toBeUndefined();
+    expect(replay.turns.find(t => t.turn_id === "second")?.capability_changes).toEqual(summary);
+    const empty = { total: 0, items: [] };
+    const finished = finishTurn(replay, "second", {}, "done", { capability_changes: empty });
+    expect(finished.turns.find(t => t.turn_id === "second")?.capability_changes).toEqual(empty);
+  });
+
   it("uses terminal file changes for the matching turn, including an empty net result", () => {
     const active = upsertTurn(upsertTurn(session("session_1"), turn("first")), turn("second"));
     const changes = { edits: [{ path: "src/one.rs", op: "modified", added_lines: 1 }] };

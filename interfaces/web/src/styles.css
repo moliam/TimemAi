@@ -8133,6 +8133,24 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: #4a8a77;
   background: rgba(255, 255, 255, 0.02);
   min-width: 0;
 }
+.turn-capability-changes { padding: 9px 12px; font-size: 13px; line-height: 1.6; }
+.turn-capability-changes > span { margin-inline-start: 8px; font-size: 12px; }
+.turn-capability-changes ol { margin: 4px 0 0; padding: 0; }
+.turn-capability-changes li {
+  display: grid;
+  grid-template-columns: 4em minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  padding-block: 3px;
+  overflow-wrap: anywhere;
+}
+.turn-capability-changes li span {
+  border-radius: 5px;
+  background: rgba(128, 155, 170, .15);
+  font-size: 12px;
+  text-align: center;
+}
+.turn-capability-changes li strong { font-weight: 500; }
 .turn-edits-summary-head .stream-tool-edits-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .turn-summary-head {
   display: flex;
