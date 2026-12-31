@@ -21,6 +21,8 @@ Run one supervised service for many requests, not one CLI per request. Verify st
 
 For compatible Codex models prefer OpenAI Responses with streaming and native tools. Use the routes and capabilities below to choose and validate the endpoint.
 
+**Improve prompt cache hits (缓存命中).** If supported, enable per-conversation sticky routing: keep account, model and protocol stable instead of rotating per call. Preserve system prefix and tool order; keep volatile data at the end. Where both hops support `prompt_cache_key`, preserve a stable, user/conversation-scoped key. Never share it, force a global key or invent endpoint fields. Leave `prompt_cache_retention` at provider default.
+
 ### Tune only for a diagnosed failure
 
 For CLIProxyAPI v7.2.109, test `streaming.keepalive-seconds: 15` if idle disconnects warrant it. In the loopback control, it let a 135 s quiet stream finish with one Timem request and one upstream POST; with heartbeat off Timem reissued the request. A heartbeat is not model progress. Check buffering, idle/total deadlines and upstream errors per hop.
@@ -73,7 +75,7 @@ Encode the UTF-8 JSON as standard padded Base64, no prefix. Decode locally and c
 
 Use **Setting | Effective value | Verification**. Include proposed endpoint name, original client base URL, bind/port, protocol, model scope and selected ID, budgets, streaming/native tools, observed concurrency, per-hop idle/total timeouts, retries/cooldown/heartbeat/bootstrap retries, persistence and **token file path only**. Mark defaults, measured values and unknowns. Stop temporary jobs, remove test files, leave the requested service available, and give stop/rollback instructions.
 
-**Prompt cache (缓存命中).** Share code (QR, if used, encodes that exact code) and direct save must match URL, protocol, model and tools. Never share cache keys or invent a cache switch. Report cache evidence in the table; pending until tested. After either route, with consent per request, compare two nearby Timem calls on the same account/model with a sufficiently long identical prefix and tools; vary only the suffix. Keep proxy routing stable; no timestamps/random IDs in the prefix. Compare upstream → proxy → Timem cached/input tokens per call. Positive upstream cached tokens prove a hit, not guaranteed savings. If zero, check prefix, length, routing and expiry; missing is unknown even if Timem displays zero. Never pad or retry for hits.
+Match share code (QR if used) and save: URL, protocol, model, tools. Report cache policy and evidence. After either route, with consent per call, vary only the suffix of two nearby requests with a long identical prefix. Compare cached/input tokens upstream → proxy → Timem. Positive upstream counts prove hits; missing is unknown even if shown as zero. For zero check length, prefix, route, expiry.
 
 ### Output 3: Optional write to one confirmed MEM
 
