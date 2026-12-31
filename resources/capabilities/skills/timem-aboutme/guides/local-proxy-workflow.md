@@ -6,7 +6,7 @@ Use shipped software, no development. Read to EOF. In Timem keep the guide URI, 
 
 - Read-only: locate Codex, proxy, Timem Host and browser (including WSL/containers). Check OS/CPU, service user, versions, login status and listeners. Loopback must work from the Host, not just the browser. Wrong machine? Redirect the user, don't expose a port.
 - In the user's language recommend the smallest change. Ask one unresolved question at a time; wait. Example: “发现可复用的本机代理。先验证，不重装，可以吗？” For diagnosis only, report findings and stop. On resume check before repeating writes.
-- Reuse healthy services unchanged. Otherwise agree on separate instance or replacement, downtime and rollback. Confirm expected concurrency.
+- Reuse healthy services without disrupting existing clients. Otherwise agree on separate instance or replacement, downtime and rollback. Confirm expected concurrency.
 - Confirm one exact model ID or all authorized Codex models plus initial ID. Enforce scope including aliases/fallbacks; stop if impossible. Default `127.0.0.1`. Non-loopback requires agreed clients/address/port, restricted ingress, authentication and valid TLS. Keep management local. Never give clients `0.0.0.0`.
 - Confirm downloads, installs and service changes first. For each off-machine or potentially billable request explain destination, data and cost; obtain explicit permission, including automatic probes. Never expose secrets or raw logs.
 
@@ -38,7 +38,7 @@ Start with isolated fixtures. Prioritize authorized chat, streaming and a harmle
 
 ## 4. Share first, offer to save last
 
-If the route failed or required fields are unknown, report blockers and next action instead of issuing a broken code or saving. Otherwise use the user's language in this exact order: share code first, settings table second, optional MEM question last. Never put the table before the code. Mark untested values.
+If the route failed or required fields are unknown, report blockers and next action instead of issuing a broken code or saving. Otherwise use the user's language in this exact order: private share file path first, settings table second, optional MEM question last. Mark untested values.
 
 1. **私密分享码**: deliver a complete one-line code, not a keyless template. Replace example values; default name `Codex_CLI`. Use the same verified daily level in `basic.reasoning_effort` and the table; otherwise omit it and mark pending, not Off.
 
@@ -50,8 +50,6 @@ Generate locally in one private operation: insert the dedicated client key in `p
 
 2. **Setting | Effective value | Verification**: name, client base URL, bind/port, protocol, model scope/ID, budgets, streaming/tools, cache policy, concurrency, per-hop timeouts, retries/cooldown/heartbeat, persistence and client key configured (yes/no only). Separate defaults, measurements and unknowns. Use the approved CA chain if needed; never include a private key. Clean up tests; leave the service and give stop/rollback steps.
 
-Optional cache check after either route: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem, separating first request from follow-ups. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.
-
 3. **Optional create only**
 - Show Host Memory `server.mem.space_dir` or Timem `self_tool` path → `space_dir`, plus `memory_dir` if different. Without Host use confirmed `--space`/`TIMEM_SPACE` itself or expanded Host-user `~/.timem/mem`. Never infer from guide path or append `mem` to custom paths. If uncertain ask.
 - Substitute actual values: “是否将接入点「Codex_CLI」添加到 Timem 的 MEM「<绝对路径>」？含代理访问密钥，该空间内共享。可确认写入、不写入、换 MEM 或改名。重名时会加当天日期。” Wait. Silence, refusal or edits aren't consent.
@@ -59,3 +57,5 @@ Optional cache check after either route: with consent per call compare two synth
 - Use 设置 → 模型接入点 → 导入分享 once on the confirmed Host. Paste the full line privately; no second key entry. For assisted import use only a supported private local handoff that keeps the code out of model context; otherwise let the owner paste. Never send secrets to endpoint authoring tools. Manual import uses numeric suffixes. Loopback works only on the proxy host.
 - For another MEM use its own Host. Startup may initialize files and probe keyed endpoints: require startup and network approval before `--no-open --space "<absolute MEM>"`. Never edit `model_endpoints.json`, switch/restart a busy Host or change bindings.
 - Before import obtain consent for any automatic upstream probes. Verify actual MEM/name, public fields and key-configured status. Check uncertain outcomes before retrying. With permission verify chat and tool continuation on the **imported** entry, not a lookalike. Report imported vs tested separately. Clear private clipboard and remove the transfer file when no longer needed; revoke the client key on exposure.
+
+Optional cache check after successful import: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem, separating first request from follow-ups. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.
