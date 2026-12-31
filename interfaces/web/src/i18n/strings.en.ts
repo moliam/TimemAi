@@ -1276,7 +1276,7 @@ export const en: Strings = {
     functionCallingHint: "Enable native function calls. Unknown custom or modified endpoints are probed before use.",
     nativeCompactionLabel: "Native compaction",
     nativeCompactionHint:
-      "Off by default. When enabled, all Agents using this endpoint prefer provider compaction and fall back to model-driven compression if unavailable.",
+      "Off by default. When enabled, prefer the provider's native compaction when compressing context; falls back to model-driven compression when unavailable. This is an endpoint (model) level setting that applies to every Agent using this endpoint, not to a single Agent. The endpoint is probed when saved; this option only appears once the probe confirmed support.",
     functionCallingResponsesHint: "Responses is agent-native and always uses function calling.",
     maxOutput: "Max output",
     redirectLabel: "Allow cross-origin / cross-protocol redirects",
@@ -1733,7 +1733,7 @@ export const en: Strings = {
     reasoningTransientHint: "The model adjusted the reasoning level for this turn only; it returns to normal once your saved default is used again.",
     nativeCompaction: "Native compaction",
     nativeCompactionHint:
-      "Off by default. When enabled, all Agents using this endpoint prefer provider compaction, which folds history into an unreadable encrypted item. If unavailable, they fall back to model-driven compression.",
+      "Off by default. When enabled, prefer the provider's native compaction when compressing context (history is folded into an opaque encrypted item); falls back to model-driven compression when unavailable. Shown only after the endpoint demonstrated the capability.",
     nativeCompactionOn: "Provider compaction first, automatic fallback",
     nativeCompactionOff: "Off, using model-driven compression",
     workInstructions: "Resident instruction files",

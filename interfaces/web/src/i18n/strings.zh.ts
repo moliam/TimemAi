@@ -1273,7 +1273,7 @@ export const zh = {
     functionCallingHint: "启用原生函数调用。未知的自定义或修改后接入点会在使用前探测。",
     nativeCompactionLabel: "原生压缩",
     nativeCompactionHint:
-      "默认关闭，使用模型压缩。开启后，使用此接入点的所有 Agent 优先使用提供商压缩，不可用时自动回退到模型压缩。",
+      "默认关闭，开启后优先使用提供商的原生 compaction 压缩上下文，不可用时自动回退到模型压缩。这是接入点（模型）级设置，对所有选用该接入点的 Agent 生效，不是单个 Agent 的设置。接入点保存后会探测该能力，仅探测支持时显示此选项。",
     functionCallingResponsesHint: "Responses 是 Agent 原生协议，始终启用函数调用。",
     maxOutput: "最大输出",
     redirectLabel: "允许跨 Origin / 跨协议重定向",
@@ -1730,7 +1730,7 @@ export const zh = {
     reasoningTransientHint: "模型为本轮临时调整了推理级别；回到你选择的默认级别后恢复常态。",
     nativeCompaction: "原生压缩",
     nativeCompactionHint:
-      "默认关闭。开启后，此接入点的所有 Agent 优先使用提供商压缩，历史会加密折叠，无法直接阅读。不可用时自动回退到模型压缩。",
+      "默认关闭。开启后，压缩上下文时优先使用提供商的原生 compaction（历史被加密折叠，不可阅读）；不可用时自动回退到模型压缩。仅在接入点探测确认支持后显示。",
     nativeCompactionOn: "优先用提供商压缩，失败自动回退",
     nativeCompactionOff: "已关闭，使用模型压缩",
     workInstructions: "常驻指令文件",
