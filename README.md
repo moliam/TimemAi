@@ -169,7 +169,8 @@ Configuration precedence and provider examples are documented in
 - Local chat history, memory, favorites, Roles, and workspace configuration.
 - Per-Agent endpoint selection using OpenAI-compatible, OpenAI Responses, or
   Anthropic protocols.
-- Built-in capabilities and optional per-Agent MCP servers.
+- In Web chat, ask an Agent to [enable a Skill or add and use an MCP server](docs/session-skills.md#在对话中启用并使用).
+  These changes are saved without a separate settings prompt and listed in the conversation. Once ready, the Agent can continue the same task.
 - Queued next turns, active-turn supplements, cancellation, and live structured
   work updates. Independent confirmations still apply when required.
 - Reconnectable browser delivery with authoritative Host snapshots and events.
