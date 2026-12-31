@@ -1252,6 +1252,8 @@ struct WebSessionRuntime {
 struct StandbyRoutes {
     // Kept outside the editable config: unbind must not reset the counter.
     revision: u64,
+    // Shared with the dispatched primary, not part of the durable binding.
+    preferred_attempt: Option<agent_core::PreferredEndpointAttempt>,
     views: Arc<[StandbyRoute]>,
 }
 
@@ -8724,7 +8726,8 @@ fn handle_command_with_external_access(
             session_id,
             endpoint_id,
         } => {
-            let runtime_profile = apply_model_endpoint(state, &session_id, &endpoint_id)?;
+            let runtime_profile =
+                select_model_endpoint(state, &session_id, &endpoint_id, |_| Ok(()))?;
             publish_semantic(
                 state,
                 WireEvent::SessionRuntimeUpdated {
@@ -8737,7 +8740,13 @@ fn handle_command_with_external_access(
             session_id,
             endpoint_ids,
         } => {
-            let runtime_profile = apply_model_endpoint_chain(state, &session_id, &endpoint_ids)?;
+            let runtime_profile = apply_model_endpoint_candidate(
+                state,
+                &session_id,
+                &endpoint_ids,
+                EndpointSelection::EditChain,
+                |_| Ok(()),
+            )?;
             publish_semantic(
                 state,
                 WireEvent::SessionRuntimeUpdated {
@@ -20741,19 +20750,22 @@ fn sync_endpoint_runtime_fields(
                 session.runtime.model_endpoint_id.as_deref() == Some(previous.id.as_str())
                     || session.runtime.model_endpoint_ids.contains(&previous.id)
             })
-            .map(|(id, session)| (id.clone(), session.runtime.model_endpoint_ids.clone()))
+            .map(|(id, session)| {
+                let runtime = &session.runtime;
+                (
+                    id.clone(),
+                    runtime.model_endpoint_ids.clone(),
+                    runtime.standby_routes.revision,
+                )
+            })
             .collect::<Vec<_>>()
     };
     let mut updates = Vec::new();
-    for (session_id, chain) in session_bindings {
-        // Editing an endpoint must never collapse or otherwise rewrite the
-        // user's chain. Busy Sessions take the durable-only path; idle Workers
-        // receive a full fresh chain snapshot.
-        let runtime_profile = if chain.is_empty() {
-            apply_model_endpoint(state, &session_id, &updated.id)?
-        } else {
-            apply_model_endpoint_chain(state, &session_id, &chain)?
-        };
+    for (session_id, mut chain, revision) in session_bindings {
+        if chain.is_empty() {
+            chain.push(updated.id.clone());
+        }
+        let runtime_profile = refresh_model_endpoint_chain(state, &session_id, &chain, revision)?;
         updates.push((session_id, runtime_profile));
     }
     Ok(updates)
@@ -20807,31 +20819,26 @@ fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<()
     // Legacy migration is startup-only (`migrate_legacy_endpoint_binding_at_startup`).
     // At request time an unbound Agent stays unbound until the user binds it;
     // an existing binding is never overwritten.
-    let id = {
+    // The probe thread can race a manual edit. Snapshot both the preference
+    // and its generation under one lock; validate again at publication.
+    let (id, chain, revision, has_active) = {
         let sessions = state
             .sessions
             .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        sessions
-            .get(session_id)
-            .ok_or("session_not_found")?
-            .runtime
-            .model_endpoint_id
-            .clone()
-    };
-    let chain = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions.get(session_id).ok_or("session_not_found")?;
-        session.runtime.model_endpoint_ids.clone()
+            .map_err(|_| "session_store_poisoned")?;
+        let runtime = &sessions.get(session_id).ok_or("session_not_found")?.runtime;
+        (
+            runtime.model_endpoint_id.clone(),
+            runtime.model_endpoint_ids.clone(),
+            runtime.standby_routes.revision,
+            runtime.active_model_endpoint_id.is_some(),
+        )
     };
     if !chain.is_empty() {
         // The primary equality check cannot observe edits to standby entries:
         // their configs live only in the Worker failover snapshot. Rebuild the
         // complete chain whenever the binding is refreshed.
-        let runtime_profile = apply_model_endpoint_chain(state, session_id, &chain)?;
+        let runtime_profile = refresh_model_endpoint_chain(state, session_id, &chain, revision)?;
         publish_semantic(
             state,
             WireEvent::SessionRuntimeUpdated {
@@ -20841,26 +20848,15 @@ fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<()
         );
         return Ok(());
     }
-    if id.is_none() {
-        let needs_unbind = {
-            let sessions = state
-                .sessions
-                .lock()
-                .map_err(|_| "session_store_poisoned".to_string())?;
-            sessions
-                .get(session_id)
-                .is_some_and(|session| session.runtime.active_model_endpoint_id.is_some())
-        };
-        if needs_unbind {
-            let runtime_profile = unbind_session_model_endpoint(state, session_id)?;
-            publish_semantic(
-                state,
-                WireEvent::SessionRuntimeUpdated {
-                    session_id: session_id.to_string(),
-                    runtime_profile,
-                },
-            );
-        }
+    if id.is_none() && has_active {
+        let runtime_profile = refresh_model_endpoint_chain(state, session_id, &[], revision)?;
+        publish_semantic(
+            state,
+            WireEvent::SessionRuntimeUpdated {
+                session_id: session_id.to_string(),
+                runtime_profile,
+            },
+        );
     }
     if let Some(id) = id {
         let endpoint = model_endpoint_config(state, &id)?;
@@ -20877,7 +20873,7 @@ fn refresh_bound_model_endpoint(state: &AppState, session_id: &str) -> Result<()
                 )
         };
         if !matches {
-            let runtime_profile = apply_model_endpoint(state, session_id, &id)?;
+            let runtime_profile = refresh_model_endpoint_chain(state, session_id, &[id], revision)?;
             publish_semantic(
                 state,
                 WireEvent::SessionRuntimeUpdated {
@@ -21328,12 +21324,18 @@ fn commit_model_endpoint_candidate(
     session_id: &str,
     mut candidate: WebSession,
     mut route: WorkerModelServiceRoute,
+    refresh_revision: Option<u64>,
 ) -> Result<WebSessionRuntimeProfile, String> {
     let mut sessions = state
         .sessions
         .lock()
         .map_err(|_| "session_store_poisoned".to_string())?;
     let session = sessions.get_mut(session_id).ok_or("session_not_found")?;
+    // An asynchronous refresh is not an edit. A newer publication already
+    // owns this binding; never overwrite its metadata or pending worker slot.
+    if refresh_revision.is_some_and(|rev| rev != session.runtime.standby_routes.revision) {
+        return Ok(session.runtime_profile.clone());
+    }
     // One generation per publication, not per manual effort selection. Only
     // the primary worker may select a member of this exact committed batch.
     let generation = session
@@ -21382,8 +21384,22 @@ fn commit_model_endpoint_candidate(
     }
     // Take the same bound values as the worker, not a later directory read.
     // The primary settings remain the source of the durable binding on failover.
+    // Never copy the one-shot preference to a fallback. The marker survives
+    // coalesced edits and idle worker notifications until an actual dispatch.
+    let preferred_attempt = candidate
+        .runtime
+        .standby_routes
+        .preferred_attempt
+        .take()
+        .filter(|attempt| {
+            attempt.is_pending()
+                && route.config.interaction.model_endpoint_id.as_ref()
+                    == candidate.runtime.model_endpoint_ids.first()
+        });
+    route.config.interaction.preferred_attempt = preferred_attempt.clone();
     candidate.runtime.standby_routes = StandbyRoutes {
         revision: generation,
+        preferred_attempt,
         views: route
             .failover
             .iter()
@@ -21444,15 +21460,6 @@ fn commit_model_endpoint_candidate(
     Ok(profile)
 }
 
-fn apply_model_endpoint(
-    state: &AppState,
-    session_id: &str,
-    endpoint_id: &str,
-) -> Result<WebSessionRuntimeProfile, String> {
-    let chain = vec![endpoint_id.to_string()];
-    apply_model_endpoint_chain(state, session_id, &chain)
-}
-
 fn endpoint_in_rate_limit_cooldown(health: &ModelEndpointHealthState, now: u128) -> bool {
     health.rate_limited_since_ms.is_some_and(|since| {
         now.saturating_sub(since) < MODEL_ENDPOINT_RATE_LIMIT_COOLDOWN.as_millis()
@@ -21506,12 +21513,41 @@ fn first_available_chain_endpoint<'a>(
     first_available.or(first_existing)
 }
 
-fn apply_model_endpoint_chain(
+fn refresh_model_endpoint_chain(
     state: &AppState,
     session_id: &str,
     endpoint_ids: &[String],
+    revision: u64,
 ) -> Result<WebSessionRuntimeProfile, String> {
-    apply_model_endpoint_candidate(state, session_id, endpoint_ids, |_| Ok(()))
+    apply_model_endpoint_candidate(
+        state,
+        session_id,
+        endpoint_ids,
+        EndpointSelection::Refresh(revision),
+        |_| Ok(()),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum EndpointSelection {
+    Refresh(u64),
+    EditChain,
+    SelectOne,
+}
+
+fn select_model_endpoint(
+    state: &AppState,
+    session_id: &str,
+    endpoint_id: &str,
+    prepare: impl FnOnce(&mut WebSession) -> Result<(), String>,
+) -> Result<WebSessionRuntimeProfile, String> {
+    apply_model_endpoint_candidate(
+        state,
+        session_id,
+        &[endpoint_id.to_owned()],
+        EndpointSelection::SelectOne,
+        prepare,
+    )
 }
 
 /// Shared apply path. `prepare` may adjust the cloned session's per-endpoint
@@ -21522,10 +21558,15 @@ fn apply_model_endpoint_candidate(
     state: &AppState,
     session_id: &str,
     endpoint_ids: &[String],
+    selection: EndpointSelection,
     prepare: impl FnOnce(&mut WebSession) -> Result<(), String>,
 ) -> Result<WebSessionRuntimeProfile, String> {
+    let refresh_revision = match selection {
+        EndpointSelection::Refresh(revision) => Some(revision),
+        _ => None,
+    };
     if endpoint_ids.is_empty() {
-        return unbind_session_model_endpoint(state, session_id);
+        return unbind_session_model_endpoint(state, session_id, refresh_revision);
     }
     if endpoint_ids.len() > MAX_MODEL_ENDPOINT_CHAIN
         || endpoint_ids.iter().collect::<BTreeSet<_>>().len() != endpoint_ids.len()
@@ -21555,38 +21596,56 @@ fn apply_model_endpoint_candidate(
         }
         (pruned_ids, endpoints)
     };
-    if endpoints.is_empty() {
-        return Err("model_endpoint_not_found".to_string());
-    }
-    let active = {
+    let first = endpoints.first().ok_or("model_endpoint_not_found")?;
+    let mut candidate = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .ok_or("session_not_found")?
+        .clone();
+    let runtime = &candidate.runtime;
+    // Compare the ordered preference, not the active endpoint: the latter
+    // can be a standby. Pruning a missing head is not an explicit selection.
+    let old_first = runtime
+        .model_endpoint_ids
+        .first()
+        .or(runtime.model_endpoint_id.as_ref());
+    let changed = old_first != Some(&first.id);
+    let selected = endpoint_ids.first() == Some(&first.id)
+        && match selection {
+            EndpointSelection::Refresh(_) => false,
+            EndpointSelection::EditChain => changed,
+            EndpointSelection::SelectOne => {
+                changed || runtime.active_model_endpoint_id.as_ref() != Some(&first.id)
+            }
+        };
+    let preferred_attempt = if selected {
+        Some(agent_core::PreferredEndpointAttempt::default())
+    } else if !changed {
+        runtime
+            .standby_routes
+            .preferred_attempt
+            .as_ref()
+            .filter(|attempt| attempt.is_pending())
+            .cloned()
+    } else {
+        None
+    };
+    let active = if preferred_attempt.is_some() {
+        first
+    } else {
         let health = state
             .model_endpoint_health
             .lock()
-            .map_err(|_| "model_endpoint_health_poisoned".to_string())?;
-        let Some(active) =
-            first_available_chain_endpoint(&pruned_ids, &endpoints, &health, now_ms())
-        else {
-            return Err("model_endpoint_not_found".to_string());
-        };
-        active.clone()
+            .map_err(|_| "model_endpoint_health_poisoned")?;
+        first_available_chain_endpoint(&pruned_ids, &endpoints, &health, now_ms())
+            .ok_or("model_endpoint_not_found")?
     };
-    let (mut candidate, base_config) = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions.get(session_id).ok_or("session_not_found")?;
-        // One clone: the per-endpoint overrides are adjusted on it, then the
-        // route is bound in place, so the override the user approved and the
-        // route that is activated are projected, applied and persisted from
-        // one candidate. No "switch first, tune later" window, no second
-        // clone of the session history.
-        let mut candidate = session.clone();
-        prepare(&mut candidate)?;
-        let base_config = candidate.runtime.settings.config.clone();
-        bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, &active)?;
-        (candidate, base_config)
-    };
+    prepare(&mut candidate)?;
+    let base_config = candidate.runtime.settings.config.clone();
+    bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, active)?;
+    candidate.runtime.standby_routes.preferred_attempt = preferred_attempt;
     candidate.runtime.model_endpoint_ids = pruned_ids;
     let mut failover = Vec::new();
     for endpoint in &endpoints {
@@ -21616,7 +21675,7 @@ fn apply_model_endpoint_candidate(
         config: candidate.runtime.settings.config.clone(),
         failover,
     };
-    commit_model_endpoint_candidate(state, session_id, candidate, route)
+    commit_model_endpoint_candidate(state, session_id, candidate, route, refresh_revision)
 }
 
 fn update_session_reasoning_effort(
@@ -21698,7 +21757,7 @@ fn update_session_reasoning_effort(
         .extend(session_cached_env_values(&candidate.runtime.settings));
     let next_route = worker_model_service_route_for_session(state, &candidate)?;
 
-    commit_model_endpoint_candidate(state, session_id, candidate, next_route)
+    commit_model_endpoint_candidate(state, session_id, candidate, next_route, None)
 }
 
 /// Shared apply path for per-endpoint session overrides: refreshes the live
@@ -21776,7 +21835,7 @@ fn update_session_endpoint_override(
     }
     let next_route = worker_model_service_route_for_session(state, &candidate)?;
 
-    commit_model_endpoint_candidate(state, session_id, candidate, next_route)
+    commit_model_endpoint_candidate(state, session_id, candidate, next_route, None)
 }
 
 /// Per-endpoint session reasoning effort. An empty selection clears the
@@ -22013,6 +22072,7 @@ fn follow_system_include_reasoning(
 fn unbind_session_model_endpoint(
     state: &AppState,
     session_id: &str,
+    refresh_revision: Option<u64>,
 ) -> Result<WebSessionRuntimeProfile, String> {
     let (mut candidate, overrides) = {
         let sessions = state
@@ -22044,7 +22104,7 @@ fn unbind_session_model_endpoint(
         config: candidate.runtime.settings.config.clone(),
         failover: Vec::new(),
     };
-    commit_model_endpoint_candidate(state, session_id, candidate, next_route)
+    commit_model_endpoint_candidate(state, session_id, candidate, next_route, refresh_revision)
 }
 
 fn mark_endpoint_rate_limited(state: &AppState, endpoint_id: &str, now: u128) -> bool {
@@ -22530,31 +22590,26 @@ fn prune_deleted_model_endpoint_bindings(
             .collect::<Vec<_>>()
     };
     for session_id in affected {
-        let remaining = {
+        let (remaining, revision) = {
             let sessions = state
                 .sessions
                 .lock()
-                .map_err(|_| "session_store_poisoned".to_string())?;
-            sessions
-                .get(&session_id)
-                .map(|session| {
-                    session
-                        .runtime
-                        .model_endpoint_ids
-                        .iter()
-                        .filter(|id| !deleted.contains(*id))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+                .map_err(|_| "session_store_poisoned")?;
+            let Some(session) = sessions.get(&session_id) else {
+                continue;
+            };
+            let runtime = &session.runtime;
+            let remaining = runtime
+                .model_endpoint_ids
+                .iter()
+                .filter(|id| !deleted.contains(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            (remaining, runtime.standby_routes.revision)
         };
-        // Best-effort: a busy Session keeps its durable-only binding update
-        // path, and the next turn boundary reconciles the worker chain.
-        let profile = if remaining.is_empty() {
-            unbind_session_model_endpoint(state, &session_id).ok()
-        } else {
-            apply_model_endpoint_chain(state, &session_id, &remaining).ok()
-        };
+        // Best-effort as before: deletion is already committed and a stale
+        // refresh must not report a failed delete after the fact.
+        let profile = refresh_model_endpoint_chain(state, &session_id, &remaining, revision).ok();
         if let Some(runtime_profile) = profile {
             publish_semantic(
                 state,

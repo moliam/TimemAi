@@ -404,6 +404,16 @@ Worker. A rejected save never exposes the candidate. If replacement is visible
 but directory sync fails, the Host activates the committed route and reports a
 durability warning with a recovery action. A healthy request is not interrupted;
 Core can adopt a newly eligible route within the same round after a quota error.
+An explicit choice that changes the first member also marks one shared, one-shot
+attempt intent on that primary config only; no standby, durable binding, catalog
+refresh, availability probe, or standby-only edit creates or renews it. It stays
+with the first choice across refreshes until a real model dispatch consumes it.
+Before dispatch, a newer committed batch (same first with new settings, another
+choice, unbind, or deletion) supersedes an unspent pick. Background refreshes
+carry the route generation they observed and are discarded if a newer commit won;
+they cannot roll back a manual choice. Retry and cooldown filtering remain Core's
+policy; a transient failure must not exhaust standbys or revive a quota-exhausted
+route through an ordinary refresh.
 Shared catalog edits do not bind an unbound Agent. Deleted endpoints fail closed.
 Legacy migration requires a unique full configuration match, including
 secrets and reasoning policy. The Host also persists the endpoint's Function calling preference

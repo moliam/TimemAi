@@ -989,28 +989,27 @@ fn use_endpoint(
     // Single-point switch: the new chain is exactly `[id]`, replacing any
     // previous failover chain (the confirmation text says so).
     let chain = vec![id.clone()];
-    let runtime_profile =
-        apply_model_endpoint_candidate(state, session, &chain, move |candidate| {
-            if !matches!(intent, EndpointReasoning::Keep) {
-                candidate.runtime.advance_reasoning_selection()?;
+    let runtime_profile = select_model_endpoint(state, session, &id, move |candidate| {
+        if !matches!(intent, EndpointReasoning::Keep) {
+            candidate.runtime.advance_reasoning_selection()?;
+        }
+        match &intent {
+            EndpointReasoning::Keep => {}
+            EndpointReasoning::Clear => {
+                candidate
+                    .runtime
+                    .endpoint_reasoning_efforts
+                    .remove(&target_id);
             }
-            match &intent {
-                EndpointReasoning::Keep => {}
-                EndpointReasoning::Clear => {
-                    candidate
-                        .runtime
-                        .endpoint_reasoning_efforts
-                        .remove(&target_id);
-                }
-                EndpointReasoning::Level(level) => {
-                    candidate
-                        .runtime
-                        .endpoint_reasoning_efforts
-                        .insert(target_id.clone(), level.clone());
-                }
+            EndpointReasoning::Level(level) => {
+                candidate
+                    .runtime
+                    .endpoint_reasoning_efforts
+                    .insert(target_id.clone(), level.clone());
             }
-            Ok(())
-        })?;
+        }
+        Ok(())
+    })?;
     // Same broadcast the browser's ModelEndpointApply produces; the commit
     // path only persists.
     publish_semantic(

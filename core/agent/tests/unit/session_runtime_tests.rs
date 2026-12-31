@@ -9923,11 +9923,44 @@ fn debug_reasoning_capture_is_bounded_and_char_safe() {
 
 type PendingRouteCell = std::cell::RefCell<Option<(ModelServiceConfig, Vec<ModelServiceConfig>)>>;
 
+#[derive(Default)]
 struct RouteSwapUi {
     pending: std::rc::Rc<PendingRouteCell>,
+    on_retry: Option<(ModelServiceConfig, Vec<ModelServiceConfig>)>,
+    on_applied: Option<(ModelServiceConfig, Vec<ModelServiceConfig>)>,
+    on_preview: Option<(usize, ModelServiceConfig)>,
+    retries: usize,
+    previews: usize,
+    cancel_before_dispatch: bool,
 }
 
 impl TurnUi for RouteSwapUi {
+    fn on_model_retry(&mut self, _: u32, _: u32, _: Duration, _: &str) {
+        self.retries += 1;
+        if let Some(route) = self.on_retry.take() {
+            *self.pending.borrow_mut() = Some(route);
+        }
+    }
+
+    fn on_model_service_route_applied(&mut self, _: &mut crate::AgentCore, _: &ModelServiceConfig) {
+        if let Some(route) = self.on_applied.take() {
+            *self.pending.borrow_mut() = Some(route);
+        }
+    }
+
+    fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, _: &serde_json::Value) {
+        self.previews += 1;
+        if let Some((index, route)) = &self.on_preview {
+            if self.previews == *index {
+                *self.pending.borrow_mut() = Some((route.clone(), vec![]));
+            }
+        }
+    }
+
+    fn is_cancel_requested(&mut self) -> bool {
+        self.cancel_before_dispatch && self.previews > 0
+    }
+
     fn apply_pending_model_service_route(
         &mut self,
         _core: &mut crate::AgentCore,
@@ -10024,6 +10057,7 @@ fn rate_limited_failover_consumes_a_newer_host_route_first() {
     let mut failover = vec![stale_next];
     let mut ui = RouteSwapUi {
         pending: pending_route,
+        ..Default::default()
     };
 
     let outcome = run_session_turn_with_model_client_and_failover(
@@ -10062,11 +10096,9 @@ fn rate_limited_retry_filters_unchanged_and_cooled_routes() {
     let cooled = make_config("D", true);
     let added = make_config("E", false);
     let mut standbys = vec![standby.clone()];
-    let mut failures = RoundQuotaFailures::default();
+    let mut failures = RoundRetryRoutes::default();
     failures.remember(&exhausted);
-    let mut ui = RouteSwapUi {
-        pending: std::rc::Rc::new(std::cell::RefCell::new(None)),
-    };
+    let mut ui = RouteSwapUi::default();
     for chain in [
         vec![standby.clone()],
         vec![exhausted.clone(), standby.clone(), cooled.clone()],
@@ -10076,7 +10108,7 @@ fn rate_limited_retry_filters_unchanged_and_cooled_routes() {
             &mut ui,
             &mut active,
             &mut standbys,
-            "model_http_429",
+            RetryRouteTrigger::Quota("model_http_429"),
             "test"
         ));
         assert!(ui.pending.borrow().is_some());
@@ -10089,7 +10121,7 @@ fn rate_limited_retry_filters_unchanged_and_cooled_routes() {
         &mut ui,
         &mut active,
         &mut standbys,
-        "model_http_429",
+        RetryRouteTrigger::Quota("model_http_429"),
         "test"
     ));
     assert_eq!(
@@ -10098,6 +10130,272 @@ fn rate_limited_retry_filters_unchanged_and_cooled_routes() {
     );
     assert_eq!(standbys, [added]);
     assert!(ui.pending.borrow().is_none());
+}
+
+fn retry_endpoint(id: &str, preferred: bool) -> ModelServiceConfig {
+    let mut config = test_config();
+    config.interaction.model_endpoint_id = Some(id.into());
+    if preferred {
+        config.interaction.preferred_attempt = Some(crate::PreferredEndpointAttempt::default());
+        config.interaction.rate_limit_cooldown = true;
+    }
+    config
+}
+
+#[test]
+fn preferred_retry_overrides_quota_once_and_keeps_ordinary_filters() {
+    let mut routes = RoundRetryRoutes::default();
+    let mut ui = RouteSwapUi::default();
+    let mut active = retry_endpoint("A", false);
+    let picked = retry_endpoint("B", true);
+    let standby = retry_endpoint("C", false);
+    routes.remember(&picked);
+    let mut chain = Vec::new();
+    let quota = RetryRouteTrigger::Quota("model_http_429");
+    *ui.pending.borrow_mut() = Some((picked.clone(), vec![active.clone(), standby.clone()]));
+    assert!(routes.adopt(&mut ui, &mut active, &mut chain, quota, "test"));
+    assert_eq!(active, picked);
+    assert_eq!(chain.as_slice(), std::slice::from_ref(&standby));
+    assert!(picked.interaction.has_pending_preference());
+    *ui.pending.borrow_mut() = Some((picked.clone(), vec![standby.clone()]));
+    assert!(!routes.adopt(
+        &mut ui,
+        &mut active,
+        &mut chain,
+        RetryRouteTrigger::BeforeDispatch,
+        "test"
+    ));
+    active.interaction.mark_preference_attempted();
+    active = standby;
+    assert!(!routes.adopt(&mut ui, &mut active, &mut chain, quota, "test"));
+    assert!(ui.pending.borrow().is_some());
+}
+
+#[test]
+fn preferred_retry_transient_requires_a_fresh_pick() {
+    let mut routes = RoundRetryRoutes::default();
+    let mut ui = RouteSwapUi::default();
+    let mut active = retry_endpoint("A", false);
+    let mut chain = Vec::new();
+    let error = RetryRouteTrigger::Transient("model_http_503");
+    let spent = retry_endpoint("B", true);
+    spent.interaction.mark_preference_attempted();
+    for primary in [active.clone(), retry_endpoint("B", false), spent] {
+        *ui.pending.borrow_mut() = Some((primary, vec![retry_endpoint("C", false)]));
+        assert!(!routes.adopt(&mut ui, &mut active, &mut chain, error, "test"));
+        assert!(ui.pending.borrow().is_some());
+    }
+    let standby = active.clone();
+    *ui.pending.borrow_mut() = Some((retry_endpoint("B", true), vec![standby.clone()]));
+    assert!(routes.adopt(&mut ui, &mut active, &mut chain, error, "test"));
+    assert_eq!(chain, [standby]);
+    assert!(active.interaction.has_pending_preference());
+}
+
+fn run_retry_routes(
+    active: &mut ModelServiceConfig,
+    chain: &mut Vec<ModelServiceConfig>,
+    ui: &mut RouteSwapUi,
+    errors: impl IntoIterator<Item = &'static str>,
+) -> Vec<ModelServiceConfig> {
+    struct Calls {
+        sent: Vec<ModelServiceConfig>,
+        errors: VecDeque<&'static str>,
+    }
+    impl ModelClient for Calls {
+        fn call_model(
+            &mut self,
+            config: &ModelServiceConfig,
+            _: &str,
+            _: &Path,
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            assert!(!config.interaction.has_pending_preference());
+            self.sent.push(config.clone());
+            if let Some(error) = self.errors.pop_front() {
+                return Err(error.into());
+            }
+            Ok(llm(
+                r#"{"status":"ALL_FINISHED","final_answer":"ok"}"#,
+                1000,
+                false,
+            ))
+        }
+    }
+    let dir = tmp_dir("preferred_retry");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut model = Calls {
+        sent: Vec::new(),
+        errors: errors.into_iter().collect(),
+    };
+    let outcome = run_session_turn_with_model_client_and_failover(
+        &mut core,
+        active,
+        chain,
+        TurnInput {
+            input: "say ok",
+            session: "preferred_retry",
+            audit_file: &dir.join("audit.json"),
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "ok");
+    let _ = fs::remove_dir_all(dir);
+    model.sent
+}
+
+#[test]
+fn preferred_retry_during_backoff_uses_latest_pick_and_keeps_transient_standbys() {
+    for (error, with_standby) in [
+        ("model_http_503: unavailable", true),
+        ("model_network_error: reset", false),
+    ] {
+        let mut active = retry_endpoint("A", false);
+        let b = retry_endpoint("B", true);
+        let c = retry_endpoint("C", true);
+        let expected = vec![retry_endpoint("B", false), active.clone()];
+        let mut chain = if with_standby {
+            expected[..1].to_vec()
+        } else {
+            vec![]
+        };
+        let mut ui = RouteSwapUi {
+            on_retry: Some((b.clone(), vec![active.clone()])),
+            on_applied: Some((c.clone(), expected.clone())),
+            ..Default::default()
+        };
+        let calls = run_retry_routes(&mut active, &mut chain, &mut ui, [error]);
+        assert_eq!((ui.retries, ui.previews, calls.len()), (1, 2, 2));
+        assert_eq!(calls[1].interaction.model_endpoint_id.as_deref(), Some("C"));
+        assert!(b.interaction.has_pending_preference());
+        assert!(!c.interaction.has_pending_preference());
+        assert_eq!(chain, expected);
+    }
+}
+
+#[test]
+fn preferred_retry_rechecks_an_unsent_pick_for_refresh_removal_or_unbind() {
+    for scenario in ["refresh", "remove", "unbind"] {
+        let mut b = retry_endpoint("B", true);
+        b.interaction.model_route_revision = 1;
+        let replacement = match scenario {
+            "refresh" => {
+                let mut refreshed = b.clone();
+                refreshed.interaction.model_route_revision = 2;
+                refreshed.model = "new-model".into();
+                refreshed
+            }
+            "remove" => retry_endpoint("C", false),
+            _ => test_config(),
+        };
+        let mut active = retry_endpoint("A", false);
+        let mut ui = RouteSwapUi {
+            on_retry: Some((b.clone(), vec![])),
+            on_preview: Some((2, replacement.clone())),
+            ..Default::default()
+        };
+        let calls = run_retry_routes(
+            &mut active,
+            &mut vec![],
+            &mut ui,
+            ["model_http_503: unavailable"],
+        );
+        assert_eq!(calls.len(), 2);
+        let sent = &calls[1];
+        assert_eq!(
+            sent.interaction.model_endpoint_id,
+            replacement.interaction.model_endpoint_id
+        );
+        assert_eq!(
+            sent.interaction.model_route_revision,
+            replacement.interaction.model_route_revision
+        );
+        assert_eq!(sent.model, replacement.model);
+        assert_eq!(
+            b.interaction.has_pending_preference(),
+            scenario != "refresh"
+        );
+    }
+}
+
+#[test]
+fn preferred_retry_rechecks_first_dispatch_during_ordinary_assembly() {
+    let mut active = retry_endpoint("A", false);
+    let mut ui = RouteSwapUi {
+        on_preview: Some((1, retry_endpoint("B", true))),
+        ..Default::default()
+    };
+    let calls = run_retry_routes(&mut active, &mut vec![], &mut ui, []);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].interaction.model_endpoint_id.as_deref(), Some("B"));
+}
+
+#[test]
+fn preferred_retry_transient_final_strike_keeps_quota_exhausted_refresh_out() {
+    let mut active = retry_endpoint("B", true);
+    let mut chain = vec![retry_endpoint("A", false), retry_endpoint("C", false)];
+    let mut ui = RouteSwapUi {
+        on_preview: Some((2, active.clone())),
+        ..Default::default()
+    };
+    let quota = "model_http_429: rate limited";
+    let transient = "model_http_503: unavailable";
+    let attempts = |error: &'static str| {
+        std::iter::repeat_n(error, model_failover_failure_threshold(error) as usize)
+    };
+    let calls = run_retry_routes(
+        &mut active,
+        &mut chain,
+        &mut ui,
+        attempts(quota).chain(attempts(transient)),
+    );
+    let mut endpoints: Vec<_> = calls
+        .iter()
+        .map(|config| config.interaction.model_endpoint_id.as_deref())
+        .collect();
+    endpoints.dedup();
+    assert_eq!(endpoints, [Some("B"), Some("A"), Some("C")]);
+    assert!(ui.pending.borrow().is_some());
+}
+
+#[test]
+fn preferred_retry_does_not_spend_a_cancelled_dispatch() {
+    let dir = tmp_dir("cancel_preferred");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut active = retry_endpoint("A", true);
+    let mut ui = RouteSwapUi {
+        cancel_before_dispatch: true,
+        ..Default::default()
+    };
+    let mut model = ReplayModel::new([]);
+    let outcome = run_session_turn_with_model_client_and_failover(
+        &mut core,
+        &mut active,
+        &mut Vec::new(),
+        TurnInput {
+            input: "say ok",
+            session: "cancel_preferred",
+            audit_file: &dir.join("audit.json"),
+            runtime: "timem_native_shell",
+            run_bash_target: "user_local_machine",
+            additional_context: None,
+            images: &[],
+        },
+        &mut ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.stop_reason, Some(TurnStopReason::CancelledByUser));
+    assert_eq!(ui.previews, 1);
+    assert!(model.prompts.is_empty());
+    assert!(active.interaction.has_pending_preference());
+    let _ = fs::remove_dir_all(dir);
 }
 
 struct ReasoningRejectThenSucceedModel {

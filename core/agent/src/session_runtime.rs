@@ -664,8 +664,8 @@ fn run_session_turn_with_model_client_and_reminder_override(
     // Consecutive model failures on the active endpoint within this Turn;
     // drives threshold-based failover while an ordered chain is available.
     let mut consecutive_endpoint_failures: u32 = 0;
-    let mut quota_failures = RoundQuotaFailures::default();
-    let mut redispatching_quota_round = false;
+    let mut retry_routes = RoundRetryRoutes::default();
+    let mut redispatching_retry_round = false;
     if let Some(interval) = focus_reminder_interval {
         reminders.override_first_time_interval(interval);
     }
@@ -764,10 +764,24 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 let prior_selection = config.interaction.reasoning_selection_revision;
                 // Once a retry selected an eligible committed route, do not
                 // overwrite it with an unfiltered update during prompt rebuild.
-                // Later commits are eligible at the next request boundary (or
-                // sooner if this dispatch is itself rate-limited).
-                let route_changed = !redispatching_quota_round
-                    && ui.apply_pending_model_service_route(core, config, failover);
+                // New picks or an update to an unsent pick can supersede it.
+                // Keep the quota guard even after a later transient failover.
+                let route_changed =
+                    if redispatching_retry_round || !retry_routes.exhausted.is_empty() {
+                        let changed = retry_routes.adopt(
+                            ui,
+                            config,
+                            failover,
+                            RetryRouteTrigger::BeforeDispatch,
+                            request.session,
+                        );
+                        if changed {
+                            ui.on_model_service_route_applied(core, config);
+                        }
+                        changed
+                    } else {
+                        retry_routes.apply_unfiltered(ui, core, config, failover)
+                    };
                 if route_changed {
                     consecutive_endpoint_failures = 0;
                 }
@@ -914,7 +928,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     }
                 }
                 rounds += 1;
-                redispatching_quota_round = false;
+                redispatching_retry_round = false;
                 if should_reprobe_negative_capability(config, &profile, rounds) {
                     let identity = crate::capability_probe_identity(config);
                     ui.on_core_topic_events(&[crate::capability_negotiation_topic_event(
@@ -1044,7 +1058,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     &mut response_preview,
                     failover,
                     &mut consecutive_endpoint_failures,
-                    &mut quota_failures,
+                    &mut retry_routes,
                     core,
                     rounds,
                     &mut turn_projection,
@@ -1057,7 +1071,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         }
                         publish_turn_projection(ui, turn_projection.set_model_rate_limited(false));
                         consecutive_endpoint_failures = 0;
-                        redispatching_quota_round = true;
+                        redispatching_retry_round = true;
                         ui.on_model_service_route_applied(core, config);
                         project_turn_reasoning(core, config, true);
                         core.set_response_protocol(config.response_protocol);
@@ -1089,7 +1103,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         if take_cancel_request(ui, &mut turn_projection) {
                             break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
                         }
-                        quota_failures.clear();
+                        retry_routes.clear();
                         if dispatched_reasoning.is_some() {
                             previous_reasoning = dispatched_reasoning;
                         }
@@ -1242,10 +1256,10 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             let failed_endpoint = config.interaction.model_endpoint_id.clone();
                             let prior_selection = config.interaction.reasoning_selection_revision;
                             let rate_limited = is_model_rate_limited_error(&err);
-                            // Quota retries already inspect the latest committed route at
-                            // dispatch and during backoff, without reviving exhausted entries.
+                            // A transient final strike after a quota failover must not
+                            // revive an exhausted head from an ordinary refresh.
                             let route_changed = !rate_limited
-                                && ui.apply_pending_model_service_route(core, config, failover);
+                                && retry_routes.apply_unfiltered(ui, core, config, failover);
                             if route_changed {
                                 project_turn_reasoning(
                                     core,
@@ -1288,8 +1302,8 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             }
                             if !failover.is_empty() {
                                 if rate_limited {
-                                    quota_failures.remember(config);
-                                    redispatching_quota_round = true;
+                                    retry_routes.remember(config);
+                                    redispatching_retry_round = true;
                                 }
                                 ui.on_core_topic_events(&[
                                     crate::host::model_endpoint_failover_topic_event(
@@ -1718,7 +1732,19 @@ enum RetryOutcome {
 /// The live chain is bounded by the Host. Also bound revisions that could
 /// otherwise keep replacing the route indefinitely within one formal round.
 #[derive(Default)]
-struct RoundQuotaFailures(Vec<QuotaRoute>);
+struct RoundRetryRoutes {
+    exhausted: Vec<QuotaRoute>,
+    // A manual pick can revisit an endpoint, including one that never failed.
+    // Bound route changes separately from the set of real quota failures.
+    changes: usize,
+}
+
+#[derive(Clone, Copy)]
+enum RetryRouteTrigger<'a> {
+    Quota(&'a str),
+    Transient(&'a str),
+    BeforeDispatch,
+}
 
 #[derive(PartialEq, Eq)]
 struct QuotaRoute {
@@ -1764,17 +1790,39 @@ impl QuotaRoute {
     }
 }
 
-impl RoundQuotaFailures {
+impl RoundRetryRoutes {
     const LIMIT: usize = 20;
 
     fn remember(&mut self, config: &ModelServiceConfig) {
-        if self.0.len() < Self::LIMIT && !self.0.iter().any(|prior| prior.matches(config)) {
-            self.0.push(QuotaRoute::of(config));
+        if self.exhausted.len() < Self::LIMIT
+            && !self.exhausted.iter().any(|prior| prior.matches(config))
+        {
+            self.exhausted.push(QuotaRoute::of(config));
         }
     }
 
     fn clear(&mut self) {
-        self.0.clear();
+        self.exhausted.clear();
+        self.changes = 0;
+    }
+
+    // Initial request assembly and ordinary non-quota terminal failover may
+    // reload the chain. Count both against the same round-local change bound.
+    fn apply_unfiltered(
+        &mut self,
+        ui: &mut dyn TurnUi,
+        core: &mut AgentCore,
+        config: &mut ModelServiceConfig,
+        failover: &mut Vec<ModelServiceConfig>,
+    ) -> bool {
+        if !self.exhausted.is_empty()
+            || self.changes >= Self::LIMIT
+            || !ui.apply_pending_model_service_route(core, config, failover)
+        {
+            return false;
+        }
+        self.changes += 1;
+        true
     }
 
     fn adopt(
@@ -1782,21 +1830,38 @@ impl RoundQuotaFailures {
         ui: &mut dyn TurnUi,
         config: &mut ModelServiceConfig,
         failover: &mut Vec<ModelServiceConfig>,
-        error: &str,
+        trigger: RetryRouteTrigger<'_>,
         session: &str,
     ) -> bool {
-        if self.0.len() >= Self::LIMIT {
+        if self.changes >= Self::LIMIT {
             return false;
         }
-        let mut failed = None;
         let current = &*config;
         let mut select = |primary: &ModelServiceConfig, standbys: &[ModelServiceConfig]| {
+            // The slot is the newest committed batch. An unsent selection may
+            // have been edited (same marker) or removed (even an unversioned
+            // unbound template). Neither case is a retry of an attempted pick.
+            let different_pick =
+                primary.interaction.preferred_attempt != current.interaction.preferred_attempt;
+            let superseded = matches!(trigger, RetryRouteTrigger::BeforeDispatch)
+                && current.interaction.has_pending_preference()
+                && (different_pick
+                    || primary.interaction.model_route_revision
+                        != current.interaction.model_route_revision);
+            if superseded || (different_pick && primary.interaction.has_pending_preference()) {
+                return Some(0);
+            }
+            if !matches!(trigger, RetryRouteTrigger::Quota(_))
+                || self.exhausted.len() >= Self::LIMIT
+            {
+                return None;
+            }
             let eligible = |candidate: &&ModelServiceConfig| {
                 !QuotaRoute::is_same_route(current, candidate)
-                    && !self.0.iter().any(|old| old.matches(candidate))
+                    && !self.exhausted.iter().any(|old| old.matches(candidate))
                     && !candidate.interaction.rate_limit_cooldown
             };
-            let ordered = std::iter::once(primary).chain(standbys);
+            let mut ordered = std::iter::once(primary).chain(standbys);
             let moved_primary = eligible(&primary);
             let added_eligible = ordered.clone().filter(eligible).any(|candidate| {
                 !failover
@@ -1806,42 +1871,44 @@ impl RoundQuotaFailures {
             if !moved_primary && !added_eligible {
                 return None;
             }
-            let chosen = ordered
-                .enumerate()
-                .find(|(_, candidate)| eligible(candidate))
-                .map(|(index, _)| index);
-            if chosen.is_some() {
-                failed = Some(QuotaRoute::of(current));
-            }
-            chosen
+            ordered.position(|candidate| eligible(&candidate))
         };
         let Some((replacement, replacement_failover)) =
             ui.take_pending_model_service_route(&mut select)
         else {
             return false;
         };
-        let Some(failed) = failed else {
-            return false;
-        };
+        self.changes += 1;
         let from = std::mem::replace(config, replacement);
         *failover = replacement_failover;
-        failover.retain(|candidate| {
-            !failed.matches(candidate)
-                && !self.0.iter().any(|old| old.matches(candidate))
-                && !candidate.interaction.rate_limit_cooldown
-        });
-        self.0.push(failed);
-        ui.on_core_topic_events(&[
-            crate::host::model_endpoint_failover_topic_event(
-                session,
-                "switching",
-                from.interaction.model_endpoint_id.as_deref(),
-                Some(&from.model),
-                Some(&from.base_url),
-                Some(error),
-            ),
-            crate::host::model_endpoint_switched_topic_event(session, config),
-        ]);
+        if matches!(trigger, RetryRouteTrigger::Quota(_)) {
+            self.remember(&from);
+        }
+        // A transient error or superseded, unsent pick is not exhaustion.
+        // Keep the committed chain intact unless this round saw a real quota failure.
+        if !self.exhausted.is_empty() {
+            failover.retain(|candidate| {
+                !self.exhausted.iter().any(|old| old.matches(candidate))
+                    && !candidate.interaction.rate_limit_cooldown
+            });
+        }
+        let switched = crate::host::model_endpoint_switched_topic_event(session, config);
+        match trigger {
+            RetryRouteTrigger::Quota(error) | RetryRouteTrigger::Transient(error) => {
+                ui.on_core_topic_events(&[
+                    crate::host::model_endpoint_failover_topic_event(
+                        session,
+                        "switching",
+                        from.interaction.model_endpoint_id.as_deref(),
+                        Some(&from.model),
+                        Some(&from.base_url),
+                        Some(error),
+                    ),
+                    switched,
+                ]);
+            }
+            RetryRouteTrigger::BeforeDispatch => ui.on_core_topic_events(&[switched]),
+        }
         true
     }
 }
@@ -1897,7 +1964,7 @@ fn call_model_with_system_retries(
     preview: &mut TurnResponsePreview,
     failover: &mut Vec<ModelServiceConfig>,
     consecutive_failures: &mut u32,
-    quota_failures: &mut RoundQuotaFailures,
+    retry_routes: &mut RoundRetryRoutes,
     core: &AgentCore,
     round: u32,
     turn_projection: &mut TurnProjectionState,
@@ -1946,7 +2013,6 @@ fn call_model_with_system_retries(
         let mut json = JsonPublicTextStream::default();
         let mut xml = XmlPublicTextStream::default();
         let mut finish = NativeFinishSummaryStream::default();
-        let shared_ui = std::cell::RefCell::new(&mut *ui);
         let mut preview_error = false;
         // The request assembled for the UI may now be stale, including on
         // the first attempt. Preserve any protocol fallback edits but take
@@ -1956,8 +2022,29 @@ fn call_model_with_system_retries(
                 .supplement_image_groups
                 .retain(|(delta, _)| live(delta));
         }
+        if ui.is_cancel_requested() {
+            return Err("cancelled_by_user".to_string());
+        }
+        // Host changes may also arrive during ordinary prompt assembly, or
+        // after the retry boundary while preparing the selected endpoint.
+        if retry_routes.adopt(
+            ui,
+            config,
+            failover,
+            RetryRouteTrigger::BeforeDispatch,
+            session,
+        ) {
+            return Ok(RetryOutcome::RouteChanged {
+                waited: total_model_wait.saturating_add(total_retry_wait),
+            });
+        }
+        let shared_ui = std::cell::RefCell::new(&mut *ui);
+        // Probes and prompt rebuilds do not spend a manual pick. The local
+        // output-limit override shares the Host's one-shot marker too.
+        let dispatch = attempt_config.unwrap_or(config);
+        dispatch.interaction.mark_preference_attempted();
         let result = model_client.stream_checked(
-            attempt_config.unwrap_or(config),
+            dispatch,
             &effective_request,
             effective_request
                 .supplement_image_groups
@@ -2153,8 +2240,15 @@ fn call_model_with_system_retries(
                 let failover_available = !failover.is_empty();
                 // Try the new route even on the final strike. Do not disturb a
                 // healthy in-flight request, or make an ineligible edit wake it.
+                let retryable = is_retryable_model_system_error(&err);
+                let trigger = if rate_limited {
+                    RetryRouteTrigger::Quota(&err)
+                } else {
+                    RetryRouteTrigger::Transient(&err)
+                };
                 let mut adopt_route = |ui: &mut dyn TurnUi| {
-                    rate_limited && quota_failures.adopt(ui, config, failover, &err, session)
+                    (rate_limited || retryable)
+                        && retry_routes.adopt(ui, config, failover, trigger, session)
                 };
                 if adopt_route(ui) {
                     return Ok(RetryOutcome::RouteChanged {
@@ -2168,7 +2262,7 @@ fn call_model_with_system_retries(
                     // threshold strikes on the same endpoint.
                     return Err(err);
                 }
-                if failover_available && is_retryable_model_system_error(&err) {
+                if failover_available && retryable {
                     // Threshold failover: rate-limit errors switch after a few
                     // consecutive strikes (hour-scale quota windows); other
                     // retryable system errors after a longer run. Between

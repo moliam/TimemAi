@@ -200,8 +200,8 @@ pub use interaction::{
     parse_parallel_tool_calls, parse_tool_call_mode, AssistantContinuation,
     CapabilityProbeIdentity, CapabilityProbeSource, InteractionConfig, InteractionProfile,
     ModelImagePart, ModelInteractionRequest, NativeExchange, NativeToolCall, NativeToolChoice,
-    NativeToolResult, ParallelToolCalls, PersistedCapabilityProbe, ToolCallMode, ToolDefinition,
-    DEFAULT_MAX_TOOL_CALLS_PER_RESPONSE,
+    NativeToolResult, ParallelToolCalls, PersistedCapabilityProbe, PreferredEndpointAttempt,
+    ToolCallMode, ToolDefinition, DEFAULT_MAX_TOOL_CALLS_PER_RESPONSE,
 };
 pub use model_api::{
     build_model_request, build_model_request_with_reasoning, default_api_protocol,

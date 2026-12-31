@@ -1684,6 +1684,12 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 连带修正 e2e 既有缺陷（Kimi 卡点解除后首次暴露）：`verifyReasoningChecks` 对每个 chip 无条件取 mark 矩形，但 `styles.css` 对 `data-enabled="false"` 的 check 用 `display:none`（矩形全 0）；`reasoningPanel()` 在 `fresh()` 后无模板、`allowed_reasoning` 为空时 7 个候选全 disabled → `r.top>=box.top` 恒假。修法：按 `data-enabled` 分流——enabled 档保留原「选中可见 + 右上角不压文字」几何断言，disabled 档断言 mark `display:none`、`.endpoint-reasoning-chip-state` 提示存在且不溢出 chip；全 disabled 是合法样本（无模板新草稿），不再要求存在选中档。
 - 验证（真实 Chrome + 隔离 Host，基线 Rust 3d753cc4 + 当前 dist）：`catalog-endpoint-e2e.mjs` **8/8 PASS**（top actions、Kimi Code save/reopen、reasoning chips/adaptive/three rows、narrow sticky、narrow reasoning、cancel discards、catalog constraints、Zhipu templates）——修复前在 Kimi 处稳定超时，其后段落从未执行到；解除后无其他被掩盖回归。
 
+## 2026-12-31 主动改选首选接入点优先尝试一次
+
+- 触发背景：Agent 已从旧 A 改选新 B，但旧请求 503 按 10 秒间隔重试到 100 次，同轮仍不尝试 B。根因是 Core 只在 429 后查看新路由，Host 的冷却优先选择又会跳过新首选；这是机制缺陷，不是界面显示问题。
+- 行为：用户显式改选链首时 Host 在首个配置附带共享的一次性待尝试标记，只由下一次正式模型请求消费；刷新同一首选、调备用、自动探测、共享定义编辑不产生或续期，改选/解绑/删除或同首选新配置在发出前可覆盖未消费选择。正常输出的请求不被打断，不探测、不重播工具，Stop 仍取消；503 保留备用链并原阈值退避，真实 429 仍按本轮耗尽和冷却过滤。异步刷新携带提交时代次，过期刷新不得写回旧顺序。
+- 测试看护：`core/agent/tests/unit/session_runtime_tests.rs` 新增 `preferred_retry_*` 7 例（一次性越冷却、需新选择而不是普通刷新、两种退避、未发出改选/刷新/解绑、普通装配时切换、429 后临时终击不复活、取消不消费）；`applications/timem/tests/unit/web_host_tests.rs` 新增 `preferred_endpoint_switch_*` 6 例走真实 Host 命令 + Worker + 模型边界（请求途中切 B、手选冷却 B 先于备用、503 退避中仅改备用不唤醒而提首唤醒、自动刷新到消费前仍 B 且消费后回原策略、连续 B→C 只真实请求 C、旧代次刷新被拒）。
+
 ## 2026-12-31 接入点切换、调档归因与邮件唤醒
 
 - `request_reasoning_marks_only_effective_model_steps_under_the_same_policy`、`projection_contract_tests`、`model_endpoints.test.ts` 与 `session-insights-acceptance.mjs`：只看 Core 的 `model_adjusted` 与匹配的当前请求，取代此前按差值推测的 `reasoningLevelIsTransient`。`headerReasoning` 覆盖主 Max 限流转备 High、关键请求、实际调档、旧版本、结束和刷新。

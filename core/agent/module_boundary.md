@@ -69,6 +69,14 @@ For local command admission, start with `cargo test --locked -p agent_core --lib
   an unanswered retry on the same endpoint. Success, a non-quota response,
   dispatch on a new route, or Stop clears it. Repeated identical failures
   produce no new projection; finished Turns have no active-request state.
+- Only formal model dispatch consumes the Host's shared, one-shot explicit
+  primary selection. It can supersede a retryable failure, backoff, or an
+  unsent retry route, even if cooled or quota-exhausted this round. Probes,
+  cancelled preparations and same-selection refreshes do not spend or renew
+  it. Recheck at dispatch: a newer batch can edit or revoke an unsent pick.
+  A transient failure does not exhaust standbys; an ordinary refresh cannot
+  revive quota failures on a later transient failover. Chain reloads share a
+  round-local bound independent of the number of distinct quota failures.
 - A stable host-adapter surface for both deployment shapes: a simple synchronous
   host may call Core and render the projection directly; an asynchronous,
   reconnectable, or remote UI may place a reconnectable Bridge in front of

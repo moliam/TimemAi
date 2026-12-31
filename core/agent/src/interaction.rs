@@ -132,6 +132,26 @@ pub struct PersistedCapabilityProbe {
     pub reason: String,
 }
 
+/// One explicit change of first choice, shared by the Host and its latest
+/// route snapshots. A configuration refresh is not a model dispatch. Copies
+/// compare by identity, never by mutable state. Not persisted or sent on wire.
+#[derive(Clone, Debug, Default)]
+pub struct PreferredEndpointAttempt(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl PreferredEndpointAttempt {
+    pub fn is_pending(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl PartialEq for PreferredEndpointAttempt {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PreferredEndpointAttempt {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionConfig {
     /// Stable Host-owned route identity. Unlike capability-probe metadata this
@@ -142,6 +162,8 @@ pub struct InteractionConfig {
     /// on failover so late switch notifications cannot undo a newer binding.
     /// Independent of the manual reasoning selection; never sent to a model.
     pub model_route_revision: u64,
+    /// Only present on the explicitly selected first route, never a standby.
+    pub preferred_attempt: Option<PreferredEndpointAttempt>,
     /// Host availability at route commit. Ordinary failover policy is
     /// unchanged; a cooled route cannot accelerate a quota retry.
     pub rate_limit_cooldown: bool,
@@ -172,11 +194,26 @@ pub struct InteractionConfig {
     pub reasoning_selection_revision: u64,
 }
 
+impl InteractionConfig {
+    pub fn has_pending_preference(&self) -> bool {
+        self.preferred_attempt
+            .as_ref()
+            .is_some_and(PreferredEndpointAttempt::is_pending)
+    }
+
+    pub(crate) fn mark_preference_attempted(&self) {
+        if let Some(attempt) = &self.preferred_attempt {
+            attempt.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl Default for InteractionConfig {
     fn default() -> Self {
         Self {
             model_endpoint_id: None,
             model_route_revision: 0,
+            preferred_attempt: None,
             rate_limit_cooldown: false,
             // Direct programmatic construction keeps the historical inline
             // behavior. Host configuration explicitly selects Auto so test

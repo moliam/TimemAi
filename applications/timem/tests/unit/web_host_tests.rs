@@ -21873,6 +21873,7 @@ struct EndpointRequestBoundaryModel {
     release: std::sync::mpsc::Receiver<()>,
     calls: usize,
     protocol_repair_calls: usize,
+    first_error: Option<&'static str>,
     rate_limited_models: Vec<String>,
 }
 
@@ -21892,6 +21893,9 @@ impl ModelClient for EndpointRequestBoundaryModel {
         self.release
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("endpoint_boundary_release_failed:{error}"))?;
+        if let Some(error) = self.first_error.take() {
+            return Err(error.to_string());
+        }
         if self.rate_limited_models.contains(&config.model) {
             return Err("model_http_429: endpoint boundary rate limited".to_string());
         }
@@ -21908,6 +21912,28 @@ impl ModelClient for EndpointRequestBoundaryModel {
             truncated: false,
         })
     }
+}
+
+// Set up a binding without issuing a manual preference. Tests of explicit
+// switches go through the real command handlers instead.
+fn apply_model_endpoint_chain(
+    state: &AppState,
+    session_id: &str,
+    chain: &[String],
+) -> Result<WebSessionRuntimeProfile, String> {
+    let revision = state.sessions.lock().unwrap()[session_id]
+        .runtime
+        .standby_routes
+        .revision;
+    refresh_model_endpoint_chain(state, session_id, chain, revision)
+}
+
+fn apply_model_endpoint(
+    state: &AppState,
+    session_id: &str,
+    endpoint_id: &str,
+) -> Result<WebSessionRuntimeProfile, String> {
+    apply_model_endpoint_chain(state, session_id, &[endpoint_id.to_owned()])
 }
 
 fn endpoint_boundary_input(id: &str, effort: &str) -> ModelEndpointInput {
@@ -21979,6 +22005,26 @@ fn register_endpoint_boundary_worker(
     release: std::sync::mpsc::Receiver<()>,
     worker_dir: &Path,
 ) -> String {
+    register_endpoint_boundary_model(
+        state,
+        worker_dir,
+        EndpointRequestBoundaryModel {
+            captured,
+            entered,
+            release,
+            calls: 0,
+            protocol_repair_calls: 2,
+            first_error: None,
+            rate_limited_models: Vec::new(),
+        },
+    )
+}
+
+fn register_endpoint_boundary_model(
+    state: &AppState,
+    worker_dir: &Path,
+    model: EndpointRequestBoundaryModel,
+) -> String {
     let session_id = unique_web_id("endpoint_boundary_session");
     let context_id = test_context_id(&session_id);
     std::fs::create_dir_all(worker_dir).unwrap();
@@ -22006,14 +22052,7 @@ fn register_endpoint_boundary_worker(
             context_id.clone(),
             Some("Endpoint boundary".to_string()),
             None,
-            EndpointRequestBoundaryModel {
-                captured,
-                entered,
-                release,
-                calls: 0,
-                protocol_repair_calls: 2,
-                rate_limited_models: Vec::new(),
-            },
+            model,
         )
         .unwrap();
     let mut session = test_web_session(&session_id, 0, "Endpoint boundary".to_string());
@@ -22482,6 +22521,314 @@ fn session_reasoning_effort_applies_at_the_next_api_request_without_mutating_end
     let _ = std::fs::remove_dir_all(root);
 }
 
+const BOUNDARY_A: &str = "endpoint-boundary-a";
+const BOUNDARY_B: &str = "endpoint-boundary-b";
+
+struct PreferredEndpointBoundary {
+    state: AppState,
+    root: PathBuf,
+    session_id: String,
+    captured: Arc<Mutex<Vec<ModelServiceConfig>>>,
+    requests: std::sync::mpsc::Receiver<usize>,
+    resume: std::sync::mpsc::Sender<()>,
+}
+
+impl PreferredEndpointBoundary {
+    fn new(first_error: Option<&'static str>) -> Self {
+        let state = routing_test_state();
+        let root = std::env::temp_dir().join(unique_web_id("timem_web_preferred_retry"));
+        set_test_mem(&state, root.clone(), ".test_mem");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (entered, requests) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let session_id = register_endpoint_boundary_model(
+            &state,
+            &root.join("worker"),
+            EndpointRequestBoundaryModel {
+                captured: Arc::clone(&captured),
+                entered,
+                release,
+                calls: 0,
+                protocol_repair_calls: 0,
+                first_error,
+                rate_limited_models: Vec::new(),
+            },
+        );
+
+        upsert_model_endpoint(&state, endpoint_boundary_input(BOUNDARY_A, "medium")).unwrap();
+        upsert_model_endpoint(&state, endpoint_boundary_input(BOUNDARY_B, "low")).unwrap();
+
+        let boundary = Self {
+            state,
+            root,
+            session_id,
+            captured,
+            requests,
+            resume,
+        };
+        boundary.apply(BOUNDARY_A);
+        boundary
+    }
+
+    fn apply(&self, id: &str) {
+        handle_command(
+            &self.state,
+            TEST_PORT,
+            ClientCommand::ModelEndpointApply {
+                session_id: self.session_id.clone(),
+                endpoint_id: id.into(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn apply_chain(&self, first: &str, second: &str) {
+        handle_command(
+            &self.state,
+            TEST_PORT,
+            ClientCommand::ModelEndpointChainApply {
+                session_id: self.session_id.clone(),
+                endpoint_ids: vec![first.into(), second.into()],
+            },
+        )
+        .unwrap();
+    }
+
+    fn expect_request(&self, n: usize, id: &str) {
+        assert_eq!(
+            self.requests.recv_timeout(Duration::from_secs(3)).unwrap(),
+            n
+        );
+        let calls = self.captured.lock().unwrap();
+        assert_eq!(
+            calls[n - 1].interaction.model_endpoint_id.as_deref(),
+            Some(id)
+        );
+    }
+
+    fn shutdown(&self) {
+        let manager = std::mem::take(&mut *self.state.manager.lock().unwrap());
+        manager.shutdown_all().unwrap();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn preferred_endpoint_switch_rejects_late_refresh_of_previous_binding() {
+    let boundary = PreferredEndpointBoundary::new(Some("model_http_503: overloaded"));
+    let state = &boundary.state;
+    let id = &boundary.session_id;
+    submit_turn(state, id, "ignore late refresh".into()).unwrap();
+    boundary.expect_request(1, BOUNDARY_A);
+    // Model a background probe that read the old binding before the edit,
+    // and resumes only after the new preference is durable.
+    let snapshot = || {
+        let sessions = state.sessions.lock().unwrap();
+        let runtime = &sessions[id].runtime;
+        (
+            runtime.model_endpoint_ids.clone(),
+            runtime.standby_routes.revision,
+        )
+    };
+    let (old, revision) = snapshot();
+    boundary.apply(BOUNDARY_B);
+    let committed = snapshot();
+    for stale in [old, vec![]] {
+        let profile = refresh_model_endpoint_chain(state, id, &stale, revision).unwrap();
+        assert_eq!(
+            profile.active_model_endpoint_id.as_deref(),
+            Some(BOUNDARY_B)
+        );
+        assert_eq!(snapshot(), committed);
+    }
+    let stored = current_session_store(state)
+        .unwrap()
+        .load_session(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.model_endpoint_ids, [BOUNDARY_B]);
+    boundary.resume.send(()).unwrap();
+    boundary.expect_request(2, BOUNDARY_B);
+    boundary.resume.send(()).unwrap();
+    drive_endpoint_boundary_turn_until_ready(state, id);
+    boundary.shutdown();
+}
+
+#[test]
+fn preferred_endpoint_switch_during_inflight_503_retries_on_new_endpoint() {
+    exercise_preferred_endpoint_retry(PreferredEndpointSwitch::InFlight);
+}
+
+#[test]
+fn preferred_endpoint_switch_tries_cooling_primary_before_standby_after_503() {
+    exercise_preferred_endpoint_retry(PreferredEndpointSwitch::CoolingPrimary);
+}
+
+#[test]
+fn preferred_endpoint_switch_but_not_standby_edit_wakes_503_backoff() {
+    exercise_preferred_endpoint_retry(PreferredEndpointSwitch::DuringBackoff);
+}
+
+enum PreferredEndpointSwitch {
+    InFlight,
+    CoolingPrimary,
+    DuringBackoff,
+}
+
+fn exercise_preferred_endpoint_retry(switch: PreferredEndpointSwitch) {
+    let boundary = PreferredEndpointBoundary::new(Some("model_http_503: overloaded"));
+    let state = &boundary.state;
+    let session_id = &boundary.session_id;
+    let turn = submit_turn(state, session_id, "retry the same Turn".into()).unwrap();
+    boundary.expect_request(1, BOUNDARY_A);
+    assert_eq!(
+        boundary.captured.lock().unwrap()[0].model,
+        "boundary-model-a"
+    );
+    match switch {
+        PreferredEndpointSwitch::InFlight => {
+            boundary.apply(BOUNDARY_B);
+            boundary.resume.send(()).unwrap();
+        }
+        PreferredEndpointSwitch::CoolingPrimary => {
+            assert!(mark_endpoint_rate_limited(state, BOUNDARY_B, now_ms()));
+            boundary.apply_chain(BOUNDARY_B, BOUNDARY_A);
+            boundary.resume.send(()).unwrap();
+        }
+        PreferredEndpointSwitch::DuringBackoff => {
+            boundary.resume.send(()).unwrap();
+            // Synchronize on the real retry event instead of guessing when A failed.
+            let start = Instant::now();
+            let mut retrying = false;
+            while !retrying {
+                for (sid, context, worker, event) in drain_worker_events(state) {
+                    if let CoreSessionWorkerEvent::ModelRetry { error, delay, .. } = &event {
+                        assert_eq!(&sid, session_id);
+                        assert!(error.contains("model_http_503"), "{error}");
+                        assert!(*delay > Duration::from_secs(5));
+                        retrying = true;
+                    }
+                    handle_scoped_worker_event(state, &sid, &context, &worker, event);
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "no 503 retry event"
+                );
+                if !retrying {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            // Adding only a standby must not restart A or dispatch B. Allow
+            // several 100 ms retry checks, then explicitly promote B.
+            boundary.apply_chain(BOUNDARY_A, BOUNDARY_B);
+            assert_eq!(
+                boundary.requests.recv_timeout(Duration::from_millis(400)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            boundary.apply_chain(BOUNDARY_B, BOUNDARY_A);
+        }
+    }
+
+    // A's 503 must neither keep the old ten-second delay nor retry A.
+    boundary.expect_request(2, BOUNDARY_B);
+    boundary.resume.send(()).unwrap();
+    drive_endpoint_boundary_turn_until_ready(state, session_id);
+    boundary.shutdown();
+    let calls = boundary.captured.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].model, "boundary-model-b");
+    assert_eq!(calls[1].base_url, "https://boundary-b.example.test/v1");
+    assert_eq!(
+        calls[1].openai_compatible.reasoning_effort.as_deref(),
+        Some("low")
+    );
+    let sessions = state.sessions.lock().unwrap();
+    let session = &sessions[session_id];
+    assert_eq!(session.turns.len(), 1);
+    assert_eq!(session.turns[0].turn_id, turn.turn_id);
+    assert_eq!(
+        session.turns[0].final_answer.as_deref(),
+        Some("request complete")
+    );
+    assert_eq!(
+        session.runtime_profile.active_model_endpoint_id.as_deref(),
+        Some(BOUNDARY_B)
+    );
+}
+
+#[test]
+fn preferred_endpoint_switch_survives_idle_refresh_until_one_real_attempt() {
+    exercise_idle_endpoint_preference(None);
+}
+
+#[test]
+fn preferred_endpoint_switch_before_dispatch_uses_only_the_last_selection() {
+    exercise_idle_endpoint_preference(Some("endpoint-boundary-c"));
+}
+
+fn exercise_idle_endpoint_preference(replacement: Option<&str>) {
+    // Rejected credentials cause immediate failover without either a success
+    // or a fresh quota failure changing B's existing cooldown.
+    let boundary = PreferredEndpointBoundary::new(
+        replacement
+            .is_none()
+            .then_some("model_http_401: invalid credentials"),
+    );
+    let state = &boundary.state;
+    let session_id = &boundary.session_id;
+    let (a, b) = (BOUNDARY_A, BOUNDARY_B);
+    let since = now_ms().saturating_sub(1_000);
+    assert!(mark_endpoint_rate_limited(state, b, since));
+    let assert_cooling = || {
+        let health = state.model_endpoint_health.lock().unwrap();
+        assert_eq!(health[b].rate_limited_since_ms, Some(since));
+        assert!(!health[b].probing);
+        assert!(health[b].last_probe_ms.is_none());
+    };
+    boundary.apply(b);
+    boundary.apply_chain(b, a);
+    refresh_bound_model_endpoint(state, session_id).unwrap();
+    if let Some(c) = replacement {
+        let mut endpoint = endpoint_boundary_input(c, "medium");
+        endpoint.name = "Boundary C".into();
+        endpoint.model = "boundary-model-c".into();
+        endpoint.base_url = "https://boundary-c.example.test/v1".into();
+        upsert_model_endpoint(state, endpoint).unwrap();
+        boundary.apply(c);
+    }
+    assert_cooling();
+    assert!(boundary.captured.lock().unwrap().is_empty());
+    let expect_call = |n: usize, id: &str| {
+        boundary.expect_request(n, id);
+        boundary.resume.send(()).unwrap();
+    };
+    submit_turn(state, session_id, "use pending preference".into()).unwrap();
+    expect_call(1, replacement.unwrap_or(b));
+    if replacement.is_none() {
+        expect_call(2, a);
+    }
+    drive_endpoint_boundary_turn_until_ready(state, session_id);
+    assert_cooling();
+    if replacement.is_none() {
+        // B is still first on the saved chain, but its one attempt was spent.
+        refresh_bound_model_endpoint(state, session_id).unwrap();
+        let chain = state.sessions.lock().unwrap()[session_id]
+            .runtime
+            .model_endpoint_ids
+            .clone();
+        assert_eq!(chain, [b, a]);
+        submit_turn(state, session_id, "use healthy route".into()).unwrap();
+        expect_call(3, a);
+        drive_endpoint_boundary_turn_until_ready(state, session_id);
+        assert_cooling();
+    }
+    boundary.shutdown();
+    assert_eq!(
+        boundary.captured.lock().unwrap().len(),
+        if replacement.is_some() { 1 } else { 3 }
+    );
+}
+
 #[test]
 fn chain_standby_edits_and_cooldown_apply_at_the_next_api_request_boundary() {
     let state = routing_test_state();
@@ -22698,6 +23045,7 @@ fn rate_limit_failover_projects_the_committed_current_endpoint() {
                 release: release_rx,
                 calls: 0,
                 protocol_repair_calls: 0,
+                first_error: None,
                 rate_limited_models: vec!["boundary-model-a".to_string()],
             },
         )

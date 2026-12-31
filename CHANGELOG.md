@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- An explicit change of an Agent's first model endpoint is tried on the next real model request, including after a 503 retry or while cooling, without interrupting a healthy response, replaying tools, or bypassing Stop. Same-preference refreshes, standby edits, and stale background probes do not consume or overwrite the choice; ordinary quota and transient backoff policies stay in force.
 - Show the actual failover route in the session profile and `self get`. Mark temporary reasoning changes only when a model adjustment affected the request, not for ordinary fallback or critical requests.
 - Report a missing model endpoint when a local mail recipient cannot start, rather than claiming delivery and waiting for a read timeout.
 
