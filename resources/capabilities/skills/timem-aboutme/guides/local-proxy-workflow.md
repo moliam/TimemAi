@@ -17,11 +17,9 @@ Confirm downloads, installation, and service changes before doing them. Connecti
 
 Keep Codex intact; the user signs in through its supported interactive flow. Create a distinct random proxy token in an owner-only file (private directory, mode 0600 or equivalent); protect configs containing it too. Never read the user's login credentials or expose the proxy token in output, arguments or share codes.
 
-Run one supervised service for many requests, not one CLI per request. Verify startup and the listener in the foreground. For a resident proxy, use a service manager with an explicit config path, bounded logs, restart backoff/rate limit and no duplicate instances. Check restart and logout separately; stage a replacement before stopping the old service when possible, and restore the old service if replacement fails.
+Use one supervised service, not a CLI per call. Check the foreground listener first. Pin config path; bound logs and restart rate; avoid duplicates. Test restart and logout separately. Stage replacements first where possible; restore on failure. Prefer streaming OpenAI Responses with native tools when supported.
 
-For compatible Codex models prefer OpenAI Responses with streaming and native tools. Use the routes and capabilities below to choose and validate the endpoint.
-
-**Improve prompt cache hits (缓存命中).** If supported, enable per-conversation sticky routing: keep account, model and protocol stable instead of rotating per call. Preserve system prefix and tool order; keep volatile data at the end. Where both hops support `prompt_cache_key`, preserve a stable, user/conversation-scoped key. Never share it, force a global key or invent endpoint fields. Leave `prompt_cache_retention` at provider default.
+**Improve prompt cache hits (缓存命中).** Keep a working single-account route; for pools enable per-conversation affinity if supported. Avoid rotating account, model or protocol per call. Preserve Timem’s static prefix and appended deltas, tool definitions and order; keep timestamps/random IDs out of the prefix. Heartbeats and retries aid reliability, not caching. Timem sends no `prompt_cache_key` by default. If proxy and upstream support one, preserve a stable user/conversation-scoped key. Never share it or set a global key. Leave `prompt_cache_retention` at provider default.
 
 ### Tune only for a diagnosed failure
 

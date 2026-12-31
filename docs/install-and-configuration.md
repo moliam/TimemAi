@@ -221,7 +221,9 @@ In Web model endpoint settings, open **我要搭建 codex接入点** to prepare 
 
 The guide gives you a one-line share code and readable settings **before** offering a save. You can stop there, rename `Codex_CLI`, or choose another absolute MEM directory. Confirm the Host's active MEM (normally `~/.timem/mem`, or the exact custom `--space` directory). The guided create checks that space for collisions: `Codex_CLI_20261231`, then `Codex_CLI_20261231_2` for a second collision on that date. Manual import has its own naming policy. Do not import again after a successful save.
 
-A share code transfers public settings, not a warm prompt cache. After import or direct save, use the guide’s consent-based comparison of consecutive requests. Missing upstream usage can look like zero; see [cache reporting](model-endpoint-architecture.md#用量与缓存透传).
+For Codex prompt caching, keep a working single-account route or use conversation affinity in a multi-account pool when supported. Keep the same Agent, model and protocol for related work. Timem separates stable instructions from incremental messages: preserve that prefix and the order of unchanged tools. Do not inject per-request IDs or clocks into the prefix. Do not freeze real tool updates for the sake of caching. A retry limit is not account affinity, and keeping a connection open is not a cache guarantee.
+
+A share code transfers public settings, not a warm prompt cache. Timem does not currently inject `prompt_cache_key` or `prompt_cache_retention` into Codex requests. Do not use reasoning extensions to add them. Whether a proxy generates a scoped key depends on its version and configuration. After import or direct save, use the guide’s consent-based comparison of consecutive requests. Missing upstream usage can look like zero; see [cache reporting](model-endpoint-architecture.md#用量与缓存透传).
 
 Packaged regression: run `node scripts/codex_guide_smoke.mjs <absolute-path-to-timem>` from the development tree against an isolated release binary, with a loopback-only network namespace on Linux. The executable itself runs outside the tree with an empty PATH and a fresh HOME.
 
