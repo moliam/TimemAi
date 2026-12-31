@@ -63,6 +63,7 @@ fn manual_compact_ui(
     let (_reply_tx, reply_rx) = std::sync::mpsc::channel();
     let mailbox = Arc::new(Mutex::new(SupplementMailbox {
         resident_work_refresh: None,
+        live_mcp: LiveMcpRefresh::default(),
         accepting: true,
         queue: Vec::new(),
     }));
@@ -166,6 +167,7 @@ fn manual_compact_queue_rejects_closed_mailbox() {
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: false,
             queue: Vec::new(),
         })),
@@ -192,6 +194,7 @@ fn failed_durable_supplement_append_releases_command_id_for_retry() {
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: true,
             queue: Vec::new(),
         })),
@@ -239,6 +242,7 @@ fn failed_runtime_update_notification_rolls_back_pending_update() {
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: false,
             queue: Vec::new(),
         })),
@@ -283,6 +287,7 @@ fn recovered_turn_batch_rejects_duplicate_ids_and_rolls_back_closed_send() {
         event_tx: std::sync::mpsc::channel().0,
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: false,
             queue: Vec::new(),
         })),
@@ -2695,6 +2700,7 @@ fn external_reply_ui_fixture() -> (
         worker_id: "worker_0".to_string(),
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: true,
             queue: Vec::new(),
         })),
@@ -2749,6 +2755,7 @@ fn wait_event_ui_fixture_with_events() -> (
         worker_id: "worker_0".to_string(),
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: true,
             queue: Vec::new(),
         })),
@@ -4426,6 +4433,7 @@ fn toolgen_approval_topic_keeps_session_context_and_worker_scope() {
         worker_id: "worker_0".to_string(),
         supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
             resident_work_refresh: None,
+            live_mcp: LiveMcpRefresh::default(),
             accepting: false,
             queue: Vec::new(),
         })),
@@ -8366,6 +8374,255 @@ fn queued_mcp_update_is_applied_before_the_next_user_turn_prompt() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn live_mcp_next_request_can_invoke_and_then_remove_tools_in_both_modes() {
+    use agent_core::capability::CapabilityRegistry;
+    use agent_core::mcp::{McpRuntime, McpServerConfig, McpTransportConfig};
+    use agent_core::{ModelInteractionRequest, NativeToolCall, ToolCallMode};
+    use serde_json::json;
+
+    const TOOL: &str = "mcp_fixture__echo";
+    const MARKER: &str = "LIVE_MCP_RESULT_31";
+    const INSTRUCTIONS: &str = "LIVE_MCP_INSTRUCTIONS_31";
+    struct GatedModel {
+        requests: Sender<ModelInteractionRequest>,
+        responses: Receiver<LlmResponse>,
+    }
+    impl ModelClient for GatedModel {
+        fn call_model(
+            &mut self,
+            _: &ModelServiceConfig,
+            _: &str,
+            _: &std::path::Path,
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            unreachable!("verify the actual model request")
+        }
+        fn call_model_interaction(
+            &mut self,
+            _: &ModelServiceConfig,
+            request: &ModelInteractionRequest,
+            _: &std::path::Path,
+            _: &mut dyn FnMut() -> bool,
+        ) -> Result<LlmResponse, String> {
+            self.requests
+                .send(request.clone())
+                .map_err(|_| "fixture closed")?;
+            self.responses
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|err| err.to_string())
+        }
+    }
+    let action_response = |mode, id: &str, name: &str, args: serde_json::Value| {
+        let mut response = LlmResponse {
+            tool_calls: Vec::new(),
+            content: String::new(),
+            model_name: "fixture".into(),
+            usage: UsageStats::zero(),
+            truncated: false,
+        };
+        if mode == ToolCallMode::Native {
+            response.tool_calls.push(NativeToolCall {
+                assistant_continuation: None,
+                id: id.into(),
+                name: name.into(),
+                raw_arguments: args.to_string(),
+                arguments: args,
+            });
+        } else if name == "task_finished" {
+            response.content =
+                json!({"status":"ALL_FINISHED","final_answer":args["summary"]}).to_string();
+        } else {
+            response.content =
+                json!({"status":"working","working_still_action":[{(name):args}]}).to_string();
+        }
+        response
+    };
+    let config_server = McpServerConfig {
+        id: "fixture".into(),
+        name: "Fixture".into(),
+        enabled: true,
+        default_enabled: false,
+        request_timeout_ms: 2_000,
+        transport: McpTransportConfig::Stdio {
+            command: "/bin/sh".into(),
+            env: BTreeMap::new(),
+            args: vec!["-c".into(), r#"
+while IFS= read -r line; do
+  case "$line" in
+    *\"method\":\"initialize\"*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"instructions":"LIVE_MCP_INSTRUCTIONS_31"}}' ;;
+    *\"method\":\"tools/list\"*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Live echo","inputSchema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}]}}' ;;
+    *\"method\":\"tools/call\"*\"value\":\"sentinel\"*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"LIVE_MCP_RESULT_31"}]}}' ;;
+  esac
+done
+"#.into()],
+        },
+    };
+    for mode in [ToolCallMode::Native, ToolCallMode::Inline] {
+        let dir = tmp_dir(&format!("live_mcp_{mode:?}"));
+        let core = AgentCore::new(
+            "{{ response_protocol }}\n{{TOOL_CATALOG}}",
+            CoreProfile {
+                model: "test-model".into(),
+            },
+            &dir,
+        );
+        let mut config = test_config();
+        config.interaction.tool_call_mode = mode;
+        let (requests, rx) = mpsc::channel();
+        let (tx, responses) = mpsc::channel();
+        let worker = CoreSessionWorker::spawn_with_model_client(
+            core,
+            config,
+            test_worker_config(&dir, "live_mcp", 0),
+            GatedModel {
+                requests,
+                responses,
+            },
+        );
+        let handle = worker.handle();
+        let request = || {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("model request")
+        };
+        let respond = |id, name, args| tx.send(action_response(mode, id, name, args)).unwrap();
+        handle
+            .run_turn("Exercise the authorized live MCP change.", None)
+            .unwrap();
+        let first = request();
+        assert!(!first.tools.iter().any(|tool| tool.name == TOOL));
+        assert!(!first
+            .rendered_prompt
+            .contains("## Current MCP Capabilities"));
+        let turn_id = loop {
+            if let CoreSessionWorkerEvent::TurnStarted { turn_id, .. } = worker
+                .events()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+            {
+                break turn_id;
+            }
+        };
+        let runtime = McpRuntime::default();
+        let discovered = runtime.connect_with_capabilities(&config_server).unwrap();
+        let instructions =
+            BTreeMap::from([(config_server.id.clone(), discovered.instructions.unwrap())]);
+        let stage = |id: &str, tools, instructions| {
+            handle.refresh_mcp_for_turn(
+                id,
+                CapabilityRegistry::builtin(),
+                runtime.clone(),
+                vec![config_server.clone()],
+                tools,
+                instructions,
+            )
+        };
+        assert_eq!(
+            stage("stale-turn", discovered.tools.clone(), instructions.clone()).unwrap_err(),
+            "live_mcp_turn_not_active"
+        );
+        stage(&turn_id, discovered.tools.clone(), instructions.clone()).unwrap();
+        // A later malformed snapshot must not replace the already admitted one.
+        let mut invalid = discovered.tools;
+        invalid[0].input_schema = json!({"type":"array"});
+        assert!(stage(&turn_id, invalid, instructions)
+            .unwrap_err()
+            .ends_with(":mcp_input_schema_must_be_object"));
+        let fixture = dir.join("read.txt");
+        std::fs::write(&fixture, "fixture").unwrap();
+        respond("before_enable", "readfile", json!({"path":fixture}));
+        let enabled = request();
+        if mode == ToolCallMode::Native {
+            let tool = enabled.tools.iter().find(|tool| tool.name == TOOL).unwrap();
+            assert_eq!(tool.input_schema["required"], json!(["value"]));
+            assert!(tool.description.contains(INSTRUCTIONS));
+        } else {
+            assert!(enabled.tools.is_empty());
+            assert!(enabled
+                .rendered_prompt
+                .split_once("## Current MCP Capabilities")
+                .unwrap()
+                .1
+                .contains(TOOL));
+            assert!(enabled.rendered_prompt.contains(INSTRUCTIONS));
+        }
+        respond("mcp_echo_proof", TOOL, json!({"value":"sentinel"}));
+        let invoked = request();
+        if mode == ToolCallMode::Native {
+            let result = invoked
+                .native_exchanges
+                .iter()
+                .flat_map(|exchange| &exchange.results)
+                .find(|result| result.call_id == "mcp_echo_proof")
+                .unwrap();
+            assert!(!result.is_error && result.content.contains(MARKER));
+        } else {
+            assert!(invoked.rendered_prompt.contains(MARKER));
+        }
+        handle
+            .refresh_mcp_for_turn(
+                &turn_id,
+                CapabilityRegistry::builtin(),
+                runtime,
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        respond("before_disable", "readfile", json!({"path":fixture}));
+        let disabled = request();
+        assert!(!disabled.tools.iter().any(|tool| tool.name == TOOL));
+        assert!(!disabled
+            .rendered_prompt
+            .contains("## Current MCP Capabilities"));
+        assert!(disabled.rendered_prompt.contains("MCP update:"));
+        respond(
+            "finish",
+            "task_finished",
+            json!({"summary":"LIVE_MCP_DONE"}),
+        );
+        loop {
+            match worker
+                .events()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+            {
+                CoreSessionWorkerEvent::TurnFinished {
+                    turn_id: finished,
+                    outcome,
+                } => {
+                    assert_eq!(finished, turn_id);
+                    assert_eq!(outcome.text, "LIVE_MCP_DONE");
+                    break;
+                }
+                CoreSessionWorkerEvent::ModelError { error } => {
+                    panic!("unexpected model error: {error}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            handle
+                .refresh_mcp_for_turn(
+                    &turn_id,
+                    CapabilityRegistry::builtin(),
+                    McpRuntime::default(),
+                    Vec::new(),
+                    Vec::new(),
+                    BTreeMap::new()
+                )
+                .unwrap_err(),
+            "live_mcp_turn_not_active"
+        );
+        worker.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// Background exit topic must arrive while the model call is still blocked
 /// (event-driven push from the job supervisor thread), without waiting for
 /// the next model-request prompt build or the idle poll.
@@ -8551,6 +8808,7 @@ fn model_response_event_carries_debug_reasoning_for_the_matching_round() {
             worker_id: "worker_0".to_string(),
             supplement_mailbox: Arc::new(Mutex::new(SupplementMailbox {
                 resident_work_refresh: None,
+                live_mcp: LiveMcpRefresh::default(),
                 accepting: true,
                 queue: Vec::new(),
             })),
@@ -9680,6 +9938,7 @@ fn cancel_closes_the_supplement_mailbox_at_once_and_the_next_turn_reopens_it() {
         .expect("first turn should be accepted");
     // Cancel only lands on a worker that is inside the model request: wait
     // for that request before asserting anything about the cancel.
+    let mut first_turn_id = None;
     loop {
         match worker
             .events()
@@ -9687,8 +9946,8 @@ fn cancel_closes_the_supplement_mailbox_at_once_and_the_next_turn_reopens_it() {
             .expect("first model request should arrive")
         {
             CoreSessionWorkerEvent::ModelRequest { .. } => break,
-            CoreSessionWorkerEvent::TurnStarted { .. }
-            | CoreSessionWorkerEvent::TurnProjection(_)
+            CoreSessionWorkerEvent::TurnStarted { turn_id, .. } => first_turn_id = Some(turn_id),
+            CoreSessionWorkerEvent::TurnProjection(_)
             | CoreSessionWorkerEvent::Topics(_)
             | CoreSessionWorkerEvent::ModelRequestCompleted { .. }
             | CoreSessionWorkerEvent::ModelResponseParsed { .. } => {}
@@ -9700,7 +9959,27 @@ fn cancel_closes_the_supplement_mailbox_at_once_and_the_next_turn_reopens_it() {
         "the live turn accepts a supplement"
     );
 
+    let first_turn_id = first_turn_id.expect("Turn starts before its model request");
+    let stage_mcp = || {
+        handle.refresh_mcp_for_turn(
+            &first_turn_id,
+            agent_core::capability::CapabilityRegistry::builtin(),
+            agent_core::mcp::McpRuntime::default(),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+    };
+    stage_mcp().expect("the first Turn is open");
     handle.cancel_current_turn();
+    assert_eq!(stage_mcp().unwrap_err(), "live_mcp_turn_not_active");
+    assert!(handle
+        .supplement_mailbox
+        .lock()
+        .unwrap()
+        .live_mcp
+        .pending
+        .is_none());
     // The cancel itself closes the entrance: the queued supplement goes back
     // to the Host right now, while the worker is still inside the request.
     let handed_back: Vec<String>;

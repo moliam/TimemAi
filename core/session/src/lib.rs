@@ -301,6 +301,8 @@ pub enum CoreSessionWorkerEvent {
     Topics(Vec<CoreTopicEvent>),
     /// Private capability call. Never serialized into the public event stream.
     EndpointCommand {
+        /// Present only while this Worker has an open Core Turn.
+        turn_id: Option<String>,
         command: agent_core::endpoint::Command,
         reply: mpsc::SyncSender<Result<serde_json::Value, String>>,
         expires: Instant,
@@ -510,8 +512,25 @@ impl From<QueuedSupplement> for UnconsumedSupplement {
 struct SupplementMailbox {
     // Coalescing state, separate from the input queue and never handed off.
     resident_work_refresh: Option<String>,
+    live_mcp: LiveMcpRefresh,
     accepting: bool,
     queue: Vec<QueuedSupplement>,
+}
+
+/// One complete snapshot, never a work item or a notification for wait_event.
+#[derive(Default)]
+struct LiveMcpRefresh {
+    turn_id: Option<String>,
+    pending: Option<agent_core::mcp::PreparedMcpUpdate>,
+}
+
+impl LiveMcpRefresh {
+    fn set_turn(&mut self, turn_id: Option<&str>) {
+        if self.turn_id.as_deref() != turn_id {
+            self.pending = None;
+            self.turn_id = turn_id.map(str::to_owned);
+        }
+    }
 }
 
 impl SupplementMailbox {
@@ -716,6 +735,7 @@ fn close_supplements_for_host_handoff_into(
         .map(|mut mailbox| {
             mailbox.accepting = false;
             mailbox.resident_work_refresh = None;
+            mailbox.live_mcp.set_turn(None);
             std::mem::take(&mut mailbox.queue)
         })
         .unwrap_or_default();
@@ -1873,6 +1893,7 @@ impl CoreSessionWorkerHandle {
         if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
             mailbox.accepting = false;
             mailbox.resident_work_refresh = None;
+            mailbox.live_mcp.set_turn(None);
             mailbox.queue.clear();
         }
     }
@@ -2198,6 +2219,39 @@ impl CoreSessionWorkerHandle {
             tools,
             BTreeMap::new(),
         )
+    }
+
+    /// Stage the authoritative post-commit selection for the next request in
+    /// this exact Turn. The Host owns authorization and durable persistence;
+    /// staging is not evidence that a request has already been dispatched.
+    pub fn refresh_mcp_for_turn(
+        &self,
+        turn_id: &str,
+        base: agent_core::capability::CapabilityRegistry,
+        runtime: agent_core::mcp::McpRuntime,
+        servers: Vec<agent_core::mcp::McpServerConfig>,
+        tools: Vec<agent_core::mcp::McpTool>,
+        instructions: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let update = agent_core::mcp::PreparedMcpUpdate::for_active_turn(
+            base,
+            runtime,
+            servers,
+            tools,
+            instructions,
+        )?;
+        let mut mailbox = self
+            .supplement_mailbox
+            .lock()
+            .map_err(|_| "live_mcp_refresh_unavailable")?;
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || self.cancel_requested.load(Ordering::SeqCst)
+            || mailbox.live_mcp.turn_id.as_deref() != Some(turn_id)
+        {
+            return Err("live_mcp_turn_not_active".into());
+        }
+        mailbox.live_mcp.pending = Some(update);
+        Ok(())
     }
 
     pub fn update_mcp_with_instructions(
@@ -4071,6 +4125,19 @@ impl TurnUi for WorkerTurnUi {
     }
 
     fn on_turn_projection(&mut self, projection: &agent_core::TurnProjection) {
+        if let Ok(mut mailbox) = self.supplement_mailbox.lock() {
+            let turn_id = match projection {
+                agent_core::TurnProjection::Active(active)
+                    if !active.stop_requested
+                        && !self.cancel_requested.load(Ordering::SeqCst)
+                        && active.input_admission == agent_core::TurnInputAdmission::Open =>
+                {
+                    Some(active.token.turn_id.as_str())
+                }
+                _ => None,
+            };
+            mailbox.live_mcp.set_turn(turn_id);
+        }
         if let agent_core::TurnProjection::Active(active) = projection {
             // The token is allocated before the first model request; publish
             // the authoritative start here (once per Turn) instead of letting
@@ -4138,6 +4205,15 @@ impl TurnUi for WorkerTurnUi {
             .ok()?
             .resident_work_refresh
             .take()
+    }
+
+    fn take_live_mcp_update(&mut self) -> Option<agent_core::mcp::PreparedMcpUpdate> {
+        let mut mailbox = self.supplement_mailbox.lock().ok()?;
+        let update = mailbox.live_mcp.pending.take();
+        if self.cancel_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        update
     }
 
     fn apply_pending_runtime_updates(
@@ -4397,10 +4473,16 @@ impl TurnUi for WorkerTurnUi {
         &mut self,
         command: agent_core::endpoint::Command,
     ) -> Result<serde_json::Value, String> {
+        let turn_id = self
+            .supplement_mailbox
+            .lock()
+            .ok()
+            .and_then(|mailbox| mailbox.live_mcp.turn_id.clone());
         let (reply, rx) = mpsc::sync_channel(1);
         let expires = Instant::now() + Duration::from_secs(10);
         self.event_tx
             .send(CoreSessionWorkerEvent::EndpointCommand {
+                turn_id,
                 command,
                 reply,
                 expires,

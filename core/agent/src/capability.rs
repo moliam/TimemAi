@@ -510,6 +510,28 @@ impl CapabilityRegistry {
         Ok(self)
     }
 
+    /// Preserve all current non-MCP tools and their scoped enablement.
+    pub(crate) fn replace_mcp_tools_from(&mut self, prepared: Self) -> Result<(), String> {
+        if prepared.tools.iter().any(|(id, replacement)| {
+            replacement.binding.binding_type == "mcp"
+                && self
+                    .tools
+                    .get(id)
+                    .is_some_and(|tool| tool.binding.binding_type != "mcp")
+        }) {
+            return Err("live_mcp_tool_name_conflict".into());
+        }
+        self.tools
+            .retain(|_, tool| tool.binding.binding_type != "mcp");
+        self.tools.extend(
+            prepared
+                .tools
+                .into_iter()
+                .filter(|(_, tool)| tool.binding.binding_type == "mcp"),
+        );
+        Ok(())
+    }
+
     pub(crate) fn set_endpoint_tool(&mut self, enabled: bool) {
         if enabled {
             let manifest = parse_tool_manifest(include_str!(

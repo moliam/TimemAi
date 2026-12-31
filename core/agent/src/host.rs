@@ -2181,6 +2181,12 @@ pub trait TurnUi {
         None
     }
 
+    /// Takes a validated, committed MCP snapshot for the exact running Turn.
+    /// This does not wake a wait or start any work on its own.
+    fn take_live_mcp_update(&mut self) -> Option<crate::mcp::PreparedMcpUpdate> {
+        None
+    }
+
     fn apply_pending_runtime_updates(
         &mut self,
         _core: &mut crate::AgentCore,

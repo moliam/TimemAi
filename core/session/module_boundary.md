@@ -45,6 +45,12 @@ route and at most one outstanding wake notification. A transaction reserves the
 notification before saving, and publishes only the successfully replaced route.
 Core picks the eligible ordered route; Session does not interpret quota errors.
 
+A committed conversational MCP change can stage one validated snapshot for the
+exact open Turn; a later successful stage replaces it. It only affects the next
+model request, does not queue work or wake `wait_event`, and is discarded at
+stop or closure. Durable configuration and ordinary Worker synchronization
+remain the Host’s responsibility.
+
 The extraction from `core/agent` is an ownership move. Worker command ordering, cancellation,
 shutdown, status, event, ToolGen, and Agent execution behavior must remain unchanged.
 

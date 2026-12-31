@@ -4350,21 +4350,40 @@ impl AgentCore {
         tools: Vec<mcp::McpTool>,
         instructions: BTreeMap<String, String>,
     ) -> Result<(), String> {
-        self.replace_mcp_state(base_capabilities, runtime, servers, tools, instructions)?;
+        self.replace_mcp_state(
+            mcp::PreparedMcpUpdate::prepare(
+                base_capabilities,
+                runtime,
+                servers,
+                tools,
+                instructions,
+            )?,
+            false,
+        )?;
         self.append_initial_mcp_state_delta();
         Ok(())
     }
 
     fn replace_mcp_state(
         &mut self,
-        base_capabilities: CapabilityRegistry,
-        runtime: mcp::McpRuntime,
-        servers: Vec<mcp::McpServerConfig>,
-        tools: Vec<mcp::McpTool>,
-        instructions: BTreeMap<String, String>,
+        update: mcp::PreparedMcpUpdate,
+        active_turn: bool,
     ) -> Result<(), String> {
-        self.install_capability_registry(base_capabilities.with_mcp_tools(&tools)?);
-        self.refresh_session_skills();
+        let mcp::PreparedMcpUpdate {
+            capabilities,
+            runtime,
+            servers,
+            tools,
+            instructions,
+        } = update;
+        if active_turn {
+            // A committed MCP edit has no authority to reload filesystem
+            // Skills or alter other live, Turn-scoped capabilities.
+            self.capabilities.replace_mcp_tools_from(capabilities)?;
+        } else {
+            self.install_capability_registry(capabilities);
+            self.refresh_session_skills();
+        }
         self.mcp_runtime = runtime;
         self.mcp_servers = servers
             .into_iter()
@@ -4521,6 +4540,28 @@ impl AgentCore {
         tools: Vec<mcp::McpTool>,
         instructions: BTreeMap<String, String>,
     ) -> Result<bool, String> {
+        let update = mcp::PreparedMcpUpdate::prepare(
+            base_capabilities,
+            runtime,
+            servers,
+            tools,
+            instructions,
+        )?;
+        self.apply_prepared_mcp_update(update, false)
+    }
+
+    pub(crate) fn apply_live_mcp_update(
+        &mut self,
+        update: mcp::PreparedMcpUpdate,
+    ) -> Result<bool, String> {
+        self.apply_prepared_mcp_update(update, true)
+    }
+
+    fn apply_prepared_mcp_update(
+        &mut self,
+        update: mcp::PreparedMcpUpdate,
+        active_turn: bool,
+    ) -> Result<bool, String> {
         let previous_tools = self.mcp_tools.clone();
         let previous_servers = self.mcp_servers.clone();
         let previous_instructions = self.mcp_instructions.clone();
@@ -4530,7 +4571,7 @@ impl AgentCore {
             .into_iter()
             .map(|tool| (tool.name.clone(), tool))
             .collect::<BTreeMap<_, _>>();
-        self.replace_mcp_state(base_capabilities, runtime, servers, tools, instructions)?;
+        self.replace_mcp_state(update, active_turn)?;
         let current_model_tools = self
             .capabilities
             .native_dynamic_tool_definitions()

@@ -108,6 +108,33 @@ done
 }
 
 #[test]
+fn streamable_http_curl_disables_startup_configuration_before_all_other_options() {
+    let url = "http://127.0.0.1:19456/mcp";
+    let headers = BTreeMap::from([("X-Mcp-Fixture".into(), "test-value".into())]);
+    let mut config = stdio_config("");
+    config.transport = McpTransportConfig::StreamableHttp {
+        url: url.into(),
+        headers: headers.clone(),
+    };
+    let connection = HttpConnection {
+        config,
+        url: url.into(),
+        headers,
+        session_id: None,
+        next_id: 1,
+    };
+    let command = connection.curl_command();
+    assert_eq!(command.get_args().next().unwrap(), "--disable");
+    assert!(command
+        .get_args()
+        .any(|arg| arg == "X-Mcp-Fixture: test-value"));
+    assert!(command.get_args().any(|arg| arg == url));
+    assert!(!command
+        .get_args()
+        .any(|arg| arg == "--location" || arg == "-L"));
+}
+
+#[test]
 fn legacy_sse_client_discovers_and_calls_tool() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

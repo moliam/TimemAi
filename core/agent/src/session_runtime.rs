@@ -800,6 +800,20 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     };
                     continue;
                 }
+                if let Some(update) = ui.take_live_mcp_update() {
+                    match core.apply_live_mcp_update(update) {
+                        Ok(true) => {
+                            output_limit_retry = false;
+                            step = CoreStep::NeedModel {
+                                prompt: core.build_next_prompt(),
+                                rounds_remaining: core.remaining_rounds(),
+                            };
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => ui.on_model_error(&error),
+                    }
+                }
                 if let Some(context) = ui.take_resident_work_refresh() {
                     // An unchanged refresh must not consume a model round, enqueue
                     // an input or add even a one-line compaction reminder.

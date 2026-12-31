@@ -128,7 +128,10 @@ For local command admission, start with `cargo test --locked -p agent_core --lib
   update compares complete tool definitions and submits one concise `SYSTEM`
   capability-change component only when the model-visible capability set
   actually changed; that notification never copies full schemas or instruction
-  bodies.
+  bodies. An authorized self-change can replace only MCP state at the next
+  model-request boundary of the same Turn; it does not reload Skills or
+  change model routing. Streamable HTTP uses explicit transport options and
+  ignores curl startup configuration.
 - Built-in action dispatch by registered action/binding name. Core may route a
   manifest-backed builtin action to its callback through
   `resources/capabilities/tools/registry.rs`, but concrete option parsing and

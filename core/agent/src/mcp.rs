@@ -1,3 +1,4 @@
+use crate::capability::CapabilityRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +83,61 @@ pub struct McpTool {
     pub action_name: String,
     pub description: String,
     pub input_schema: Value,
+}
+
+/// A complete, validated MCP selection from the Host. Construct it before
+/// staging a live refresh so a rejected catalog never changes the worker.
+pub struct PreparedMcpUpdate {
+    pub(crate) capabilities: CapabilityRegistry,
+    pub(crate) runtime: McpRuntime,
+    pub(crate) servers: Vec<McpServerConfig>,
+    pub(crate) tools: Vec<McpTool>,
+    pub(crate) instructions: BTreeMap<String, String>,
+}
+
+impl PreparedMcpUpdate {
+    pub fn for_active_turn(
+        base: CapabilityRegistry,
+        runtime: McpRuntime,
+        servers: Vec<McpServerConfig>,
+        tools: Vec<McpTool>,
+        instructions: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let enabled = servers
+            .iter()
+            .map(|server| (server.id.as_str(), server.name.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        if enabled.len() != servers.len()
+            || servers.iter().any(|server| !server.enabled)
+            || tools.iter().any(|tool| {
+                enabled.get(tool.server_id.as_str()).copied() != Some(tool.server_name.as_str())
+                    || tool.action_name != mcp_action_name(&tool.server_name, &tool.name)
+            })
+            || instructions
+                .keys()
+                .any(|id| !enabled.contains_key(id.as_str()))
+        {
+            return Err("invalid_live_mcp_snapshot".into());
+        }
+        Self::prepare(base, runtime, servers, tools, instructions)
+    }
+
+    pub(crate) fn prepare(
+        base: CapabilityRegistry,
+        runtime: McpRuntime,
+        servers: Vec<McpServerConfig>,
+        tools: Vec<McpTool>,
+        instructions: BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let capabilities = base.with_mcp_tools(&tools)?;
+        Ok(Self {
+            capabilities,
+            runtime,
+            servers,
+            tools,
+            instructions,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,9 +636,12 @@ impl HttpConnection {
         Ok(())
     }
 
-    fn post(&mut self, payload: &Value) -> Result<Value, String> {
+    fn curl_command(&self) -> Command {
         let mut command = Command::new("curl");
         command
+            // Must be first: user curl startup files can otherwise add URLs or
+            // redirect requests outside the configured server destination.
+            .arg("--disable")
             .arg("--silent")
             .arg("--show-error")
             .arg("--fail-with-body")
@@ -606,13 +665,19 @@ impl HttpConnection {
         for (name, value) in &self.headers {
             command.arg("--header").arg(format!("{name}: {value}"));
         }
-        let mut child = command
+        command
             .arg("--data-binary")
             .arg("@-")
             .arg(&self.url)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn post(&mut self, payload: &Value) -> Result<Value, String> {
+        let mut child = self
+            .curl_command()
             .spawn()
             .map_err(|err| format!("mcp_http_spawn_failed:{err}"))?;
         let _child_registration = crate::os::register_managed_child(child.id());
