@@ -14,6 +14,8 @@ const INVALID: &str = "invalid_self_arguments: see timem self --help";
 const HELP: &str = "timem self — via the current Agent’s live foreground Skill channel
   self get | skills | mcp | timers
   self skill toggle <id> <on|off>          (ordinary Skills of this Agent only)
+  self mcp add                             (read one secret-free server definition from stdin)
+  self mcp toggle <id> <on|off>             (this Agent only; no separate confirmation)
   self timer get <id> | edit <id> (JSON patch from stdin)
   self set reasoning_effort <level|default>
   self set reasoning_auto_adjust <true|false>
@@ -34,6 +36,13 @@ pub(crate) enum Request {
         enabled: bool,
     },
     Mcp,
+    AddMcp {
+        draft: McpDraft,
+    },
+    ToggleMcp {
+        id: String,
+        enabled: bool,
+    },
     Timers,
     Timer {
         id: String,
@@ -71,6 +80,29 @@ pub(crate) enum Request {
     },
 }
 
+/// Strict conversational input, deliberately smaller than the Settings editor.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpDraft {
+    pub id: String,
+    pub name: String,
+    pub transport: McpDraftTransport,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McpDraftTransport {
+    Stdio { command: String, args: Vec<String> },
+    StreamableHttp { url: String },
+    Sse { url: String },
+}
+
+#[derive(Clone, Debug)]
+pub enum McpChange {
+    Add(McpDraft),
+    Toggle { id: String, enabled: bool },
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimerEdit {
@@ -98,6 +130,8 @@ impl Request {
             self,
             Self::Set { .. }
                 | Self::Use { .. }
+                | Self::AddMcp { .. }
+                | Self::ToggleMcp { .. }
                 | Self::EditTimer { .. }
                 | Self::Draft { save: true, .. }
         )
@@ -246,6 +280,13 @@ fn parse_args(args: &[&str]) -> Option<Request> {
             enabled: *state == "on",
         },
         ["mcp"] => Request::Mcp,
+        ["mcp", "add"] => Request::AddMcp {
+            draft: read_patch().ok()?,
+        },
+        ["mcp", "toggle", id, state @ ("on" | "off")] => Request::ToggleMcp {
+            id: (*id).into(),
+            enabled: *state == "on",
+        },
         ["timers"] => Request::Timers,
         ["timer", "get", id] => Request::Timer { id: (*id).into() },
         ["timer", "edit", id] => Request::EditTimer {
@@ -408,6 +449,10 @@ impl Scope {
                 Ok(reply)
             }
             Request::Mcp => runtime.endpoint_command(Command::Mcp),
+            Request::AddMcp { draft } => self.change_mcp(McpChange::Add(draft), runtime),
+            Request::ToggleMcp { id, enabled } => {
+                self.change_mcp(McpChange::Toggle { id, enabled }, runtime)
+            }
             Request::Timers => runtime.endpoint_command(Command::Timers),
             Request::Timer { id } if valid(&id) => runtime.endpoint_command(Command::Timer { id }),
             Request::EditTimer { id, edit } if valid(&id) => {
@@ -618,6 +663,22 @@ impl Scope {
             }
             _ => Err(INVALID.into()),
         }
+    }
+
+    fn change_mcp(
+        &self,
+        change: McpChange,
+        runtime: &mut dyn ActionRuntime,
+    ) -> Result<Value, String> {
+        let preview = runtime.endpoint_command(Command::PreviewMcp(change.clone()))?;
+        if preview["status"] == "unchanged" {
+            return Ok(preview);
+        }
+        let expected = preview["expected"]
+            .as_str()
+            .ok_or("mcp_preview_missing")?
+            .to_owned();
+        runtime.endpoint_command(Command::ApplyMcp { change, expected })
     }
 }
 

@@ -11,13 +11,17 @@ const MAX_ENDPOINTS: usize = 512;
 // A keyed, process-local version detects edits to hidden fields too, without
 // exposing a digest that could be used to guess a low-entropy secret offline.
 fn revision(endpoint: &ModelEndpointConfig) -> Result<String, String> {
+    private_revision(endpoint)
+}
+
+pub(super) fn private_revision(value: &impl Serialize) -> Result<String, String> {
     use ring::{hmac, rand::SystemRandom};
     static KEY: std::sync::OnceLock<Option<hmac::Key>> = std::sync::OnceLock::new();
     let key = KEY
         .get_or_init(|| hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).ok())
         .as_ref()
         .ok_or("endpoint_revision_unavailable")?;
-    let bytes = serde_json::to_vec(endpoint).map_err(|_| "endpoint_revision_unavailable")?;
+    let bytes = serde_json::to_vec(value).map_err(|_| "endpoint_revision_unavailable")?;
     Ok(hmac::sign(key, &bytes)
         .as_ref()
         .iter()
@@ -25,7 +29,7 @@ fn revision(endpoint: &ModelEndpointConfig) -> Result<String, String> {
         .collect())
 }
 
-fn safe_url(text: &str) -> bool {
+pub(super) fn safe_url(text: &str) -> bool {
     text.len() <= 2048
         && !text.contains(['?', '#', '@', '\\'])
         && !text.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -256,6 +260,8 @@ pub(super) fn execute(state: &AppState, command: Command) -> Result<Value, Strin
     };
     let draft = match command {
         Command::Mcp
+        | Command::PreviewMcp(_)
+        | Command::ApplyMcp { .. }
         | Command::Timers
         | Command::Timer { .. }
         | Command::EditTimer { .. }
@@ -320,7 +326,7 @@ pub(super) fn dispatch(
     state: &AppState,
     session: &str,
     worker: &str,
-    command: Command,
+    request: (Option<String>, Command),
     reply: std::sync::mpsc::SyncSender<Result<Value, String>>,
     expires: std::time::Instant,
     cancelled: Arc<AtomicBool>,
@@ -329,24 +335,48 @@ pub(super) fn dispatch(
     let session = session.to_owned();
     let worker = worker.to_owned();
     let run = move || {
-        let result = (|| {
-            let _barrier = state
-                .command_global_barrier
-                .write()
-                .map_err(|_| "endpoint_barrier_unavailable")?;
-            // Holding the barrier is not ownership: verify the MEM lease after
-            // the barrier and before the endpoint store is written.
-            super::mem_ownership_refusal(&state)?;
-            if cancelled.load(Ordering::SeqCst)
-                || std::time::Instant::now() >= expires
-                || state.session_restore_in_progress.load(Ordering::SeqCst)
-                || !is_primary_worker(&state, &session, &worker)
-                || !session_has_active_turn(&state, &session)?
-            {
-                return Err("endpoint_session_unavailable".into());
-            }
-            execute_scoped(&state, &session, command)
-        })();
+        let (turn_id, command) = request;
+        let result = if matches!(command, Command::PreviewMcp(_) | Command::ApplyMcp { .. }) {
+            self_mcp::execute(
+                &state,
+                &session,
+                &worker,
+                turn_id.as_deref(),
+                command,
+                expires,
+                &cancelled,
+            )
+        } else {
+            (|| {
+                let _barrier = state
+                    .command_global_barrier
+                    .write()
+                    .map_err(|_| "endpoint_barrier_unavailable")?;
+                // Holding the barrier is not ownership: verify the MEM lease after
+                // the barrier and before the endpoint store is written.
+                super::mem_ownership_refusal(&state)?;
+                if cancelled.load(Ordering::SeqCst)
+                    || std::time::Instant::now() >= expires
+                    || state.session_restore_in_progress.load(Ordering::SeqCst)
+                    || !is_primary_worker(&state, &session, &worker)
+                    || !session_has_active_turn(&state, &session)?
+                {
+                    return Err("endpoint_session_unavailable".into());
+                }
+                if let Command::ToggleSkill {
+                    id,
+                    enabled,
+                    expected,
+                } = command
+                {
+                    let core_turn = turn_id.as_deref().ok_or("capability_local_turn_required")?;
+                    self_mcp::local_turn(&state, &session, &worker, Some(core_turn))?;
+                    toggle_skill(&state, &session, id, enabled, expected, core_turn)
+                } else {
+                    execute_scoped(&state, &session, command)
+                }
+            })()
+        };
         if reply.try_send(result).is_err() {
             eprintln!("[timem_web_warning] endpoint_requester_unavailable");
         }
@@ -776,11 +806,6 @@ pub(super) fn execute_scoped(
             return Ok(json!({"updated":true,"timer_id":id}));
         }
         Command::ApplyCurrent { expected, change } => (expected, change),
-        Command::ToggleSkill {
-            id,
-            enabled,
-            expected,
-        } => return toggle_skill(state, session, id, enabled, expected),
         other => return execute(state, other),
     };
     // An endpoint switch is handled first: its snapshot belongs to the
@@ -988,18 +1013,15 @@ fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 128
 }
 
-/// Self-path Skill toggle: the user approved a preview of one ordinary
-/// Skill; the Host re-reads the library and refuses when that entry moved
-/// (another client toggled it meanwhile), then runs the same authoritative
-/// `SkillAction::Toggle` the UI uses, so builtin ids fail closed with
-/// `skill_builtin_managed`. The change applies from the next Turn; the
-/// running prompt is not rebuilt here.
+/// Recheck the exact ordinary Skill preview before the authoritative toggle.
+/// Core owns whether the persisted change can take effect on the next request.
 fn toggle_skill(
     state: &AppState,
     session: &str,
     id: String,
     enabled: bool,
     expected: Value,
+    core_turn: &str,
 ) -> Result<Value, String> {
     let store = current_session_store(state)?;
     let locations = SkillLocations::from_env();
@@ -1033,20 +1055,23 @@ fn toggle_skill(
         .find(|entry| entry.id == id)
         .ok_or("skill_stale")?;
     // `cwd` was checked against the session above; the entry itself must
-    // still be the same file in the same state the user approved.
+    // still be the same file in the same state as the preview.
     // Compare the file as a path (separator- and verbatim-prefix-agnostic on
-    // Windows) and the rest of the approved state exactly; a JSON string
+    // Windows) and the rest of the previewed state exactly; a JSON string
     // comparison would reject the same file purely because of its spelling.
-    let approved_path = expected["path"].as_str().ok_or("skill_stale")?;
-    if Path::new(approved_path) != Path::new(&entry.path) {
+    let preview_path = expected["path"].as_str().ok_or("skill_stale")?;
+    if Path::new(preview_path) != Path::new(&entry.path) {
         return Err("skill_stale".into());
     }
-    let mut approved = expected.clone();
-    if let Some(object) = approved.as_object_mut() {
+    let mut preview = expected.clone();
+    if let Some(object) = preview.as_object_mut() {
         object.remove("cwd");
         object.remove("path");
     }
-    if serde_json::json!({"enabled": entry.enabled}) != approved {
+    if serde_json::json!({"enabled": entry.enabled}) != preview {
+        return Err("skill_stale".into());
+    }
+    if entry.enabled == enabled {
         return Err("skill_stale".into());
     }
     let result = skills::execute(
@@ -1064,5 +1089,11 @@ fn toggle_skill(
             session_id: session.to_string(),
         },
     );
-    Ok(json!({"result": result, "effective": "next_turn"}))
+    publish_capability_change(
+        state,
+        session,
+        core_turn,
+        CapabilityChange::skill(&entry.name, enabled),
+    );
+    Ok(json!({"result": result}))
 }

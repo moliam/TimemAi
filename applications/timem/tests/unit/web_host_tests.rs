@@ -37806,6 +37806,219 @@ fn set_session_endpoint_override_for_test(
 }
 
 #[test]
+fn timem_aboutme_mcp_commits_only_for_the_local_core_turn() {
+    use agent_core::{
+        endpoint::Command as Op,
+        timem_aboutme_cli::{McpChange, McpDraft},
+    };
+    let state = routing_test_state();
+    let session = "session_a";
+    let worker = test_worker_id(session);
+    let core_turn = "distinct-core-turn";
+    let turn = start_web_turn_with_command_id(&state, session, "add an MCP", None).unwrap();
+    assert_ne!(turn.turn_id, core_turn);
+    activate_core_started_turn(&state, session, &worker, None, core_turn).unwrap();
+    let run = |id, op| {
+        self_mcp::execute(
+            &state,
+            session,
+            &worker,
+            id,
+            op,
+            std::time::Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+    };
+    let draft = |id: &str, name: &str, transport: Value| -> McpChange {
+        McpChange::Add(
+            serde_json::from_value::<McpDraft>(json!({
+                "id": id, "name": name, "transport": transport,
+            }))
+            .unwrap(),
+        )
+    };
+    let transport = || json!({"type":"streamable_http","url":"http://127.0.0.1:1/mcp"});
+    let add = || draft("fixture", "Fixture MCP", transport());
+    let preview = |change| run(Some(core_turn), Op::PreviewMcp(change));
+    let apply = |change, expected: &Value| {
+        run(
+            Some(core_turn),
+            Op::ApplyMcp {
+                change,
+                expected: expected["expected"].as_str().unwrap().into(),
+            },
+        )
+    };
+    let changes = |events: &mut broadcast::Receiver<WireEvent>| {
+        drain_wire_events(events)
+            .into_iter()
+            .filter_map(|wire| match wire {
+                WireEvent::CoreTopic { event, .. }
+                    if event["topic"]["name"] == "core.capability.changed" =>
+                {
+                    Some(event["payload"]["change"].clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut events = state.events.subscribe();
+    assert_eq!(
+        run(Some(&turn.turn_id), Op::PreviewMcp(add())).unwrap_err(),
+        "capability_local_turn_required"
+    );
+    assert_eq!(
+        preview(draft(
+            "bad",
+            "Bad",
+            json!({"type":"sse","url":"http://localhost/mcp"})
+        ))
+        .unwrap_err(),
+        "mcp_use_settings_for_sse"
+    );
+    assert_eq!(
+        preview(draft(
+            "bad",
+            "Bad",
+            json!({"type":"streamable_http","url":"https://example.test/mcp?token=fixture"})
+        ))
+        .unwrap_err(),
+        "mcp_secret_or_unsupported_url_use_settings"
+    );
+    assert!(serde_json::from_value::<McpDraft>(json!({"id":"bad","name":"Bad","transport":{"type":"stdio","command":"fixture","args":[],"env":{}}})).is_err());
+    let expected = preview(add()).unwrap();
+    // The preview is private and read-only. No discovery must be started.
+    assert!(changes(&mut events).is_empty());
+    assert!(state.mem.lock().unwrap().mcp_configs.is_empty());
+    // Give this fixture an exact connected cache but no Core worker handle.
+    // Persistence and its notice must survive inability to stage the change.
+    // The independently packaged test runs real discovery.
+    let preview_config = McpServerConfig {
+        id: "fixture".into(),
+        name: "Fixture MCP".into(),
+        enabled: true,
+        default_enabled: false,
+        transport: agent_core::mcp::McpTransportConfig::StreamableHttp {
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: BTreeMap::new(),
+        },
+        request_timeout_ms: 30_000,
+    };
+    state.mem.lock().unwrap().mcp_reports.insert(
+        "fixture".into(),
+        McpServerReport {
+            config: preview_config,
+            state: "connected".into(),
+            error: None,
+            instructions: None,
+            tools: Vec::new(),
+        },
+    );
+    let saved = apply(add(), &expected).unwrap();
+    assert_eq!(saved["status"], "saved_not_ready");
+    assert_eq!(saved["saved"], true);
+    assert_eq!(mcp_ids(&state, session), ["fixture"]);
+    assert!(mcp_ids(&state, "session_b").is_empty());
+    let mem = current_mem_state(&state).unwrap();
+    let configs = mem.mcp_store.list().unwrap();
+    assert_eq!(configs.len(), 1);
+    assert!(!configs[0].default_enabled);
+    let stored = mem.session_store.load_session(session).unwrap().unwrap();
+    assert!(stored.mcp_selection_customized);
+    assert_eq!(stored.mcp_server_ids, ["fixture"]);
+    assert_eq!(
+        changes(&mut events),
+        [json!({"kind":"mcp","name":"Fixture MCP","action":"added"})]
+    );
+
+    assert_eq!(
+        preview(add()).unwrap_err(),
+        "mcp_server_id_exists_choose_new_id"
+    );
+    assert_eq!(
+        preview(draft("another", "fixture-mcp", transport())).unwrap_err(),
+        "mcp_server_name_exists_choose_distinct_name"
+    );
+    let toggle = |enabled| McpChange::Toggle {
+        id: "fixture".into(),
+        enabled,
+    };
+    assert_eq!(preview(toggle(true)).unwrap()["status"], "unchanged");
+    let off = preview(toggle(false)).unwrap();
+    assert_eq!(
+        apply(toggle(false), &expected).unwrap_err(),
+        "mcp_preview_stale_run_self_mcp_again"
+    );
+    assert!(changes(&mut events).is_empty());
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let entry = &mut sessions
+            .get_mut(session)
+            .unwrap()
+            .turns
+            .last_mut()
+            .unwrap()
+            .user_entries[0];
+        entry.command_id = Some(format!("{}legacy", agent_api::COMMAND_PREFIX));
+    }
+    assert_eq!(
+        apply(toggle(false), &off).unwrap_err(),
+        "capability_local_turn_required"
+    );
+    assert_eq!(mcp_ids(&state, session), ["fixture"]);
+    assert!(changes(&mut events).is_empty());
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions
+            .get_mut(session)
+            .unwrap()
+            .turns
+            .last_mut()
+            .unwrap()
+            .user_entries[0]
+            .command_id = None;
+    }
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions
+            .get_mut(session)
+            .unwrap()
+            .turns
+            .last_mut()
+            .unwrap()
+            .user_entries[0]
+            .timeline_seq = Some(3);
+    }
+    assert_eq!(
+        apply(toggle(false), &off).unwrap_err(),
+        "capability_local_turn_required"
+    );
+    assert!(changes(&mut events).is_empty());
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions
+            .get_mut(session)
+            .unwrap()
+            .turns
+            .last_mut()
+            .unwrap()
+            .user_entries[0]
+            .timeline_seq = Some(0);
+    }
+    assert_eq!(
+        apply(toggle(false), &off).unwrap()["status"],
+        "saved_not_ready"
+    );
+    assert!(mcp_ids(&state, session).is_empty());
+    let stored = mem.session_store.load_session(session).unwrap().unwrap();
+    assert!(stored.mcp_selection_customized && stored.mcp_server_ids.is_empty());
+    assert_eq!(
+        changes(&mut events),
+        [json!({"kind":"mcp","name":"Fixture MCP","action":"disabled"})]
+    );
+}
+
+#[test]
 fn timem_aboutme_inventory_filters_mcp_and_protects_timer_identity() {
     use agent_core::{endpoint::Command as Op, timem_aboutme_cli::TimerEdit};
     let state = routing_test_state();
@@ -37928,16 +38141,31 @@ fn timem_aboutme_skill_toggle_saves_only_a_fresh_preview_of_this_session() {
     state.sessions.lock().unwrap().clear();
     let sid = create_session(&state, None, None, BTreeMap::new()).unwrap();
     let store = current_session_store(&state).unwrap();
+    let worker = state.sessions.lock().unwrap()[&sid]
+        .primary_worker_id
+        .clone();
+    let core_turn = "skill-config-core-turn";
+    start_web_turn(&state, &sid, "enable an ordinary Skill").unwrap();
+    activate_core_started_turn(&state, &sid, &worker, None, core_turn).unwrap();
     let run = |id: &str, enabled: bool, expected: Value| {
-        endpoint_authoring::execute_scoped(
+        let (reply, receive) = std::sync::mpsc::sync_channel(1);
+        endpoint_authoring::dispatch(
             &state,
             &sid,
-            Op::ToggleSkill {
-                id: id.into(),
-                enabled,
-                expected,
-            },
-        )
+            &worker,
+            (
+                Some(core_turn.into()),
+                Op::ToggleSkill {
+                    id: id.into(),
+                    enabled,
+                    expected,
+                },
+            ),
+            reply,
+            std::time::Instant::now() + Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+        );
+        receive.recv_timeout(Duration::from_secs(5)).unwrap()
     };
     let preview = |library: &agent_core::skills::SkillLibrary| {
         library
@@ -38007,10 +38235,10 @@ fn timem_aboutme_skill_toggle_saves_only_a_fresh_preview_of_this_session() {
         .directories
         .iter()
         .all(|d| d.entries.iter().all(|e| e.id != "timem_diagram")));
-    // Accepted: saved for this Agent only, published, and effective next Turn.
+    // Accepted: saved for this Agent only and published; Core owns load timing.
     let saved = run(&one, true, expected_one.clone()).unwrap();
     assert_eq!(saved["result"]["kind"], "changed", "{saved}");
-    assert_eq!(saved["effective"], "next_turn");
+    assert!(saved.get("effective").is_none());
     let changed = preview(&library());
     assert_eq!(changed["ordinary-one"].1["enabled"], true);
     assert_eq!(
@@ -38025,12 +38253,23 @@ fn timem_aboutme_skill_toggle_saves_only_a_fresh_preview_of_this_session() {
         (one.as_str(), two.as_str())
     );
     let mut refreshed = Vec::new();
-    while let Ok(WireEvent::SemanticEvent { event, .. }) = events.try_recv() {
-        if let WireEvent::SkillsChanged { session_id } = *event {
-            refreshed.push(session_id);
+    let mut changes = Vec::new();
+    for wire in drain_wire_events(&mut events) {
+        match wire {
+            WireEvent::SkillsChanged { session_id } => refreshed.push(session_id),
+            WireEvent::CoreTopic { event, .. }
+                if event["topic"]["name"] == "core.capability.changed" =>
+            {
+                changes.push(event["payload"]["change"].clone());
+            }
+            _ => {}
         }
     }
     assert_eq!(refreshed, std::slice::from_ref(&sid));
+    assert_eq!(
+        changes,
+        [json!({"kind":"skill","name":"ordinary-one","action":"enabled"})]
+    );
     // The session cwd is canonical; a client may spell the same directory
     // differently (a link, a short or verbatim name on Windows). The same
     // directory in another spelling is still the live cwd, not a stale preview.

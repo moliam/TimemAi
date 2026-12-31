@@ -218,9 +218,17 @@ The product Web host is split by internal responsibility under `src/server/`:
   MCP I/O: they apply only an exact connected tool cache and schedule missing
   discovery on a deduplicated background task. Successful discovery advances a
   new desired revision for the following new-turn boundary; failure updates
-  connection status without blocking agent work. The host must not mutate a
-  running worker capability set, parse MCP arguments, or execute MCP tool calls
-  itself.
+  connection status without blocking agent work. The current Agent's `timem
+  self mcp` add/toggle is a separate scoped path: it checks the live primary
+  Core Turn and original local submission, revalidates the private preview,
+  persists the selection and publishes the committed change without a separate
+  configuration confirmation. New definitions are not defaults for other
+  Agents. After commit the Host may stage an exact connected snapshot for Core
+  to use at the next model request, without marking the pending new-Turn
+  sync consumed. The Host does not parse MCP tool arguments or execute MCP
+  tool calls itself. `timem self skill toggle` uses the same local Turn scope
+  and publishes only a committed ordinary Skill change. Endpoint and timer
+  confirmation rules are unchanged.
 - `server/work_diagrams.rs` preserves the order of `core.diagram.published` IDs
   and inline diagrams. Protect up to twelve publications (or legacy confirmations)
   inside the event tail. Collect direct closed diagram fences only from public

@@ -32,6 +32,11 @@ pub enum Command {
     Save(Draft),
     Current,
     Mcp,
+    PreviewMcp(crate::timem_aboutme_cli::McpChange),
+    ApplyMcp {
+        change: crate::timem_aboutme_cli::McpChange,
+        expected: String,
+    },
     Timers,
     Timer {
         id: String,

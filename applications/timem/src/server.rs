@@ -13,6 +13,7 @@ mod mem_maintenance;
 mod model_endpoint_import;
 mod model_endpoint_share;
 mod response_preview;
+mod self_mcp;
 mod self_upgrade;
 mod session_model_telemetry;
 mod session_resource_monitor;
@@ -25223,13 +25224,20 @@ fn handle_scoped_worker_event(
 ) {
     match event {
         CoreSessionWorkerEvent::EndpointCommand {
+            turn_id,
             command,
             reply,
             expires,
             cancelled,
         } => {
             endpoint_authoring::dispatch(
-                state, session_id, worker_id, command, reply, expires, cancelled,
+                state,
+                session_id,
+                worker_id,
+                (turn_id, command),
+                reply,
+                expires,
+                cancelled,
             );
         }
         CoreSessionWorkerEvent::CommandAccepted { command_id } => {
