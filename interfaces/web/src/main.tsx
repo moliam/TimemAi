@@ -25640,15 +25640,12 @@ function InlineDecision({
   onReply: (decision: "accept" | "decline") => void;
 }) {
   const endpointWrite = decision.event.topic.name === ENDPOINT_DECISION_REQUEST;
-  const detailId = useId();
-  const denyText = endpointWrite ? t("endpoints.denyWrite") : "Deny";
-  const allowText = endpointWrite ? t("endpoints.allowWrite") : "Allow";
   const disabled = locked || pending;
-  const status = locked ? (endpointWrite ? t("choice.locked") : "Agent interaction is temporarily locked.") : "";
-  const denyLabel = endpointWrite ? denyText : locked
+  const status = locked ? "Agent interaction is temporarily locked." : "";
+  const denyLabel = locked
     ? "Decision is locked while the Agent changes"
     : "Deny this runtime request";
-  const allowLabel = endpointWrite ? allowText : locked
+  const allowLabel = locked
     ? "Decision is locked while the Agent changes"
     : "Allow this runtime request";
   return (
@@ -25666,12 +25663,11 @@ function InlineDecision({
               aria-hidden="true"
             />
           )}
-          {endpointWrite ? t("endpoints.writeOnce") : "RUNTIME REQUEST"}
-          {total > 1 && (endpointWrite ? ` · ${position} / ${total}` : ` · ${position} OF ${total}`)}
+          RUNTIME REQUEST{total > 1 ? ` · ${position} OF ${total}` : ""}
         </span>
         <h2>{decision.title}</h2>
       </div>
-      <pre id={endpointWrite ? detailId : undefined}>{decision.detail}</pre>
+      <pre>{decision.detail}</pre>
       {status && (
         <span
           className={endpointWrite ? "choice-card-status" : "inline-decision-status"}
@@ -25687,22 +25683,20 @@ function InlineDecision({
           className="secondary"
           title={denyLabel}
           aria-label={denyLabel}
-          aria-describedby={endpointWrite ? detailId : undefined}
           disabled={disabled}
           onClick={() => onReply("decline")}
         >
-          {denyText}
+          Deny
         </button>
         <button
           type="button"
           className="primary"
           title={allowLabel}
           aria-label={allowLabel}
-          aria-describedby={endpointWrite ? detailId : undefined}
           disabled={disabled}
           onClick={() => onReply("accept")}
         >
-          {allowText}
+          Allow
         </button>
       </div>
     </section>
