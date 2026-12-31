@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
+import { randomBytes } from 'node:crypto';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -60,7 +62,8 @@ try {
   assert.equal(share.format, 'timem.endpoint');
   assert.equal(share.version, 1);
   assert.equal(share.name, 'Codex_CLI');
-  assert.deepEqual(Object.keys(share).sort(), ['basic', 'format', 'name', 'version']);
+  assert.deepEqual(Object.keys(share).sort(), ['basic', 'format', 'name', 'personal', 'version']);
+  assert.deepEqual(share.personal, { api_key: '<NEW_PROXY_CLIENT_KEY>', http_headers: {}, private_ca_pem: '' });
   assert(!('api_key' in share.basic));
   for (const key of ['prompt_cache_key', 'cached_tokens', 'cache_control']) assert(!(key in share.basic), `per-request cache data cannot be shared: ${key}`);
   const embedded = execFileSync(binary, ['--codex-guide'], { cwd, env, encoding: 'utf8', timeout: 5000 });
@@ -79,6 +82,40 @@ try {
     assert(!out.includes(hint(path)));
     assert.equal(readFileSync(path, 'utf8'), guideSource);
   });
+  // A complete private code must survive one real import and restart without
+  // requiring another key entry or exposing the key on the public snapshot.
+  const privateMem = join(cwd, 'private-share');
+  mkdirSync(privateMem);
+  const key = randomBytes(24).toString('hex');
+  const data = Buffer.from(JSON.stringify({ ...share, personal: { ...share.personal, api_key: key } })).toString('base64');
+  const checkPrivate = async () => {
+    const raw = await (await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) })).text();
+    assert(!raw.includes(key) && !raw.includes(data), 'private share leaked into snapshot');
+    const entry = JSON.parse(raw).server.model_endpoints.find(e => e.name === share.name);
+    return entry?.api_key_configured === true && entry.model === share.basic.model;
+  };
+  await runHost(privateMem, async () => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    try {
+      ws.binaryType = 'arraybuffer';
+      let sent = false;
+      ws.onmessage = ({data: bytes}) => {
+        const buf = Buffer.from(bytes);
+        const event = JSON.parse(buf.subarray(0, 4).toString() === 'GZ1\n' ? gunzipSync(buf.subarray(4)) : buf);
+        if (!sent && event.type === 'hello' && !event.snapshot.server.restoring) {
+          sent = true;
+          ws.send(JSON.stringify({ type: 'model_endpoint_share_import', command_id: 'guide-import', request_id: 'guide-import', data }));
+        }
+        if (event.type === 'command_ack') assert.notEqual(event.status, 'rejected', event.error);
+      };
+      for (let n = 0; n < 100; n++) {
+        if (await checkPrivate()) return;
+        await delay(30);
+      }
+      assert.fail('guide share did not produce a keyed endpoint');
+    } finally { ws.close(); }
+  });
+  await runHost(privateMem, async () => assert(await checkPrivate(), 'imported key missing after restart'));
   const mem = join(cwd, '现有 MEM');
   mkdirSync(mem);
   const path = join(mem, guideName);
