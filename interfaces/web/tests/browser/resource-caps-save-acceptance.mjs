@@ -556,6 +556,53 @@ async function saveActionFlow() {
     })()`);
     assert(kai.f.startsWith('"Timem Kai"') && kai.independent && kai.latin && kai.switched && (!kai.available || kai.han), `Kai role and glyph selection: ${JSON.stringify(kai)}`);
     console.log('PASS Kai role, Latin and local glyphs', kai);
+    // A CSS weight alone can still paint Regular (or synthetic bold). Compare
+    // actual Han glyphs to independently loaded macOS faces when installed.
+    if (process.platform === 'darwin') {
+      const nativeKai = await browser.evaluate(`(async () => {
+        const faces = ['Regular', 'Bold'].map(style => new FontFace('KaiRef' + style, 'local("STKaitiSC-' + style + '")'));
+        try { await Promise.all(faces.map(face => face.load())); } catch { return null; }
+        const probe = document.createElement('div');
+        probe.id = 'kai-check';
+        probe.innerHTML = '<div class="turn-final-delivery"><p>中文楷体</p></div><div class="turn-user-entry">中文楷体</div>';
+        document.body.append(probe);
+        return true;
+      })()`);
+      if (nativeKai) {
+        await browser.call('DOM.enable');
+        await browser.call('CSS.enable');
+        const {root} = await browser.call('DOM.getDocument');
+        for (const role of ['agent', 'user']) {
+          const selector = role === 'agent' ? '#kai-check p' : '#kai-check .turn-user-entry';
+          const {nodeId} = await browser.call('DOM.querySelector', {nodeId:root.nodeId, selector});
+          const panel = '[aria-labelledby="appearance-' + role + '-fonts-title"]';
+          const original = await browser.evaluate(`document.querySelector('${panel} input[type=checkbox]').checked`);
+          for (const bold of [false, true]) {
+            await browser.evaluate(`(async () => {
+              const box = document.querySelector('${panel} input[type=checkbox]');
+              const select = document.querySelector('${panel} select');
+              select.value = 'kaiti'; select.dispatchEvent(new Event('change', {bubbles:true}));
+              if (box.checked !== ${bold}) box.click();
+              await new Promise(resolve => requestAnimationFrame(resolve));
+              document.querySelector('${selector}').offsetHeight;
+              await document.fonts.ready;
+            })()`);
+            const {fonts} = await browser.call('CSS.getPlatformFontsForNode', {nodeId});
+            const expected = 'STKaitiSC-' + (bold ? 'Bold' : 'Regular');
+            assert(fonts.some(f => f.postScriptName === expected && f.glyphCount === 4),
+              role + ' should render ' + expected + ': ' + JSON.stringify(fonts));
+          }
+          await browser.evaluate(`(() => {
+            const box = document.querySelector('${panel} input[type=checkbox]');
+            if (box.checked !== ${original}) box.click();
+            const select = document.querySelector('${panel} select');
+            select.value = 'system'; select.dispatchEvent(new Event('change', {bubbles:true}));
+          })()`);
+        }
+        await browser.evaluate(`document.getElementById('kai-check').remove()`);
+        console.log('PASS macOS Kai actual Regular/Bold glyphs for both roles');
+      } else console.log('SKIP native Kai glyphs: Regular/Bold not accessible');
+    }
     await browser.evaluate(`([...document.querySelectorAll('.segmented-control button')].find(b => b.textContent.trim() === '浅色')).click()`);
     await waitFor(() => browser.evaluate(`document.documentElement.dataset.theme === 'light'`), "light theme applied");
     await browser.evaluate(`([...document.querySelectorAll('.settings-center-nav button')].find(b => ['管控', 'Governance'].includes(b.textContent.trim()))).click()`);

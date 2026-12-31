@@ -2,7 +2,7 @@
    Give the local Kai face first choice for CJK only, not Latin or code. */
 @font-face {
   font-family: "Timem Kai";
-  src: local("AR PL UKai CN"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03");
+  src: local("AR PL UKai CN"), local("STKaitiSC-Regular"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03");
   unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
 }
 /* Some WebKit ports resolve an absent local name to a substitute instead of
@@ -10,9 +10,17 @@
 @supports (font: -apple-system-body) or (-webkit-touch-callout: none) {
   @font-face {
     font-family: "Timem Kai";
-    src: local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03"), local("AR PL UKai CN");
+    src: local("STKaitiSC-Regular"), local("KaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03"), local("AR PL UKai CN");
     unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
   }
+}
+/* macOS exposes separate faces. Both role weights (550/650) match 700.
+   Keep local Kai fallbacks for systems without the native bold face. */
+@font-face {
+  font-family: "Timem Kai";
+  src: local("STKaitiSC-Bold"), local("Kaiti SC Bold"), local("AR PL UKai CN"), local("STKaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03");
+  font-weight: 700;
+  unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
 }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-300.woff2") format("woff2"); font-style: normal; font-weight: 300; font-display: swap; }
 @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/IBMPlexMono-Latin-400.woff2") format("woff2"); font-style: normal; font-weight: 400; font-display: swap; }
@@ -3038,6 +3046,8 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .session-group:first-child .session-group-heading { margin-top: 0; }
 .session-group-toggle { min-width: 0; flex: 1; display: flex; align-items: center; gap: 7px; padding: 2px; color: var(--management-text); font-size: 13px; font-weight: 500; line-height: 18px; }
 .session-group-icon {
+  position: relative;
+  display: grid;
   flex: none;
   width: var(--team-badge);
   height: var(--team-badge);
@@ -3050,18 +3060,24 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
   color: color-mix(in srgb, var(--management-accent-hover) 65%, var(--management-text));
   background: var(--management-accent-surface-hover);
 }
-.session-team-block[data-working-member] .session-group-icon {
-  --team-working-overlay: inset 0 0 0 var(--team-badge) color-mix(in srgb, var(--agent-working-blue) 30%, transparent);
-  box-shadow: var(--team-working-overlay);
+/* Animate the tint alone, not the badge shadow or the foreground glyph. */
+.session-team-block[data-working-member] .session-group-icon::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--agent-working-blue) 30%, transparent);
+  pointer-events: none;
 }
+.session-group-icon > svg { position: relative; }
 @media (prefers-reduced-motion: no-preference) {
-  .session-team-block[data-working-member] .session-group-icon {
+  .session-team-block[data-working-member] .session-group-icon::before {
     animation: team-mark-breathe 4s ease-in-out infinite;
   }
 }
 @keyframes team-mark-breathe {
-  0%, 100% { box-shadow: inset 0 0 0 var(--team-badge) transparent; }
-  50% { box-shadow: var(--team-working-overlay); }
+  0%, 100% { opacity: 0; }
+  50% { opacity: 1; }
 }
 .session-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-group-unread-dot { width: 6px; height: 6px; flex: none; margin-left: 2px; border-radius: 50%; background: #4aa3ff; box-shadow: 0 0 0 2px #4aa3ff18, 0 0 8px #4aa3ff38; }

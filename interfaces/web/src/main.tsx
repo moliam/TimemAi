@@ -5591,7 +5591,9 @@ function TimemApp() {
                 }
               },
             } : {})}>
-              <Users size={18} strokeWidth={1.8} className="session-group-icon" aria-hidden="true" />
+              <span className="session-group-icon" aria-hidden="true">
+                <Users size={14} strokeWidth={1.8} />
+              </span>
               <span className="session-group-name">{group.name}</span>
               {/* Count only: no "members"/"人" wording. */}
               {/* Active members only: an archived one is history, not headcount. */}

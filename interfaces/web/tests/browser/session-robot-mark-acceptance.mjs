@@ -292,17 +292,21 @@ async function main() {
       assert(await browser.evaluate(`(() => {
         document.documentElement.dataset.theme = '${theme}';
         const logo = ${icon};
-        const animation = logo.getAnimations().find(a => a.effect.getKeyframes().some(k => k.boxShadow));
-        if (!animation) return false;
+        const animation = logo.getAnimations({subtree:true}).find(a => a.animationName === 'team-mark-breathe');
+        if (!animation || animation.effect.pseudoElement !== '::before') return false;
+        // Repainting an inset shadow here used to keep the main thread busy at display rate.
+        const frames = animation.effect.getKeyframes();
+        if (!frames.every(k => 'opacity' in k && !('boxShadow' in k) && !('backgroundColor' in k))) return false;
+        animation.pause();
         animation.currentTime = 0;
-        const { backgroundColor, color, boxShadow } = getComputedStyle(logo);
+        const { backgroundColor, color } = getComputedStyle(logo);
+        const tint = getComputedStyle(logo, '::before');
+        if (tint.opacity !== '0') return false;
         animation.currentTime = animation.effect.getTiming().duration / 2;
         const peak = getComputedStyle(logo);
         const dot = document.querySelector('.session-row .session-working-icon');
         const blue = getComputedStyle(dot).backgroundColor;
-        // Animated shadows may serialize as oklab() while color-mix uses
-        // color(srgb ...). Compare rendered RGBA, not CSS spellings.
-        const actual = peak.boxShadow.match(/[a-z]+\\([^)]+\\)/i)?.[0];
+        const actual = tint.backgroundColor;
         const expected = 'color-mix(in srgb, ' + blue + ' 30%, transparent)';
         if (!actual || !CSS.supports('color', actual) || !CSS.supports('color', expected)) return false;
         const ctx = document.createElement('canvas').getContext('2d');
@@ -313,17 +317,18 @@ async function main() {
           return ctx.getImageData(0, 0, 1, 1).data.join(',');
         };
         return peak.backgroundColor === backgroundColor && peak.color === color
-          && peak.boxShadow !== boxShadow && rgba(actual) === rgba(expected);
+          && tint.opacity === '1' && rgba(actual) === rgba(expected);
       })()`), `collapsed team logo breathes in ${theme}`);
     }
     await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-    const background = `getComputedStyle(${icon}).boxShadow`;
+    const background = `getComputedStyle(${icon}, '::before').backgroundColor`;
     const workingTint = await browser.evaluate(background);
-    assert(await browser.evaluate(`${icon}.getAnimations().length === 0`), "reduced motion keeps a static team mark");
+    assert(await browser.evaluate(`getComputedStyle(${icon}, '::before').opacity === '1'`), "static tint is visible");
+    assert(await browser.evaluate(`${icon}.getAnimations({subtree:true}).length === 0`), "reduced motion keeps a static team mark");
     host.send({ type: "turn_finished", session_id: "s-team-busy", turn_id: "turn-team-busy", outcome: { text: "Done", completion: { stop_reason: "TurnComplete" } } });
     await waitFor(async () => (await browser.evaluate(background)) !== workingTint, "last teammate finishing restores the idle tint");
     await browser.call("Emulation.setEmulatedMedia", { features: [] });
-    assert(await browser.evaluate(`${icon}.getAnimations().length === 0`), "busy standalone Agent does not animate idle team");
+    assert(await browser.evaluate(`${icon}.getAnimations({subtree:true}).length === 0`), "busy standalone Agent does not animate idle team");
     await browser.evaluate(`${team}.querySelector('.session-group-toggle').click()`);
     await waitFor(() => browser.evaluate(`!!(${rowState}).member`), "team expands");
     for (const width of [1280, 390]) {

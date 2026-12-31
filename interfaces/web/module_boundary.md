@@ -6,7 +6,7 @@ one presentation implementation of the same UI-neutral Core Turn semantics used
 by Shell, iOS, desktop, and future clients; browser framework choices must not
 become Agent lifecycle rules.
 
-Chat typography: when Kai is selected, a local-only CJK-range face precedes the role’s Latin stack so platform fallback cannot claim Han first. Keep the ordinary family stack for missing faces, other scripts and the other role. No font download or availability inference from `document.fonts.check`.
+Chat typography: when Kai is selected, a local-only CJK-range face precedes the role’s Latin stack so platform fallback cannot claim Han first. Map regular and bold to their distinct local Kaiti SC faces when available. Keep the ordinary family stack for missing faces, other scripts and the other role. No font download or availability inference from `document.fonts.check`.
 
 Before changing this module, read `docs/turn-state-projection-architecture.md` for the shared Core, Bridge, Interface, and lifecycle boundary.
 
@@ -194,7 +194,8 @@ It may contain:
   between the sidebar and a card, and the team name at weight 500 so it never
   competes with the member rows. A translucent overlay in the Agent working
   dot’s blue breathes over the unchanged team badge background when any member
-  is visually working, even when collapsed. Reduced motion keeps a static tint.
+  is visually working, even when collapsed. Only the overlay opacity animates;
+  the glyph stays opaque. Reduced motion keeps a static tint.
 - `session_team_request.ts` is the one mutation lane of the team dialogs: `useTeamRequest`
   registers its reply consumer under a client request id, reads a rejection before an
   accepted result, runs the done-callback from a ref at receive time, and times out
