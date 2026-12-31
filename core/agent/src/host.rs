@@ -850,6 +850,24 @@ pub fn capability_negotiation_topic_event(
     )
 }
 
+/// Report the actual applied route, never a re-read of a mutable definition.
+/// Its generation is Host-local metadata, not a change to the user's selection.
+pub(crate) fn model_endpoint_switched_topic_event(
+    session_id: impl Into<String>,
+    config: &crate::ModelServiceConfig,
+) -> CoreTopicEvent {
+    let mut event = model_endpoint_failover_topic_event(
+        session_id,
+        "switched",
+        config.interaction.model_endpoint_id.as_deref(),
+        Some(&config.model),
+        Some(&config.base_url),
+        None,
+    );
+    event.payload["model_route_revision"] = json!(config.interaction.model_route_revision);
+    event
+}
+
 pub fn model_endpoint_failover_topic_event(
     session_id: impl Into<String>,
     phase: &str,

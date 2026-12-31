@@ -613,6 +613,12 @@ fn request_reasoning(
         endpoint_id: endpoint_id.clone(),
         effort: effort.to_owned(),
         selection_revision: config.interaction.reasoning_selection_revision,
+        // Hold the critical policy fixed: H1 can raise the effort on its own
+        // or mask an offset. The ordinary zero-offset path resolves only once.
+        model_adjusted: request.reasoning_adjust != 0
+            && crate::model_requirements::resolve_reasoning(config, request.critical_reasoning, 0)
+                .intensity_label()
+                != effort,
     })
 }
 
@@ -1255,13 +1261,9 @@ fn run_session_turn_with_model_client_and_reminder_override(
                             {
                                 consecutive_endpoint_failures = 0;
                                 ui.on_core_topic_events(&[
-                                    crate::host::model_endpoint_failover_topic_event(
+                                    crate::host::model_endpoint_switched_topic_event(
                                         request.session,
-                                        "switched",
-                                        config.interaction.model_endpoint_id.as_deref(),
-                                        Some(config.model.as_str()),
-                                        Some(config.base_url.as_str()),
-                                        None,
+                                        config,
                                     ),
                                 ]);
                                 core.set_response_protocol(config.response_protocol);
@@ -1303,13 +1305,9 @@ fn run_session_turn_with_model_client_and_reminder_override(
                                 project_turn_reasoning(core, config, true);
                                 consecutive_endpoint_failures = 0;
                                 ui.on_core_topic_events(&[
-                                    crate::host::model_endpoint_failover_topic_event(
+                                    crate::host::model_endpoint_switched_topic_event(
                                         request.session,
-                                        "switched",
-                                        config.interaction.model_endpoint_id.as_deref(),
-                                        Some(config.model.as_str()),
-                                        Some(config.base_url.as_str()),
-                                        None,
+                                        config,
                                     ),
                                 ]);
                                 core.set_response_protocol(config.response_protocol);
@@ -1842,14 +1840,7 @@ impl RoundQuotaFailures {
                 Some(&from.base_url),
                 Some(error),
             ),
-            crate::host::model_endpoint_failover_topic_event(
-                session,
-                "switched",
-                config.interaction.model_endpoint_id.as_deref(),
-                Some(&config.model),
-                Some(&config.base_url),
-                None,
-            ),
+            crate::host::model_endpoint_switched_topic_event(session, config),
         ]);
         true
     }

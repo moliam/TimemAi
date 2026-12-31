@@ -182,6 +182,9 @@ pub struct TurnReasoning {
     pub effort: String,
     /// Current manual selection generation, not a persisted preference.
     pub selection_revision: u64,
+    /// A model-requested adjustment changed this request's effective effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_adjusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

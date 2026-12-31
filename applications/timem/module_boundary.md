@@ -43,7 +43,11 @@ The product Web host is split by internal responsibility under `src/server/`:
 - `src/mailbox.rs` owns the shared local spool format and atomic no-overwrite
   publication. Separate Web Hosts share it only under a common HOME and use
   separate MEMs. The owning Host serializes mailbox index updates and does not
-  hold that guard while waiting for a read receipt.
+  hold that guard while waiting for a read receipt. If a local fresh Turn
+  cannot resolve any bound endpoint (`model_endpoint_not_found`), fail that
+  recipient immediately without spooling. This is not transient backpressure.
+  Other recipients, busy supplements, retriable handoffs, and cross-Host
+  envelopes retain their ordinary delivery and receipt semantics.
 - `mem_maintenance.rs` owns bounded memory-space maintenance. `align_owned_settings` is the registration point for fixed MEM settings on Web Host startup and space switch. Only re-read and commit after acquiring the target lease; read-only construction must not migrate. Use Core `FixedSettings`, not per-field missing-key branches.
 - `server.rs` remains the parent composition module while further behavior-preserving extraction is
   performed incrementally. New code should enter the narrowest existing submodule rather than
@@ -416,6 +420,14 @@ and is sent as `session_endpoint_reasoning_auto_adjust_update`. Only explicit se
 Each active-endpoint selection advances the runtime-only selection revision,
 even if the default is unchanged. Core projects temporary `reason_effort`
 changes on the active Turn, not into stored preferences or a second Host cache.
+A committed failover batch has a separate runtime-only monotonic revision.
+Only a primary worker's `switched` for that batch and a member of that route
+may select a standby. Keep bounded display/effort views (no keys or request
+fields) of those configs for the profile and `self get`. Do not re-read a
+mutable shared definition to decide the live model. A switch never reorders
+or persists the preference chain. Image admission for later supplements uses
+the same active route’s catalog facts. Changing the active auto-adjust switch
+invalidates the previous selection projection just like manual selection.
 The Host may project exact catalog
 knowledge or an unknown value into Core, but it must not classify provider failures or invent a
 capability result.

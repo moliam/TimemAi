@@ -13701,6 +13701,7 @@ fn test_web_session(session_id: &str, ordinal: u32, display_name: String) -> Web
         work_instruction,
         runtime: WebSessionRuntime {
             model_endpoint_id: None,
+            standby_routes: Default::default(),
             active_model_endpoint_id: None,
             model_endpoint_ids: Vec::new(),
             reasoning_effort_override: None,
@@ -22266,7 +22267,17 @@ fn manual_endpoint_reasoning_selection_persists_and_invalidates_old_turn_request
         session.runtime_profile.reasoning_selection_revision
     };
     let high = pick("high");
-    assert!(pick("high") > high);
+    let selected = pick("high");
+    assert!(selected > high);
+    let toggle = |enabled| {
+        update_session_endpoint_reasoning_auto_adjust(&state, &session_id, endpoint_id, enabled)
+            .unwrap()
+            .reasoning_selection_revision
+    };
+    let off = toggle(false);
+    assert!(off > selected);
+    assert_eq!(toggle(false), off);
+    assert!(toggle(true) > off);
     assert_eq!(
         state
             .mem
@@ -22280,6 +22291,26 @@ fn manual_endpoint_reasoning_selection_persists_and_invalidates_old_turn_request
             .as_deref(),
         Some("medium")
     );
+    // Keep the preference, but never report a level the new route rejects.
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let endpoint = mem
+            .model_endpoints
+            .iter_mut()
+            .find(|ep| ep.id == endpoint_id)
+            .unwrap();
+        endpoint.requirements.allowed_reasoning = Some(vec!["low".into(), "medium".into()]);
+    }
+    let rebound = apply_model_endpoint(&state, &session_id, endpoint_id).unwrap();
+    assert_eq!(rebound.reasoning_effort.as_deref(), Some("medium"));
+    let current = endpoint_authoring::execute_scoped(
+        &state,
+        &session_id,
+        agent_core::endpoint::Command::Current,
+    )
+    .unwrap();
+    assert_eq!(current["reasoning_override"], "high");
+    assert_eq!(current["reasoning_effort"], "medium");
     let manager = std::mem::take(&mut *state.manager.lock().unwrap());
     manager.shutdown_all().unwrap();
     let _ = std::fs::remove_dir_all(root);
@@ -22589,6 +22620,14 @@ fn clearing_chain_during_a_turn_restores_unbound_config_on_the_next_api_request(
     submit_turn(&state, &session_id, "unbind during one Turn".to_string()).unwrap();
     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     apply_model_endpoint_chain(&state, &session_id, &[]).unwrap();
+    let route_revision = || {
+        state.sessions.lock().unwrap()[&session_id]
+            .runtime
+            .standby_routes
+            .revision
+    };
+    let unbound_revision = route_revision();
+    assert!(unbound_revision > captured.lock().unwrap()[0].interaction.model_route_revision);
     assert_eq!(captured.lock().unwrap()[0].model, "boundary-model-a");
     release_tx.send(()).unwrap();
 
@@ -22606,6 +22645,8 @@ fn clearing_chain_during_a_turn_restores_unbound_config_on_the_next_api_request(
         assert!(session.runtime_profile.active_model_endpoint_id.is_none());
         assert_eq!(session.runtime.settings.config, unbound_config);
     }
+    apply_model_endpoint(&state, &session_id, "endpoint-boundary-a").unwrap();
+    assert!(route_revision() > unbound_revision);
 
     let manager = {
         let mut guard = state.manager.lock().unwrap();
@@ -22678,25 +22719,23 @@ fn rate_limit_failover_projects_the_committed_current_endpoint() {
         .unwrap()
         .insert(session_id.clone(), session);
     persist_web_session(&state, &session_id).unwrap();
-    upsert_model_endpoint(
-        &state,
-        endpoint_boundary_input("endpoint-boundary-a", "medium"),
-    )
-    .unwrap();
-    upsert_model_endpoint(
-        &state,
-        endpoint_boundary_input("endpoint-boundary-b", "low"),
-    )
-    .unwrap();
-    apply_model_endpoint_chain(
-        &state,
-        &session_id,
-        &[
-            "endpoint-boundary-a".to_string(),
-            "endpoint-boundary-b".to_string(),
-        ],
-    )
-    .unwrap();
+    let a = "endpoint-boundary-a";
+    let b = "endpoint-boundary-b";
+    let chain = [a.to_string(), b.to_string()];
+    upsert_model_endpoint(&state, endpoint_boundary_input(a, "medium")).unwrap();
+    upsert_model_endpoint(&state, endpoint_boundary_input(b, "high")).unwrap();
+    apply_model_endpoint_chain(&state, &session_id, &chain).unwrap();
+    let store = current_session_store(&state).unwrap();
+    let before = store.load_session(&session_id).unwrap().unwrap();
+    let current = || {
+        endpoint_authoring::execute_scoped(
+            &state,
+            &session_id,
+            agent_core::endpoint::Command::Current,
+        )
+        .unwrap()
+    };
+    assert_eq!(current()["endpoint_id"], a);
 
     submit_turn(&state, &session_id, "fail over A".to_string()).unwrap();
     // Three consecutive rate-limit strikes on the primary, then the ordered
@@ -22708,6 +22747,42 @@ fn rate_limit_failover_projects_the_committed_current_endpoint() {
     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 3);
     release_tx.send(()).unwrap();
     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 4);
+    // B is already on the wire. Drift its shared definition without publishing
+    // another route, before the Host processes the queued switched event.
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let shared = mem
+            .model_endpoints
+            .iter_mut()
+            .find(|ep| ep.id == b)
+            .unwrap();
+        shared.model = "unpublished-b".into();
+        shared.reasoning_effort = Some("low".into());
+        shared.requirements.allowed_reasoning = Some(vec!["low".into()]);
+        shared.max_llm_input_tokens = 48_000;
+    }
+    let mut switched = None;
+    for (sid, context, worker, event) in drain_worker_events(&state) {
+        if let CoreSessionWorkerEvent::Topics(events) = &event {
+            for topic in events {
+                if topic.topic.name == CORE_TOPIC_MODEL_ENDPOINT_FAILOVER
+                    && topic.payload["phase"] == "switched"
+                {
+                    assert_eq!(topic.payload["endpoint_id"], b);
+                    assert!(switched.replace(topic.clone()).is_none());
+                }
+            }
+        }
+        handle_scoped_worker_event(&state, &sid, &context, &worker, event);
+    }
+    let mut stale = switched.expect("the Worker committed the failover before calling B");
+    let profile = || {
+        state.sessions.lock().unwrap()[&session_id]
+            .runtime_profile
+            .clone()
+    };
+    let live = profile();
+    let view = current();
     release_tx.send(()).unwrap();
     drive_endpoint_boundary_turn_until_ready(&state, &session_id);
 
@@ -22724,20 +22799,130 @@ fn rate_limit_failover_projects_the_committed_current_endpoint() {
             "boundary-model-b"
         ]
     );
+    let sent = &calls[3];
+    assert!(sent.interaction.model_route_revision > 0);
+    assert_eq!(
+        stale.payload["model_route_revision"],
+        sent.interaction.model_route_revision
+    );
+    assert_eq!(live.model_endpoint_id.as_deref(), Some(a));
+    assert_eq!(live.model_endpoint_ids, chain);
+    assert_eq!(live.active_model_endpoint_id.as_deref(), Some(b));
+    assert_eq!(live.model, sent.model);
+    assert_eq!(live.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        live.reasoning_effort,
+        sent.openai_compatible.reasoning_effort
+    );
+    assert_eq!(live.api_protocol, sent.api_protocol.label());
+    assert_eq!(live.response_protocol, sent.response_protocol.name());
+    assert_eq!(live.base_url, sent.base_url);
+    assert_eq!(live.stream, sent.openai_compatible.stream);
+    assert_eq!(live.max_llm_input_tokens, sent.max_llm_input_tokens);
+    assert_eq!(live.max_llm_output_tokens, sent.max_llm_output_tokens);
+    assert_eq!(
+        live.reasoning_selection_revision,
+        sent.interaction.reasoning_selection_revision
+    );
+    assert_eq!(view["endpoint_id"], b);
+    assert_eq!(view["model_endpoint_ids"], json!(chain));
+    assert_eq!(view["model"], live.model);
+    assert_eq!(view["reasoning_effort"], "high");
+    assert!(view["reasoning_override"].is_null());
+    assert_eq!(view["reasoning_shared_default"], "low");
+    assert_eq!(view["allowed_reasoning"], json!(["low", "high"]));
+    assert_eq!(
+        view["allowed_reasoning"],
+        json!(supported_reasoning_levels(sent))
+    );
+    assert_eq!(view["max_input_tokens"], live.max_llm_input_tokens);
     drop(calls);
-    let session = &state.sessions.lock().unwrap()[&session_id];
+    assert_eq!(profile(), live);
+    assert_eq!(current(), view);
+    {
+        let sessions = state.sessions.lock().unwrap();
+        let session = &sessions[&session_id];
+        assert_eq!(session.runtime.model_endpoint_id.as_deref(), Some(a));
+        assert_eq!(session.runtime.active_model_endpoint_id.as_deref(), Some(b));
+        assert_eq!(session.max_llm_input_tokens, live.max_llm_input_tokens);
+    }
+    let after = store.load_session(&session_id).unwrap().unwrap();
+    assert_eq!(after.model_endpoint_id.as_deref(), Some(a));
+    assert_eq!(after.model_endpoint_ids, chain);
     assert_eq!(
-        session.runtime.model_endpoint_id.as_deref(),
-        Some("endpoint-boundary-a")
+        after.reasoning_effort_override,
+        before.reasoning_effort_override
     );
     assert_eq!(
-        session.runtime_profile.model_endpoint_id.as_deref(),
-        Some("endpoint-boundary-a")
+        after.endpoint_reasoning_efforts,
+        before.endpoint_reasoning_efforts
     );
     assert_eq!(
-        session.runtime_profile.active_model_endpoint_id.as_deref(),
-        Some("endpoint-boundary-b")
+        after.endpoint_reasoning_auto_adjust,
+        before.endpoint_reasoning_auto_adjust
     );
+    assert_eq!(
+        after.endpoint_max_input_tokens,
+        before.endpoint_max_input_tokens
+    );
+
+    // Re-publish the same chain after A recovers: B is still eligible, so
+    // checking only the endpoint id would accept this obsolete notification.
+    state.model_endpoint_health.lock().unwrap().remove(a);
+    let rebound = apply_model_endpoint_chain(&state, &session_id, &chain).unwrap();
+    assert_eq!(rebound.active_model_endpoint_id.as_deref(), Some(a));
+    let rebound_view = current();
+    assert_eq!(rebound_view["endpoint_id"], a);
+    let old = stale.clone();
+    stale.payload["model_route_revision"] = json!(0);
+    let mut missing = stale.clone();
+    missing
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("model_route_revision");
+    let (context, worker) = primary_worker_scope(&state, &session_id).unwrap();
+    handle_scoped_worker_event(
+        &state,
+        &session_id,
+        &context,
+        &worker,
+        CoreSessionWorkerEvent::Topics(vec![old, stale, missing]),
+    );
+    assert_eq!(profile(), rebound);
+    assert_eq!(current(), rebound_view);
+
+    // A supplement must respect the committed standby's text-only model even
+    // after its shared definition changes. Unknown primary capability allows images.
+    let text_only = agent_core::model_catalog::models()
+        .iter()
+        .find(|m| m.id == "z-glm5.3")
+        .unwrap();
+    {
+        let mut mem = state.mem.lock().unwrap();
+        let shared = mem
+            .model_endpoints
+            .iter_mut()
+            .find(|ep| ep.id == b)
+            .unwrap();
+        shared.model = text_only.model.clone();
+        shared.catalog_id = Some(text_only.id.clone());
+        shared.requirements.provider = Some(text_only.provider.clone());
+    }
+    apply_model_endpoint_chain(&state, &session_id, &chain).unwrap();
+    assert!(session_takes_images(&state, &session_id));
+    state
+        .mem
+        .lock()
+        .unwrap()
+        .model_endpoints
+        .retain(|ep| ep.id != b);
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let runtime = &mut sessions.get_mut(&session_id).unwrap().runtime;
+        runtime.active_model_endpoint_id = Some(b.to_owned());
+    }
+    assert!(!session_takes_images(&state, &session_id));
 
     let manager = {
         let mut guard = state.manager.lock().unwrap();
@@ -23059,6 +23244,7 @@ fn model_endpoint_apply_persistence_failure_never_publishes_the_candidate() {
         before_profile,
         before_max_input,
         before_binding,
+        before_revision,
         before_overrides,
         before_forward_cache,
     ) = {
@@ -23069,6 +23255,7 @@ fn model_endpoint_apply_persistence_failure_never_publishes_the_candidate() {
             session.runtime_profile.clone(),
             session.max_llm_input_tokens,
             session.runtime.model_endpoint_id.clone(),
+            session.runtime.standby_routes.revision,
             session.runtime.env_overrides.clone(),
             session.runtime.forward_compatible_cache.clone(),
         )
@@ -23090,6 +23277,7 @@ fn model_endpoint_apply_persistence_failure_never_publishes_the_candidate() {
         let sessions = state.sessions.lock().unwrap();
         let session = &sessions[&session_id];
         assert_eq!(session.runtime.settings.config, before_config);
+        assert_eq!(session.runtime.standby_routes.revision, before_revision);
         assert_eq!(session.runtime_profile, before_profile);
         assert_eq!(session.max_llm_input_tokens, before_max_input);
         assert_eq!(session.runtime.model_endpoint_id, before_binding);
@@ -23118,6 +23306,10 @@ fn model_endpoint_apply_persistence_failure_never_publishes_the_candidate() {
         "request after failed apply".to_string(),
     )
     .unwrap();
+    // Only this successful submit refresh can advance the committed route.
+    // All other fields and all retries must still equal the original config.
+    let mut before_config = before_config;
+    before_config.interaction.model_route_revision = before_revision + 1;
     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     {
         let calls = captured.lock().unwrap();
@@ -32883,6 +33075,84 @@ fn mailbox_local_delivery_is_bidirectional_between_two_sessions() {
 }
 
 #[test]
+fn local_mailbox_handoff_missing_endpoint() {
+    let (_guard, state, sender) = mailbox_e2e_setup("mailbox_e2e_missing_endpoint");
+    let recipient = register_real_worker(&state, "mailbox_e2e_missing_endpoint_peer");
+    let to = member_mailbox(&state, &recipient);
+    let original_endpoint = {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut(&recipient).unwrap();
+        assert!(current_turn_id(session).is_none());
+        let runtime = &mut session.runtime;
+        (
+            runtime.model_endpoint_id.replace("missing-endpoint".into()),
+            std::mem::take(&mut runtime.model_endpoint_ids),
+        )
+    };
+    let mail = MemMail {
+        id: "m_missing_endpoint".into(),
+        from: member_mailbox(&state, &sender),
+        to: to.clone(),
+        msg: "missing endpoint".into(),
+        created_at_ms: now_ms(),
+        recipients: Vec::new(),
+        silent: false,
+    };
+    assert_eq!(
+        deliver_local_mailbox_mail(&state, &recipient, &mail).unwrap_err(),
+        "model_endpoint_not_found"
+    );
+
+    let outcome =
+        handle_mailbox_send_topic(&state, &sender, &json!({"to": to, "msg": mail.msg})).unwrap();
+    assert_eq!(outcome.accepted_count, 0);
+    assert!(!outcome.initially_read);
+    assert_eq!(outcome.failed_recipients, [to.as_str()]);
+    let reason = outcome.error.expect("the sender needs the refusal reason");
+    assert!(reason.contains("model_endpoint_not_found"), "{reason}");
+    let outbox = load_mailbox_state(&state, &sender).unwrap();
+    assert_eq!(outbox.entries[0].id, outcome.mail_id);
+    assert_eq!(outbox.entries[0].state, "failed");
+    let assert_not_delivered = || {
+        assert!(crate::mailbox::scan_mails(&e2e_inbox(&to)).is_empty());
+        assert!(load_mailbox_state(&state, &recipient)
+            .unwrap()
+            .entries
+            .is_empty());
+        assert!(current_turn_id(&state.sessions.lock().unwrap()[&recipient]).is_none());
+    };
+    assert_not_delivered();
+
+    // Refusing the first recipient must not prevent delivery to a healthy peer.
+    let healthy = register_real_worker(&state, "mailbox_e2e_healthy_peer");
+    let peer = member_mailbox(&state, &healthy);
+    let mixed = handle_mailbox_send_topic(
+        &state,
+        &sender,
+        &json!({"audience": "multi", "recipients": [to, peer], "msg": "mixed delivery"}),
+    )
+    .unwrap();
+    assert_eq!(mixed.accepted_count, 1);
+    assert_eq!(mixed.failed_recipients, [to.as_str()]);
+    assert!(mixed.error.is_none());
+    assert!(mixed.initially_read);
+    let inbox = load_mailbox_state(&state, &healthy).unwrap();
+    assert_eq!(inbox.entries.len(), 1);
+    assert_eq!(inbox.entries[0].id, mixed.mail_id);
+    assert_eq!(inbox.entries[0].state, "read");
+    assert_not_delivered();
+
+    // Restoring the endpoint must not replay either refused delivery.
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let runtime = &mut sessions.get_mut(&recipient).unwrap().runtime;
+        (runtime.model_endpoint_id, runtime.model_endpoint_ids) = original_endpoint;
+    }
+    mailbox_tick(&state);
+    assert_not_delivered();
+}
+
+#[test]
 fn local_mailbox_handoff_failure_falls_back_to_spool() {
     let (_guard, state, sender) = mailbox_e2e_setup("mailbox_e2e_local_fallback");
     let recipient = register_real_worker(&state, "mailbox_e2e_local_fallback_peer");
@@ -39850,6 +40120,7 @@ fn startup_migration_takes_mem_alone_never_the_session_table() {
 
     let mut runtime = WebSessionRuntime {
         model_endpoint_id: None,
+        standby_routes: Default::default(),
         active_model_endpoint_id: None,
         model_endpoint_ids: Vec::new(),
         reasoning_effort_override: None,

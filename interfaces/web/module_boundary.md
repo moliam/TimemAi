@@ -99,6 +99,11 @@ It may contain:
   the endpoint list always shows saved defaults. Only the header overlays
   the current `turn_projection` effort when active endpoint and selection
   revision match. Both manual pickers save the Agent’s per-endpoint default.
+  Tint and the model-adjustment tooltip require an active, matching, displayed
+  `reasoning.effort` with `reasoning.model_adjusted === true`. A missing flag
+  (older Host), a different level, a route switch, or rate limiting is never
+  evidence of a model adjustment. An unsupported live level cannot tint the
+  fallback selection. Finished projections restore the current route’s baseline.
 - The Skill catalog (`skill_panel.tsx` → `SkillList`, shared by the session
   dialog and the system-defaults page) has a two-option radio scope: "All
   skills" shows every row; "Enabled" shows only enabled rows but keeps each

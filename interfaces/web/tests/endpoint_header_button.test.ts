@@ -49,8 +49,11 @@ describe("header endpoint selector", () => {
     // A bound Session writes the active endpoint's own selection: the
     // session-wide choice is shadowed by that override on the Host.
     expect(source).toContain('type: "session_endpoint_reasoning_effort_update"');
-    expect(source).toContain("endpoint_id: headerActiveEndpointId");
-    expect(source).toContain("activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[");
+    expect(source).toMatch(/type: "session_endpoint_reasoning_effort_update",\s+session_id: activeSession.session_id,\s+endpoint_id: activeEndpointId,/);
+    expect(source).toContain("const headerProfile = activeSession?.runtime_profile;");
+    expect(source).toContain("savedReasoningLevel(headerProfile, activeEndpointId, headerModelEndpoint, headerCatalog)");
+    expect(source).toContain("reasoningValue={reasoningChip.value}");
+    expect(source).toContain("reasoningTransient={reasoningChip.transient}");
     expect(source).toContain('key: "TIMEM_REASONING_EFFORT"');
     expect(source).toContain('type: "session_endpoint_max_input_tokens_update"');
     expect(source).toContain('key: "TIMEM_MAX_LLM_INPUT"');

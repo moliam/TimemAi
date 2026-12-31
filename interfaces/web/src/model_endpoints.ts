@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import type { TurnProjection } from "./protocol";
 import { unconfiguredModelLabel } from "./model_service_ui";
 
 export type ModelEndpoint = {
@@ -425,16 +426,12 @@ export function sessionReasoningOptions(
   return [...new Set(endpoint.requirements?.allowed_reasoning ?? model?.efforts ?? [])];
 }
 
-// The reasoning level the next request will use without a model-side
-// boost/decrease. This mirrors the Host: `session_endpoint_reasoning_override`
-// (the Agent's per-endpoint choice, then its session-wide choice) falls back to
-// the endpoint's own saved level (`project_endpoint_onto_config`), and Core's
-// `resolve_reasoning` falls back to the catalog model's default. Every level
-// must be present here, or a request running on an inherited level looks like a
-// transient one.
+// Saved/default display only. Never infer the source of a live level from it.
 export function savedReasoningLevel(
   profile:
     | {
+        active_model_endpoint_id?: string | null;
+        model_endpoint_id?: string | null;
         endpoint_reasoning_efforts?: Record<string, string>;
         reasoning_effort?: string | null;
       }
@@ -443,24 +440,41 @@ export function savedReasoningLevel(
   endpoint: Pick<ModelEndpoint, "reasoning_effort" | "catalog_id" | "model" | "requirements"> | undefined,
   catalog: readonly CatalogModel[],
 ): string {
+  // The Host has already applied valid overrides to the active route. Its
+  // effective level outranks stale preferences left by a capability change.
+  // Never reuse it for a standby row. Older profiles may omit the route IDs.
+  const activeId = profile?.active_model_endpoint_id ?? profile?.model_endpoint_id;
+  const effective = !activeId || activeId === endpointId ? profile?.reasoning_effort : undefined;
   return (
+    effective ??
     (endpointId ? profile?.endpoint_reasoning_efforts?.[endpointId] : undefined) ??
-    profile?.reasoning_effort ??
     endpoint?.reasoning_effort ??
     endpointCatalogModel(endpoint, catalog)?.default_effort ??
     ""
   );
 }
 
-// The chip is tinted only while the live projection carries a level other than
-// the saved one AND the header is actually showing that live level (a stale
-// projection for another selection revision must not tint anything).
-export function reasoningLevelIsTransient(
-  live: { effort: string } | undefined,
+// Resolve both label and tint together: neither an ineligible request nor a
+// fallback label can inherit a model-adjustment marker from another selection.
+export function headerReasoning(
+  projection: TurnProjection | undefined,
+  endpointId: string | null | undefined,
+  selectionRevision: number | undefined,
   saved: string,
-  shown: string,
-): boolean {
-  return !!live && live.effort !== saved && shown === live.effort;
+  options: readonly string[],
+  defaultEffort: string,
+): { value: string; transient: boolean } {
+  const live = projection?.state === "active" ? projection.reasoning : undefined;
+  if (
+    live && endpointId && live.endpoint_id === endpointId &&
+    selectionRevision !== undefined && live.selection_revision === selectionRevision &&
+    options.includes(live.effort)
+  ) {
+    return { value: live.effort, transient: live.model_adjusted === true };
+  }
+  const value = options.includes(saved) ? saved
+    : options.includes(defaultEffort) ? defaultEffort : (options[0] ?? "");
+  return { value, transient: false };
 }
 
 const CUSTOM_REASONING_LEVEL_ORDER = ["none", ...REASONING_EFFORT_OPTIONS] as const;

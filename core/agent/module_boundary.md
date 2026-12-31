@@ -595,8 +595,12 @@ both offset and budget at admission and completion (including cancellation and
 failure). Endpoint changes, changed daily anchors and manual selections reset
 the offset without refilling the Turn budget. Re-project the ordered levels
 and `InteractionConfig.reasoning_auto_adjust` on route changes; disabled
-or unsupported tools are hidden and fail closed. Only the resolved request
-level is projected on the active Turn. The model never writes Host preferences.
+or unsupported tools are hidden and fail closed. The active Turn projects the
+resolved request level and `reasoning.model_adjusted` only for an effective
+model step: a nonzero offset must change the level relative to the same route
+and critical policy at zero offset. H1 alone, an offset masked by H1, and
+clamping at the current level do not count. This attribution never changes
+request policy. The model never writes Host preferences.
 `reasoning_change` compares consecutive requests within the Turn. The trailer asks the model to use the stronger pass for direction, methodology, and corrective reflection while preserving the active response/compaction protocol.
 
 The catalog entry behind an endpoint is resolved by `provider` + `model`

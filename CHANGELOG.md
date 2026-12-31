@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Show the actual failover route in the session profile and `self get`. Mark temporary reasoning changes only when a model adjustment affected the request, not for ordinary fallback or critical requests.
+- Report a missing model endpoint when a local mail recipient cannot start, rather than claiming delivery and waiting for a read timeout.
+
 ## [3.1.1] - 2026-12-21
 
 ### Added

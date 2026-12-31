@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyContextWindowChoice, savedReasoningLevel, reasoningLevelIsTransient, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionEnabled, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
+import { applyContextWindowChoice, savedReasoningLevel, headerReasoning, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionEnabled, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
 import { setLocale } from "../src/i18n";
 
 const endpoint = { id: "one", name: "Production", model: "gpt-4.1", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "https://api.example/v1", max_llm_input_tokens: 100_000, max_llm_output_tokens: 10_000, stream: false, function_calling: true, api_key_configured: true };
@@ -772,18 +772,16 @@ describe("endpoint capability feedback", () => {
 });
 
 describe("header reasoning chip: saved level and transient tint", () => {
-  // Mirrors the Host: Agent per-endpoint → Agent session-wide → endpoint's own
-  // saved level → catalog default. Real MEM data: most endpoints carry their own
-  // saved level and most Agents carry no override, so the last two fallbacks are
-  // the common path, not an edge case.
+  // Active route: Host-resolved level first. Without it, fall back to the
+  // Agent's per-endpoint record, endpoint setting, then catalog default.
   const chipModel = { id:"fixture/model", revision:1, provider:"openai", model:"fixture-model", label:"Fixture", base_url:"", efforts:["low","medium","high"], default_effort:"high", middle_default:false, min_input:3000, max_input:200000, min_output:512, max_output:30000, context_window:230000, protocols:[] };
   const chipCatalog = [chipModel];
   const chipEndpoint = { id:"one", name:"Chip", api_protocol:"openai-responses", response_protocol:"xml", base_url:"https://example.test/v1", catalog_id: chipModel.id, model: chipModel.model, requirements: { version: 1, provider: "openai" }, reasoning_effort: "medium" };
 
   it("follows the Host precedence for the saved level", () => {
-    // Agent override on this endpoint wins.
+    // Older Host with no effective value: keep the per-endpoint selection.
     expect(savedReasoningLevel({ endpoint_reasoning_efforts: { one: "xhigh" }, reasoning_effort: null }, "one", chipEndpoint, chipCatalog)).toBe("xhigh");
-    // No per-endpoint override: the Agent's session-wide choice wins.
+    // A legacy profile without route IDs can still carry an effective value.
     expect(savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: "low" }, "one", chipEndpoint, chipCatalog)).toBe("low");
     // Nothing chosen by the Agent: the endpoint's own saved level is what the request uses.
     expect(savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: null }, "one", chipEndpoint, chipCatalog)).toBe("medium");
@@ -793,18 +791,75 @@ describe("header reasoning chip: saved level and transient tint", () => {
     expect(savedReasoningLevel(undefined, null, undefined, chipCatalog)).toBe("");
   });
 
-  it("tints only a live level that differs from the saved one and is what the chip shows", () => {
-    // The reported bug: Agent without override on an endpoint whose saved level is medium;
-    // the model did not adjust anything, so the request runs at medium.
-    const saved = savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: null }, "one", chipEndpoint, chipCatalog);
-    expect(saved).toBe("medium");
-    expect(reasoningLevelIsTransient({ effort: "medium" }, saved, "medium")).toBe(false);
-    // A real boost: the request went to high while the saved level is medium.
-    expect(reasoningLevelIsTransient({ effort: "high" }, saved, "high")).toBe(true);
-    // A live projection for another selection revision (chip shows the saved level): no tint.
-    expect(reasoningLevelIsTransient({ effort: "high" }, saved, "medium")).toBe(false);
-    // No live request: no tint.
-    expect(reasoningLevelIsTransient(undefined, saved, "medium")).toBe(false);
+  it("prefers the active Host level over a stale override after capabilities narrow", () => {
+    const profile = {
+      model_endpoint_id: "primary", active_model_endpoint_id: "one",
+      endpoint_reasoning_efforts: { one: "high" }, reasoning_effort: "low",
+    };
+    const options = ["low", "medium"];
+    const endpoint = { ...chipEndpoint, requirements: { ...chipEndpoint.requirements, allowed_reasoning: options } };
+    const catalog = [{ ...chipModel, default_effort: "medium" }];
+    const baseline = savedReasoningLevel(profile, "one", endpoint, catalog);
+    expect(baseline).toBe("low");
+    expect(headerReasoning(undefined, "one", 7, baseline, options, "medium"))
+      .toEqual({ value: "low", transient: false });
+    // The active route's effective low must not leak into the primary or other standby rows.
+    expect(savedReasoningLevel(profile, "primary", chipEndpoint, catalog)).toBe("medium");
+    expect(savedReasoningLevel({ ...profile, reasoning_effort: null }, "one", chipEndpoint, catalog)).toBe("high");
+  });
+
+  const token = { session_id: "agent", turn_id: "turn", epoch: 1 };
+  const active = {
+    state: "active", token, stop_requested: false, input_admission: "open",
+    activity: { kind: "waiting_model", round: 1 },
+  } as const;
+  const request = { endpoint_id: "one", effort: "high", selection_revision: 7 };
+  const saved = savedReasoningLevel({ endpoint_reasoning_efforts: {}, reasoning_effort: null }, "one", chipEndpoint, chipCatalog);
+  const display = (reasoning?: typeof request & { model_adjusted?: boolean }) =>
+    headerReasoning({ ...active, reasoning }, "one", 7, saved, chipModel.efforts, chipModel.default_effort);
+
+  it("shows the current request but never infers a model step from a different level", () => {
+    expect(display()).toEqual({ value: "medium", transient: false });
+    expect(display({ ...request, effort: "medium" })).toEqual({ value: "medium", transient: false });
+    expect(display(request)).toEqual({ value: "high", transient: false }); // legacy Host
+    expect(display({ ...request, model_adjusted: false })).toEqual({ value: "high", transient: false }); // critical only
+    expect(display({ ...request, model_adjusted: true })).toEqual({ value: "high", transient: true });
+    expect(display({ ...request, effort: "low", model_adjusted: true })).toEqual({ value: "low", transient: true });
+  });
+
+  it("drops the marker on a stale route, selection, fallback label or finished Turn", () => {
+    const adjusted = { ...request, model_adjusted: true };
+    const normal = { value: "medium", transient: false };
+    expect(display({ ...adjusted, selection_revision: 6 })).toEqual(normal);
+    expect(display({ ...adjusted, endpoint_id: "old" })).toEqual(normal);
+    // Even if the stale effort and the saved label happen to be identical.
+    expect(display({ ...adjusted, selection_revision: 6, effort: saved })).toEqual(normal);
+    expect(display({ ...adjusted, effort: "unsupported" })).toEqual(normal);
+    const finished = { state: "finished", token, outcome: { kind: "completed" } } as const;
+    expect(headerReasoning(finished, "one", 7, saved, chipModel.efforts, "high")).toEqual(normal);
+    expect(headerReasoning(undefined, "one", 7, saved, chipModel.efforts, "high")).toEqual(normal);
+  });
+
+  it("follows the active endpoint from primary max to catalog high, not a model adjustment", () => {
+    const levels = ["low", "medium", "high", "xhigh", "max"];
+    const primary = { ...chipEndpoint, reasoning_effort: "max" };
+    const backup = { ...chipEndpoint, id: "two", reasoning_effort: undefined };
+    const baseline = savedReasoningLevel({ reasoning_effort: null }, "two", backup, chipCatalog);
+    expect(baseline).toBe("high");
+    const from = savedReasoningLevel({ reasoning_effort: "max" }, "one", primary, chipCatalog);
+    const previous = { ...request, effort: "max" };
+    const live = { ...request, endpoint_id: "two" };
+    expect(headerReasoning({ ...active, reasoning: previous }, "one", 7, from, levels, "high"))
+      .toEqual({ value: "max", transient: false });
+    const normal = { value: "high", transient: false };
+    expect(headerReasoning({ ...active, reasoning: previous }, "two", 7, baseline, levels, "high")).toEqual(normal);
+    expect(headerReasoning({ ...active, reasoning: live }, "two", 7, baseline, levels, "high")).toEqual(normal);
+    // An older Host retaining the old scalar still must not tint a normal fallback request.
+    expect(headerReasoning({ ...active, reasoning: live }, "two", 7, from, levels, "high")).toEqual(normal);
+    const reasoning = { ...live, effort: "xhigh", model_adjusted: true };
+    expect(headerReasoning({ ...active, reasoning }, "two", 7, baseline, levels, "high"))
+      .toEqual({ value: "xhigh", transient: true });
+    expect(headerReasoning(undefined, "two", 7, baseline, levels, "high")).toEqual(normal);
   });
 });
 

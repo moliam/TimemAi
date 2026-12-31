@@ -3,7 +3,7 @@ use timem_ui_contract::projections::{
     session_worker_default_display_name, ActiveTurnProjection, CoreGlobalWorkerStatus,
     CoreSessionWorkerIdentity, CoreSessionWorkerLifecycleState, CoreSessionWorkerStatus,
     CoreSessionWorkerWorkspace, FinishedTurnProjection, TurnActivity, TurnInputAdmission,
-    TurnProjection, TurnProjectionOutcome, TurnToken,
+    TurnProjection, TurnProjectionOutcome, TurnReasoning, TurnToken,
 };
 
 fn token() -> TurnToken {
@@ -36,6 +36,23 @@ fn active_turn_projection_keeps_the_existing_wire_shape() {
             "input_admission": "open",
             "activity": {"kind": "waiting_model", "round": 2}
         })
+    );
+}
+
+#[test]
+fn turn_reasoning_model_adjustment_is_additive_and_omits_false() {
+    let legacy = json!({"endpoint_id": "ep", "effort": "high", "selection_revision": 7});
+    let mut reasoning: TurnReasoning = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!reasoning.model_adjusted);
+    assert_eq!(serde_json::to_value(&reasoning).unwrap(), legacy);
+
+    reasoning.model_adjusted = true;
+    let mut adjusted = legacy;
+    adjusted["model_adjusted"] = json!(true);
+    assert_eq!(serde_json::to_value(&reasoning).unwrap(), adjusted);
+    assert_eq!(
+        serde_json::from_value::<TurnReasoning>(adjusted).unwrap(),
+        reasoning
     );
 }
 

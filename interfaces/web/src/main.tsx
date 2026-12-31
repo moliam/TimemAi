@@ -387,7 +387,7 @@ import {
   moveEndpointInChain,
   REASONING_EFFORT_DISABLED,
   REASONING_EFFORT_OPTIONS,
-  reasoningLevelIsTransient,
+  headerReasoning,
   savedReasoningLevel,
   toggleEndpointInChain,
 } from "./model_endpoints";
@@ -4878,61 +4878,22 @@ function TimemApp() {
           server?.model_endpoints ?? [],
           activeSession?.runtime_profile,
         ));
-  const headerReasoningOptions = sessionReasoningOptions(
-    headerModelEndpoint,
-    server?.model_catalog ?? [],
-  );
-  // The active endpoint's own selection wins over the session-wide effort, so
-  // the header must show and write the same value the next request will use.
-  const headerActiveEndpointId =
-    activeSession?.runtime_profile?.active_model_endpoint_id ??
-    activeSession?.runtime_profile?.model_endpoint_id ??
-    null;
-  // Only a live request on this route and manual selection may override
-  // the header. The endpoint list always shows the saved preference.
-  const projection = activeSession?.turn_projection?.projection;
-  const liveReasoning = projection?.state === "active" ? projection.reasoning : undefined;
-  const headerReasoningValue =
-    (liveReasoning && liveReasoning.endpoint_id === headerActiveEndpointId &&
-    liveReasoning.selection_revision === activeSession?.runtime_profile?.reasoning_selection_revision
-      ? liveReasoning.effort
-      : undefined) ??
-    (headerActiveEndpointId
-      ? activeSession?.runtime_profile?.endpoint_reasoning_efforts?.[
-          headerActiveEndpointId
-        ]
-      : undefined) ??
-    activeSession?.runtime_profile?.reasoning_effort ??
-    "";
-  const headerDefaultEffort =
-    endpointCatalogModel(headerModelEndpoint, server?.model_catalog ?? [])
-      ?.default_effort ?? "";
-  // The model may boost/decrease the level for one request (reason_effort).
-  // The chip shows that live level; while it differs from the user's saved
-  // selection the chip is tinted, and it returns to normal on the next request
-  // that uses the saved level again. Only the Host projection decides this.
-  // "Saved" must follow the same precedence the Host applies when building the
-  // request (`session_endpoint_reasoning_override` → `project_endpoint_onto_config`
-  // → the catalog default): the Agent's per-endpoint choice, then the Agent's
-  // session-wide choice, then the endpoint's own saved level, then the catalog
-  // model's default. Stopping at the session-wide choice made every request on
-  // an endpoint whose own saved level is in effect look like a transient boost.
-  const headerSavedReasoningValue = savedReasoningLevel(
-    activeSession?.runtime_profile,
-    headerActiveEndpointId,
-    headerModelEndpoint,
-    server?.model_catalog ?? [],
-  );
-  const headerReasoningTransient = reasoningLevelIsTransient(
-    liveReasoning,
-    headerSavedReasoningValue,
-    headerReasoningValue,
+  const headerCatalog = server?.model_catalog ?? [];
+  const headerReasoningOptions = sessionReasoningOptions(headerModelEndpoint, headerCatalog);
+  const headerProfile = activeSession?.runtime_profile;
+  const reasoningChip = headerReasoning(
+    activeSession?.turn_projection?.projection,
+    activeEndpointId,
+    headerProfile?.reasoning_selection_revision,
+    savedReasoningLevel(headerProfile, activeEndpointId, headerModelEndpoint, headerCatalog),
+    headerReasoningOptions,
+    endpointCatalogModel(headerModelEndpoint, headerCatalog)?.default_effort ?? "",
   );
   // Per-endpoint switch; absent means on (default). Read from the Host's
   // runtime profile only (never a local shadow).
   const headerReasoningAutoAdjust =
     activeSession?.runtime_profile?.endpoint_reasoning_auto_adjust?.[
-      headerActiveEndpointId ?? ""
+      activeEndpointId ?? ""
     ] !== false;
   const headerContextReading = activeSession ? sessionContextReading(activeSession) : undefined;
   const headerContextUsed = headerContextReading?.usage.prompt_tokens ?? 0;
@@ -4944,9 +4905,9 @@ function TimemApp() {
       headerModelEndpoint.id,
     );
   const headerReasoningBound =
-    !!headerActiveEndpointId &&
+    !!activeEndpointId &&
     (activeSession?.runtime_profile?.model_endpoint_ids ?? []).includes(
-      headerActiveEndpointId,
+      activeEndpointId,
     );
   const headerContextOverride =
     !!headerModelEndpoint &&
@@ -6250,9 +6211,8 @@ function TimemApp() {
                     endpoint={headerModelEndpoint}
                     endpointLabel={headerModelLabel}
                     reasoningOptions={headerReasoningOptions}
-                    reasoningValue={headerReasoningValue}
-                    reasoningTransient={headerReasoningTransient}
-                    defaultEffort={headerDefaultEffort}
+                    reasoningValue={reasoningChip.value}
+                    reasoningTransient={reasoningChip.transient}
                     reasoningLocked={runtimeLocked}
                     contextUsed={headerContextUsed}
                     contextComposition={headerContextComposition}
@@ -6265,11 +6225,11 @@ function TimemApp() {
                       if (!activeSession) return;
                       // The switch is per endpoint like the reasoning picker;
                       // without a bound endpoint there is nothing to toggle.
-                      if (!headerActiveEndpointId) return;
+                      if (!activeEndpointId) return;
                       const accepted = sendCommand({
                         type: "session_endpoint_reasoning_auto_adjust_update",
                         session_id: activeSession.session_id,
-                        endpoint_id: headerActiveEndpointId,
+                        endpoint_id: activeEndpointId,
                         enabled,
                       });
                       if (!accepted) {
@@ -6283,11 +6243,11 @@ function TimemApp() {
                     onReasoningChange={(effort) => {
                       if (!activeSession) return;
                       const accepted =
-                        headerReasoningBound && headerActiveEndpointId
+                        headerReasoningBound && activeEndpointId
                           ? sendCommand({
                               type: "session_endpoint_reasoning_effort_update",
                               session_id: activeSession.session_id,
-                              endpoint_id: headerActiveEndpointId,
+                              endpoint_id: activeEndpointId,
                               reasoning_effort: effort,
                             })
                         : sendCommand({
@@ -18060,10 +18020,9 @@ function HeaderModelControl({
   endpoint,
   endpointLabel,
   reasoningOptions,
-  reasoningValue,
-  reasoningTransient = false,
+  reasoningValue: selectedReasoning,
+  reasoningTransient,
   contextComposition,
-  defaultEffort,
   reasoningLocked,
   contextUsed,
   contextLimit,
@@ -18090,11 +18049,10 @@ function HeaderModelControl({
   endpointLabel: string;
   reasoningOptions: string[];
   reasoningValue: string;
-  /** The live request level differs from the user's saved selection. */
-  reasoningTransient?: boolean;
+  /** Core explicitly marks the displayed request level as model-adjusted. */
+  reasoningTransient: boolean;
   /** Three-way context split for the ring; omitted when usage is not a model_response reading. */
   contextComposition?: import("./protocol").ContextComposition;
-  defaultEffort: string;
   reasoningLocked: boolean;
   /** The user's "allow automatic adjustment" switch for the active endpoint.
    * Model steps last only for this Turn. Manual picks set the default. */
@@ -18264,12 +18222,6 @@ function HeaderModelControl({
   const ratio = contextLimit
     ? Math.min(100, Math.ceil((contextUsed * 100) / contextLimit))
     : 0;
-  const selectedReasoning =
-    reasoningValue && reasoningOptions.includes(reasoningValue)
-      ? reasoningValue
-      : reasoningOptions.includes(defaultEffort)
-        ? defaultEffort
-        : (reasoningOptions[0] ?? "");
   const contextTitle = contextLimit
     ? `Context usage ${ratio}% · ${formatTokens(contextUsed) ?? "0"}/${formatTokens(contextLimit) ?? "0"} input tokens`
     : "Context usage waiting for runtime usage";

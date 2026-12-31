@@ -377,11 +377,12 @@ async function startHost(session, reload = false) {
       event_cursor: eventSeq, event_replay_floor: 0,
     });
   });
-  const broadcastHello = () => {
+  const broadcastHello = (models) => {
+    const snapshot = makeSnapshot(authoritative, authoritativeCaps, reload);
     for (const peer of peers) {
       peer.send({
         type: "hello",
-        snapshot: makeSnapshot(authoritative, authoritativeCaps, reload),
+        snapshot: models ? { ...snapshot, server: { ...snapshot.server, ...models } } : snapshot,
         event_cursor: eventSeq, event_replay_floor: 0,
       });
     }
@@ -390,7 +391,12 @@ async function startHost(session, reload = false) {
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     commands,
-    setSession(next) { authoritative = next; broadcastHello(); },
+    setSession(next, models) { authoritative = next; broadcastHello(models); },
+    emit(event) {
+      eventSeq++;
+      for (const peer of peers) peer.send({ type: "semantic_event", event_seq: eventSeq,
+        event: { session_id: authoritative.session_id, ...event } });
+    },
     finishSkillScan: firstScan.resolve,
     setEnabledSkills(count) { enabledSkills = count; broadcastHello(); },
     setInactiveSkills(names) {
@@ -519,6 +525,54 @@ const center = (browser, selector) => browser.evaluate(`(() => {
 async function click(browser, point) {
   await browser.call("Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
   await browser.call("Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", buttons: 0, clickCount: 1 });
+}
+
+async function checkReasoningFailover(host, browser) {
+  const primary = { ...headerEndpoint, id: "primary", model: "primary-model", reasoning_effort: "max",
+    requirements: { version: 1, allowed_reasoning: ["high", "max"] } };
+  const backup = { ...headerEndpoint, id: "backup", model: "backup-model",
+    requirements: { version: 1, provider: "openai" } };
+  const catalog = { id: "fixture/backup", revision: 1, provider: "openai", model: backup.model,
+    label: "Backup", base_url: "", efforts: ["low", "medium", "high", "xhigh", "max"],
+    default_effort: "high", middle_default: false, min_input: 3000, max_input: 200000,
+    min_output: 512, max_output: 30000, context_window: 230000, protocols: [] };
+  const session = makeSession();
+  const profile = { ...session.runtime_profile, model: primary.model, model_endpoint_id: primary.id,
+    model_endpoint_ids: [primary.id, backup.id], active_model_endpoint_id: primary.id,
+    reasoning_effort: "max", endpoint_reasoning_efforts: {}, reasoning_selection_revision: 7 };
+  const token = { session_id: session.session_id, turn_id: "failover", epoch: 1 };
+  const waiting = { state: "active", token, input_admission: "open", stop_requested: false,
+    activity: { kind: "waiting_model", round: 1 } };
+  const expectChip = (endpoint, effort, tinted, why) => waitFor(() => browser.evaluate(`(() => {
+    const chip = document.querySelector('.header-model-control-reasoning');
+    return document.querySelector('.header-model-control-name')?.textContent === '${endpoint.model}' &&
+      chip?.textContent === '${effort}' && chip.getAttribute('data-transient') === ${tinted ? "'true'" : "null"} &&
+      Boolean(chip.title) === ${tinted};
+  })()`), why);
+  const project = (revision, projection) => host.emit({ type: "turn_projection", projection: { revision, projection } });
+  host.setSession({ ...session, runtime_profile: profile, turn_projection: { revision: 1, projection: {
+    ...waiting, activity: { ...waiting.activity, rate_limited: true },
+    reasoning: { endpoint_id: primary.id, selection_revision: 7, effort: "max" },
+  } } }, { model_endpoints: [primary, backup], model_catalog: [catalog] });
+  await expectChip(primary, "max", false, "rate-limited primary stays at normal Max");
+  host.emit({ type: "session_runtime_updated", runtime_profile: { ...profile,
+    active_model_endpoint_id: backup.id, model: backup.model, reasoning_effort: null } });
+  await expectChip(backup, "high", false, "switch to backup uses its catalog High before the new request");
+  const live = { endpoint_id: backup.id, selection_revision: 7, effort: "high" };
+  project(2, { ...waiting, reasoning: live });
+  project(3, { ...waiting, reasoning: { ...live, effort: "max" } });
+  await expectChip(backup, "max", false, "a legacy request differing from the default is not a model adjustment");
+  project(4, { ...waiting, reasoning: { ...live, effort: "xhigh", model_adjusted: false } });
+  await expectChip(backup, "xhigh", false, "a critical request alone stays untinted");
+  const adjusted = { ...live, effort: "xhigh", model_adjusted: true };
+  project(5, { ...waiting, reasoning: adjusted });
+  await expectChip(backup, "xhigh", true, "only a Core-marked model step tints the live value");
+  project(6, { ...waiting, reasoning: { ...adjusted, selection_revision: 6 } });
+  await expectChip(backup, "high", false, "a stale selection cannot tint the current route");
+  project(7, { ...waiting, reasoning: adjusted });
+  await expectChip(backup, "xhigh", true, "current adjusted request restores the marker");
+  project(8, { state: "finished", token, outcome: { kind: "completed" } });
+  await expectChip(backup, "high", false, "finished Turn restores the backup catalog default");
 }
 
 async function main() {
@@ -796,11 +850,12 @@ async function main() {
     })()`), "collapsed order is model name, reasoning, donut");
     assert(await browser.evaluate(`!document.querySelector('.header-model-control .lucide-sparkles')`), "collapsed control has no decorative sparkles");
     assert(await browser.evaluate(`document.querySelector('.header-model-control').title.includes('Context usage 7%')`), "collapsed control exposes context usage on hover");
+    await checkReasoningFailover(host, browser);
     // Model-side transient reasoning level: chip shows the live level, is tinted amber, and recovers.
     host.setSession({ ...makeSession(), turn_projection: { revision: 1, projection: { state: "active",
       token: { session_id: "session-insights", turn_id: "turn_1", epoch: 1 },
       stop_requested: false, input_admission: "open", activity: { kind: "waiting_model", round: 1 },
-      reasoning: { endpoint_id: "ep-header", effort: "low", selection_revision: 0 } } } });
+      reasoning: { endpoint_id: "ep-header", effort: "low", selection_revision: 0, model_adjusted: true } } } });
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-control-reasoning')?.textContent === 'low'`), "chip follows the live low level");
     const reasoningChipBefore = await browser.evaluate(`(() => { const chip = document.querySelector('.header-model-control-reasoning'); const cs = getComputedStyle(chip); return { text: chip.textContent, transient: chip.dataset.transient, border: cs.borderTopColor, bg: cs.backgroundColor, color: cs.color, hint: chip.title }; })()`);
     assert(reasoningChipBefore.text === 'low', `chip shows the live level: ${JSON.stringify(reasoningChipBefore)}`);
@@ -1056,7 +1111,7 @@ async function main() {
     const token = { session_id: temporary.session_id, turn_id: "core-turn", epoch: 1 };
     const active = { state: "active", token, input_admission: "open", stop_requested: false,
       activity: { kind: "waiting_model", round: 2 },
-      reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 1 } };
+      reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 1, model_adjusted: true } };
     const expectEffort = (value, why) => waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === '${value}' && document.querySelector('.header-model-control-reasoning').textContent === '${value}'`), why);
     host.setSession({ ...temporary, turn_projection: { revision: 2, projection: active } });
     await expectEffort("high", "active model step overrides the saved default in the header");
@@ -1071,6 +1126,8 @@ async function main() {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     await expectEffort("low", "manual selection beats the previous request still in flight");
+    assert(await browser.evaluate(`!document.querySelector('.header-model-control-reasoning').hasAttribute('data-transient')`),
+      "manual selection invalidates the old adjusted request's tint");
     host.setSession({ ...withEndpointReasoningEffort(temporary, "ep-header", "low"), turn_projection: finished });
     await expectEffort("low", "manual selection survives the end of the turn");
     // Regression: an existing per-endpoint selection must not shadow the header.

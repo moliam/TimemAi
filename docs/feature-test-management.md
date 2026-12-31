@@ -1684,6 +1684,12 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 连带修正 e2e 既有缺陷（Kimi 卡点解除后首次暴露）：`verifyReasoningChecks` 对每个 chip 无条件取 mark 矩形，但 `styles.css` 对 `data-enabled="false"` 的 check 用 `display:none`（矩形全 0）；`reasoningPanel()` 在 `fresh()` 后无模板、`allowed_reasoning` 为空时 7 个候选全 disabled → `r.top>=box.top` 恒假。修法：按 `data-enabled` 分流——enabled 档保留原「选中可见 + 右上角不压文字」几何断言，disabled 档断言 mark `display:none`、`.endpoint-reasoning-chip-state` 提示存在且不溢出 chip；全 disabled 是合法样本（无模板新草稿），不再要求存在选中档。
 - 验证（真实 Chrome + 隔离 Host，基线 Rust 3d753cc4 + 当前 dist）：`catalog-endpoint-e2e.mjs` **8/8 PASS**（top actions、Kimi Code save/reopen、reasoning chips/adaptive/three rows、narrow sticky、narrow reasoning、cancel discards、catalog constraints、Zhipu templates）——修复前在 Kimi 处稳定超时，其后段落从未执行到；解除后无其他被掩盖回归。
 
+## 2026-12-31 接入点切换、调档归因与邮件唤醒
+
+- `request_reasoning_marks_only_effective_model_steps_under_the_same_policy`、`projection_contract_tests`、`model_endpoints.test.ts` 与 `session-insights-acceptance.mjs`：只看 Core 的 `model_adjusted` 与匹配的当前请求，取代此前按差值推测的 `reasoningLevelIsTransient`。`headerReasoning` 覆盖主 Max 限流转备 High、关键请求、实际调档、旧版本、结束和刷新。
+- `rate_limit_failover_projects_the_committed_current_endpoint`：三次限流后阻塞第四次真实 Worker 调用，改变共享定义，比较请求、运行态、`self get` 与持久首选；同链重新发布后拒绝旧版本、零版本和无版本事件。`manual_endpoint_reasoning_selection_persists_and_invalidates_old_turn_requests` 防止失效覆盖值冒充实发档位。
+- `local_mailbox_handoff_missing_endpoint`：失效绑定立即报告失败，健康收件人正常消费，恢复绑定后无迟到重放。`local_mailbox_handoff_failure_falls_back_to_spool`、`local_mailbox_handoff_pending_restart_cwd_decision_is_spooled` 保护可重试场景。
+
 ## 2026-12-26 接入点 chip「推理强度」在模型未调档时误亮琥珀
 
 - 现象：用户反馈「模型明明没有 boost/decrease，接入点小图标也变色」。真实 MEM 核实：9 个接入点里 8 个保存了自己的 `reasoning_effort`（medium/high/max），而多数 Agent 没有单独覆盖——「接入点保存档生效」是默认路径，不是边角。

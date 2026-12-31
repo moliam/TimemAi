@@ -193,7 +193,13 @@ export type TurnProjection =
       stop_requested: boolean;
       input_admission: "open" | "closed";
       activity: TurnActivity;
-      reasoning?: { endpoint_id: string; effort: string; selection_revision: number };
+      reasoning?: {
+        endpoint_id: string;
+        effort: string;
+        selection_revision: number;
+        /** Only Core can attribute the effective request level to a model adjustment. */
+        model_adjusted?: boolean;
+      };
     }
   | {
       state: "finished";

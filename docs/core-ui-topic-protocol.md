@@ -176,6 +176,18 @@ when the count reaches zero. Direct single-turn shells use `1` while the current
 turn continues and `0` when it is finished. Session-worker hosts override this
 with the shared atomic worker runtime count.
 
+### `core.model.endpoint_failover`
+
+`switching` describes a failed attempt, not an active-route commit. `switched`
+echoes the applied endpoint ID and `model_route_revision` from the exact Host
+route batch, including quota-driven and retry switches. A Host changes the
+live view only on its primary worker's current nonzero revision and a member
+of that batch. Missing, old and unrelated events cannot change a binding.
+This revision is not `reasoning.selection_revision`. Active Turn reasoning
+may set `model_adjusted: true` only for a model offset that actually changed
+the resolved request level under the same critical policy. Absent means false;
+clients never infer this from a label change or a failover.
+
 ### `core.action`
 
 Action metadata from core.

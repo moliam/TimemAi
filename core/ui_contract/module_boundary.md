@@ -16,7 +16,11 @@ as well: Rust round trips do not verify a TypeScript consumer.
 - `src/commands`: UI-neutral Session requests. It currently owns the ToolGen request contract.
 - `src/projections`: authoritative UI-readable state shapes. It currently owns the Turn projection
   wire contract plus Session/Context/Worker identity, lifecycle, workspace, and aggregate activity
-  shapes. Optional active-Turn `reasoning` identifies the request effort, endpoint and manual selection revision; finished projections never carry it. `waiting_model.rate_limited` is a
+  shapes. Optional active-Turn `reasoning` identifies the request effort, endpoint and manual
+  selection revision; finished projections never carry it. `reasoning.model_adjusted` is true
+  only when a model adjustment changed this request's effective effort. False is omitted;
+  absence on older projections means false. Clients must not infer this fact from a difference
+  between displayed and saved levels. `waiting_model.rate_limited` is a
   Core-owned active-request fact: it is omitted when false, not endpoint catalog health.
 
 `events` is added only when real types are extracted; empty architecture placeholders are forbidden.

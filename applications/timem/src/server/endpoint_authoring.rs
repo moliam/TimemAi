@@ -397,6 +397,11 @@ fn current(state: &AppState, session: &str) -> Result<Value, String> {
 struct EndpointView {
     id: Option<String>,
     config: ModelServiceConfig,
+    model: String,
+    bound_effort: Option<String>,
+    catalog_default: Option<String>,
+    allowed_reasoning: Vec<String>,
+    max_input_tokens: u32,
     chain: Vec<String>,
     bound_override: Option<String>,
     candidate_override: Option<String>,
@@ -429,9 +434,33 @@ fn endpoint_view(
             .active_model_endpoint_id
             .as_ref()
             .or(runtime.model_endpoint_id.as_ref());
+        let config = &runtime.settings.config;
+        let standby = runtime.active_standby();
         EndpointView {
             id: id.cloned(),
-            config: runtime.settings.config.clone(),
+            config: config.clone(),
+            model: standby
+                .map_or(&config.model, |route| &route.profile.model)
+                .clone(),
+            bound_effort: standby
+                .map_or(&config.openai_compatible.reasoning_effort, |route| {
+                    &route.profile.reasoning_effort
+                })
+                .clone(),
+            catalog_default: standby.map_or_else(
+                || {
+                    agent_core::model_requirements::capabilities(config)
+                        .map(|model| model.default_effort.clone())
+                },
+                |route| route.catalog_default.clone(),
+            ),
+            allowed_reasoning: standby.map_or_else(
+                || supported_reasoning_levels(config),
+                |route| route.allowed_reasoning.clone(),
+            ),
+            max_input_tokens: standby.map_or(config.max_llm_input_tokens, |route| {
+                route.profile.max_llm_input_tokens
+            }),
             chain: runtime.model_endpoint_ids.clone(),
             bound_override: id.and_then(|id| runtime.endpoint_reasoning_efforts.get(id).cloned()),
             candidate_override: candidate
@@ -460,26 +489,11 @@ fn current_view(
     // for both fields; a missing definition does not erase the live route.
     let revision = shared.map(revision).transpose()?;
     let override_level = &view.bound_override;
-    // The effective level is what the next request will send: this Agent's
-    // override, else the route's real bound config (the endpoint's saved
-    // level was projected into it when the route was bound), else the catalog
-    // default for that same config. A re-projected endpoint definition is NOT
-    // used here: it could differ from the route that is actually live.
-    // Catalog default comes from the catalog alone (provider + model); the
-    // bound config's reasoning_effort may already carry an override and must
-    // never be mistaken for the catalog default.
-    let catalog_default = agent_core::model_requirements::capabilities(config)
-        .map(|model| model.default_effort.to_string());
-    // Effective = this Agent's override, else the level in the live bound
-    // config (the route's own value, projected when it was bound; an
-    // endpoint definition edited since then is NOT consulted), else the
-    // catalog default. With no endpoint bound the live config is the
-    // Session's base config and is honored the same way.
-    let bound_level = config.openai_compatible.reasoning_effort.clone();
-    let effective = override_level
-        .clone()
-        .or_else(|| bound_level.clone())
-        .or_else(|| catalog_default.clone());
+    // The active route is a committed snapshot, not a mutable endpoint
+    // definition. In particular a standby must never inherit the primary's H0.
+    // The bound effort already includes any *supported* override. Retain a
+    // now-unsupported preference separately, never report it as effective.
+    let effective = view.bound_effort.as_ref().or(view.catalog_default.as_ref());
     // The shared default (what a fresh binding of this endpoint would use) is
     // reported separately so the Agent can tell an override from a default.
     let shared_default = if let Some(ep) = shared {
@@ -490,15 +504,15 @@ fn current_view(
         None
     };
     Ok(json!({
-        "endpoint_id":id,"revision":revision,"model":config.model,
+        "endpoint_id":id,"revision":revision,"model":view.model,
         "model_endpoint_ids":view.chain,
         "reasoning_effort":effective,
         "reasoning_override":override_level,
         "reasoning_shared_default":shared_default,
-        "reasoning_catalog_default":catalog_default,
-        "allowed_reasoning":supported_reasoning_levels(config),
+        "reasoning_catalog_default":view.catalog_default,
+        "allowed_reasoning":view.allowed_reasoning,
         "reasoning_auto_adjust":view.auto_adjust,
-        "max_input_tokens":config.max_llm_input_tokens,
+        "max_input_tokens":view.max_input_tokens,
         "input_override":view.input_override,
         "max_rounds":round_budget_value(view.max_rounds),
     }))
@@ -977,6 +991,9 @@ fn use_endpoint(
     let chain = vec![id.clone()];
     let runtime_profile =
         apply_model_endpoint_candidate(state, session, &chain, move |candidate| {
+            if !matches!(intent, EndpointReasoning::Keep) {
+                candidate.runtime.advance_reasoning_selection()?;
+            }
             match &intent {
                 EndpointReasoning::Keep => {}
                 EndpointReasoning::Clear => {

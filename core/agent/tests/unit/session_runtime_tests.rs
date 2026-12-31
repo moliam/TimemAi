@@ -811,12 +811,51 @@ fn session_turn_uses_model_service_config_response_protocol_over_core_state() {
 }
 
 #[test]
+fn request_reasoning_marks_only_effective_model_steps_under_the_same_policy() {
+    let mut config = test_config();
+    config.interaction.model_endpoint_id = Some("ep".into());
+    config.openai_compatible.requirements.version = 1;
+    config.openai_compatible.requirements.adaptive_reasoning = Some(true);
+    config.openai_compatible.requirements.allowed_reasoning = Some(vec![
+        "low".into(),
+        "medium".into(),
+        "high".into(),
+        "max".into(),
+    ]);
+    let mut request = ModelInteractionRequest::inline("test");
+    for (daily, critical, offset, expected, adjusted) in [
+        ("medium", false, 0, "medium", false),
+        ("medium", false, 1, "high", true),
+        ("medium", false, -1, "low", true),
+        ("low", false, -1, "low", false),
+        ("max", false, 1, "max", false),
+        // H1 alone reaches high. Only a boost beyond high changes the request.
+        ("medium", true, 0, "high", false),
+        ("medium", true, 1, "high", false),
+        ("medium", true, -1, "high", false),
+        ("medium", true, 2, "max", true),
+    ] {
+        config.openai_compatible.reasoning_effort = Some(daily.into());
+        request.critical_reasoning = critical;
+        request.reasoning_adjust = offset;
+        let live = request_reasoning(&config, &request).unwrap();
+        assert_eq!(
+            (live.effort.as_str(), live.model_adjusted),
+            (expected, adjusted),
+            "daily={daily} critical={critical} offset={offset}"
+        );
+    }
+}
+
+#[test]
 fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
     #[derive(Default)]
     struct Trace {
         current: Option<String>,
         revision: u64,
         requests: Vec<String>,
+        model_adjusted: bool,
+        adjustments: Vec<bool>,
     }
     impl TurnUi for Trace {
         fn on_turn_projection(&mut self, projection: &TurnProjection) {
@@ -824,6 +863,7 @@ fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
                 TurnProjection::Active(active) => active.reasoning.as_ref().map(|live| {
                     assert_eq!(live.endpoint_id, "ep");
                     assert_eq!(live.selection_revision, self.revision);
+                    self.model_adjusted = live.model_adjusted;
                     live.effort.clone()
                 }),
                 TurnProjection::Finished(_) => None,
@@ -847,6 +887,7 @@ fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
         fn on_model_api_request(&mut self, _: u32, _: &ModelInteractionRequest, payload: &Value) {
             let effort = payload["reasoning"]["effort"].as_str().unwrap();
             assert_eq!(self.current.as_deref(), Some(effort));
+            self.adjustments.push(self.model_adjusted);
             let instructions = payload["instructions"].as_str().unwrap();
             assert_eq!(instructions.matches(REASON_EFFORT_GUIDANCE).count(), 1);
             self.requests.push(effort.into());
@@ -919,6 +960,8 @@ fn reason_effort_native_rounds_match_active_projection_and_restore_each_turn() {
         trace.requests,
         ["medium", "high", "medium", "low", "medium", "medium"]
     );
+    // New Turns and the manual re-selection before request six reset the offset.
+    assert_eq!(trace.adjustments, [false, true, false, true, false, false]);
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -9600,6 +9643,7 @@ fn rate_limited_endpoint_switches_to_failover_chain_and_finishes() {
     let mut backup = test_config();
     backup.model = "endpoint-b".to_string();
     backup.interaction.model_endpoint_id = Some("endpoint-b-id".to_string());
+    backup.interaction.model_route_revision = 43;
     let mut model = RateLimitFailoverModel {
         limited_model: "endpoint-a".to_string(),
         healthy_model: "endpoint-b".to_string(),
@@ -9660,6 +9704,7 @@ fn rate_limited_endpoint_switches_to_failover_chain_and_finishes() {
     assert_eq!(switched.payload["phase"], "switched");
     assert_eq!(switched.payload["endpoint_id"], "endpoint-b-id");
     assert_eq!(switched.payload["model"], "endpoint-b");
+    assert_eq!(switched.payload["model_route_revision"], 43);
 }
 
 #[test]
