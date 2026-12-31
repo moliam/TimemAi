@@ -157,6 +157,23 @@ try {
     assert.deepEqual(readFileSync(path), previous);
     unlinkSync(path);
   }
+  if (process.argv[3] && process.argv[4]) {
+    const second = join(mem, 'timem-codex-guide-v2.md');
+    const third = join(mem, 'timem-codex-guide-v3.md');
+    writeFileSync(path, readFileSync(process.argv[3]));
+    writeFileSync(second, readFileSync(process.argv[4]));
+    await runHost(mem, async (_, err) => {
+      assert(err.includes(hint(third)), err);
+      assert.deepEqual(await (await prepare(mem)).json(), { path: third });
+      assert.equal(readFileSync(third, 'utf8'), guideSource);
+      assert.deepEqual(readFileSync(path), readFileSync(process.argv[3]));
+      assert.deepEqual(readFileSync(second), readFileSync(process.argv[4]));
+      writeFileSync(third, 'edited');
+      assert.equal((await prepare(mem)).status, 503);
+      assert.equal(readFileSync(third, 'utf8'), 'edited');
+    });
+    for (const file of [path, second, third]) unlinkSync(file);
+  }
   const orphan = join(mem, '.timem-codex-guide.stage-0');
   writeFileSync(orphan, 'interrupted');
   writeFileSync(store, '[]');

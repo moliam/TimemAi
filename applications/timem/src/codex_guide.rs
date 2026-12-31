@@ -27,8 +27,8 @@ fn materialize(mem: &Path) -> io::Result<PathBuf> {
     publish(&mem, NAME)
 }
 
-// Keep unmodified shipped guides intact and use one bounded alternate
-// slot, never a user-chosen path.
+// Keep unmodified shipped guides intact and use two bounded alternate
+// slots, never a user-chosen path.
 const LEGACY_GUIDES: [(u64, [u8; 32]); 2] = [
     (
         12_875,
@@ -80,14 +80,21 @@ fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
                 if contents == GUIDE.as_bytes() {
                     return Ok(path);
                 }
-                if name == NAME
+                if matches!(name, NAME | "timem-codex-guide-v2.md")
                     && LEGACY_GUIDES.iter().any(|(len, expected)| {
                         contents.len() as u64 == *len
                             && ring::digest::digest(&ring::digest::SHA256, &contents).as_ref()
                                 == expected.as_slice()
                     })
                 {
-                    return publish(mem, "timem-codex-guide-v2.md");
+                    return publish(
+                        mem,
+                        if name == NAME {
+                            "timem-codex-guide-v2.md"
+                        } else {
+                            "timem-codex-guide-v3.md"
+                        },
+                    );
                 }
             }
         }
