@@ -229,7 +229,7 @@ Base64 is reversible: anyone with this code can use the proxy within its access 
 
 ### What the setup Agent should decide
 
-The copied request is a goal, not blanket permission. The Agent first identifies where Codex, the proxy and the Timem Host run. It should propose the smallest change and ask only about unresolved choices. A working proxy needs no reinstall. On a locked-down or offline machine, use an approved existing gateway or defer setup; no source checkout, custom proxy code, admin access or security bypass is required. A login-only service is not a boot service. For migration, keep the old route until the replacement is verified and switching is separately authorized. Confirm trust requirements separately; do not disable certificate checks.
+The copied request is a goal, not blanket permission. The Agent first identifies where Codex, the proxy and the Timem Host run. It should propose the smallest change and ask only about unresolved choices. A working proxy needs no reinstall. On a locked-down or offline machine, use an approved existing gateway or defer setup; no source checkout, custom proxy code, admin access or security bypass is required. The Agent chooses how to keep the proxy running based on your machine and needs. For migration, keep the old route until the replacement is verified and switching is separately authorized. Confirm trust requirements separately; do not disable certificate checks.
 
 ### Proxy troubleshooting evidence (not mandatory setup steps)
 

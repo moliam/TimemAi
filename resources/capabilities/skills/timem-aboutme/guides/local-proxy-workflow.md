@@ -4,9 +4,9 @@ Use shipped software, no development. Read to EOF. In Timem keep the guide URI, 
 
 ## 1. Inspect first; ask only what changes the plan
 
-- Read-only: locate Codex, proxy, Timem Host and browser (including WSL/containers). Check OS/CPU, service user, versions, login status, listeners and supervisor. Loopback must work from the Host, not just the browser. Wrong machine? Redirect the user, don't expose a port.
+- Read-only: locate Codex, proxy, Timem Host and browser (including WSL/containers). Check OS/CPU, service user, versions, login status and listeners. Loopback must work from the Host, not just the browser. Wrong machine? Redirect the user, don't expose a port.
 - In the user's language recommend the smallest change. Ask one unresolved question at a time; wait. Example: “发现可复用的本机代理。先验证，不重装，可以吗？” For diagnosis only, report findings and stop. On resume check before repeating writes.
-- Reuse healthy services unchanged. Otherwise agree on separate instance or replacement, downtime and rollback. Confirm simultaneous Agents and whether service must survive logout.
+- Reuse healthy services unchanged. Otherwise agree on separate instance or replacement, downtime and rollback. Confirm expected concurrency.
 - Confirm one exact model ID or all authorized Codex models plus initial ID. Enforce scope including aliases/fallbacks; stop if impossible. Default `127.0.0.1`. Non-loopback requires agreed clients/address/port, restricted ingress, authentication and valid TLS. Keep management local. Never give clients `0.0.0.0`.
 - Confirm downloads, installs and service changes first. For each off-machine or potentially billable request explain destination, data and cost; obtain explicit permission, including automatic probes. Never expose secrets or raw logs.
 
@@ -14,12 +14,13 @@ Use shipped software, no development. Read to EOF. In Timem keep the guide URI, 
 
 - Check PATH and service identity before installing. Offer official Codex with private interactive login or an approved existing gateway. Use a trusted OS/CPU-matched proxy binary (e.g. CLIProxyAPI); verify publisher/checksum. Offline or corporate: use approved packages, egress and CA per hop. Never bypass TLS or policy. If blocked, give the next user/admin action and defer affected steps.
 - Keep Codex intact. Never access login, upstream or management secrets. For a new proxy, generate a random, revocable client key locally and register it for Timem. For reuse, ask before provisioning a dedicated client key; never extract stored keys or rotate other clients. No supported issuance? Request admin provisioning; report blocked, not ready.
-- Stage separately: free port, distinct service/config/credentials, private backup. Verify foreground, then supervise with absolute paths, bounded logs and restart backoff. Prefer macOS LaunchAgent, Linux systemd user unit or Windows per-user scheduled task. Without a supervisor report temporary mode. Verify restart/logout separately; ask before privilege changes. Verify replacement before approved cutover; on failure stop only your instance and restore prior settings.
+- Keep the proxy running as a resident service in a way suited to this machine and the user's needs.
+- For migration, stage separately with a free port, distinct config and credentials, and a private backup. Verify replacement before approved cutover; on failure stop only your instance and restore prior settings.
 - Prefer streaming Responses with native tools. Confirm tradeoffs before changing protocol/model. 401/403: identify failing hop and check access. 404: check base path, protocol and model. 429: respect `Retry-After`; never rotate accounts to evade limits.
 
 **Efficiency**
 - KV cache: keep one working account or use supported per-conversation affinity. Continue the same conversation instead of starting a fresh CLI thread per request. Keep model, protocol, static prefix and tool order stable; append deltas, not timestamps in the prefix. Preserve real tool changes. Timem sends no `prompt_cache_key` by default. Preserve supported scoped keys only; never share or force a global key. Leave `prompt_cache_retention` at provider default.
-- Concurrency: one resident service, overlapping independent requests; no CLI per call or global serialization. Bound queues and in-flight work within quota where supported. Report configured limits separately from observed peak in-flight requests, not total POSTs or parallel tools. Never load-test user accounts.
+- Concurrency: one service, overlapping independent requests; no CLI per call or global serialization. Bound queues and in-flight work within quota where supported. Report configured limits separately from observed peak in-flight requests, not total POSTs or parallel tools. Never load-test user accounts.
 - Reliability only: for idle drops on CLIProxyAPI v7.2.109 try `streaming.keepalive-seconds: 15`; for transient failures align `transient-error-cooldown-seconds: 30` and `max-retry-interval: 30`. Check version support. Heartbeats aren't progress. `max-retry-credentials` isn't concurrency. Bound combined retries; never replay partial streams or side effects.
 
 ## 3. Verify without writing Timem
