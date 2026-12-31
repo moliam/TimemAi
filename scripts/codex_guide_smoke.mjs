@@ -16,27 +16,30 @@ const cwd = join(root, '离线 路径');
 const home = join(cwd, 'fresh home');
 mkdirSync(home, { recursive: true });
 const env = { HOME: home, USERPROFILE: home, TMPDIR: root, PATH: '', LANG: 'C.UTF-8' };
-const port = 18701;
-const base = `http://127.0.0.1:${port}`;
+let base;
 const guideName = 'timem-codex-guide.md';
 const endpointName = 'model_endpoints.json';
 const hint = (path) => `请按「${path}」里的指引，为这台电脑上已有的 Codex 构建一个常驻 API 代理.`;
 
 async function runHost(mem, inspect, fails = false) {
-  const args = ['--no-open', '--port', String(port), ...(mem ? ['--space', mem] : [])];
+  const args = ['--no-open', ...(mem ? ['--space', mem] : [])];
   const child = spawn(binary, args, { cwd, env });
   const closed = new Promise((done, reject) => { child.on('error', reject); child.on('close', done); });
   let stdout = '', stderr = '';
   child.stdout.setEncoding('utf8').on('data', (s) => { stdout += s; });
   child.stderr.setEncoding('utf8').on('data', (s) => { stderr += s; });
   try {
+    const ready = /Timem Web is ready at\s+(http:\/\/127\.0\.0\.1:\d+)\//;
     const deadline = Date.now() + 15000;
-    while (Date.now() < deadline && child.exitCode === null && !stdout.includes('Timem Web is ready at')) await delay(30);
+    while (Date.now() < deadline && child.exitCode === null && !ready.test(stdout)) await delay(30);
     if (fails) {
       assert.notEqual(child.exitCode, null, stdout);
       assert.notEqual(child.exitCode, 0, stderr);
       await closed;
-    } else assert(stdout.includes('Timem Web is ready at'), stderr || stdout);
+    } else {
+      base = stdout.match(ready)?.[1];
+      assert(base, stderr || stdout);
+    }
     await inspect(stdout, stderr);
   } finally {
     if (child.exitCode === null) child.kill('SIGTERM');
@@ -95,7 +98,7 @@ try {
     return entry?.api_key_configured === true && entry.model === share.basic.model;
   };
   await runHost(privateMem, async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const ws = new WebSocket(`${base.replace('http:', 'ws:')}/ws`);
     try {
       ws.binaryType = 'arraybuffer';
       let sent = false;
