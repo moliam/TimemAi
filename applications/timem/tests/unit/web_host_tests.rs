@@ -21211,7 +21211,7 @@ wire_api = "responses"
         normalize_model_endpoint_input(
             None,
             ModelEndpointInput {
-                native_compaction: true,
+                native_compaction: Some(true),
                 requirements: Default::default(),
                 catalog_id: None,
                 id: None,
@@ -21258,7 +21258,7 @@ fn model_endpoint_import_scan_and_apply_round_trip() {
     upsert_model_endpoint(
         &state,
         ModelEndpointInput {
-            native_compaction: true,
+            native_compaction: Some(true),
             requirements: Default::default(),
             catalog_id: None,
             id: None,
@@ -21319,6 +21319,8 @@ fn model_endpoint_import_scan_and_apply_round_trip() {
         .expect("import deduplicates against the existing endpoint name");
     assert_eq!(imported.model, "claude-sonnet-4-5");
     assert_eq!(imported.base_url, "https://local-gateway.example.test");
+    assert!(!imported.native_compaction);
+    assert!(imported.function_calling);
     assert!(imported.api_key_configured);
     assert_eq!(
         model_endpoint_secrets(&state, &imported.id)
@@ -21570,7 +21572,7 @@ fn model_endpoint_scale_and_concurrency_performance_profile() {
         upsert_model_endpoint(
             &state,
             ModelEndpointInput {
-                native_compaction: true,
+                native_compaction: Some(true),
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some(format!("endpoint-{:05}", count - 1)),
@@ -21634,7 +21636,7 @@ fn model_endpoint_scale_and_concurrency_performance_profile() {
                 upsert_model_endpoint(
                     &state,
                     ModelEndpointInput {
-                        native_compaction: true,
+                        native_compaction: Some(true),
                         requirements: Default::default(),
                         catalog_id: None,
                         id: Some(format!("endpoint-{index:05}")),
@@ -21723,7 +21725,7 @@ fn model_endpoint_headers_accept_safe_special_values_and_reject_injection() {
 #[test]
 fn model_endpoint_rejects_token_limits_outside_supported_lists() {
     let zero_input = ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(true),
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -21749,7 +21751,7 @@ fn model_endpoint_rejects_token_limits_outside_supported_lists() {
     );
 
     let custom_input = ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(true),
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -21772,7 +21774,7 @@ fn model_endpoint_rejects_token_limits_outside_supported_lists() {
     assert!(normalize_model_endpoint_input(None, custom_input).is_ok());
 
     let invalid_output = ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(true),
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -21801,7 +21803,7 @@ fn model_endpoint_rejects_token_limits_outside_supported_lists() {
 #[test]
 fn model_endpoint_rejects_invalid_private_ca_before_persisting() {
     let input = ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(true),
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -21831,7 +21833,7 @@ fn model_endpoint_rejects_invalid_private_ca_before_persisting() {
 #[test]
 fn model_endpoint_stream_accepts_responses_but_not_anthropic() {
     let input = ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(true),
         requirements: Default::default(),
         catalog_id: None,
         id: None,
@@ -21910,7 +21912,7 @@ impl ModelClient for EndpointRequestBoundaryModel {
 fn endpoint_boundary_input(id: &str, effort: &str) -> ModelEndpointInput {
     let endpoint_b = id == "endpoint-boundary-b";
     ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(true),
         catalog_id: None,
         requirements: agent_core::model_requirements::EndpointRequirements {
             version: 1,
@@ -23443,7 +23445,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         TEST_PORT,
         ClientCommand::ModelEndpointUpsert {
             endpoint: Box::new(ModelEndpointInput {
-                native_compaction: true,
+                native_compaction: Some(true),
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some("endpoint-one".to_string()),
@@ -23567,7 +23569,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         TEST_PORT,
         ClientCommand::ModelEndpointUpsert {
             endpoint: Box::new(ModelEndpointInput {
-                native_compaction: true,
+                native_compaction: Some(true),
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some("endpoint-one".to_string()),
@@ -23620,7 +23622,7 @@ fn shared_model_endpoints_are_persisted_redacted_editable_and_deletable() {
         TEST_PORT,
         ClientCommand::ModelEndpointUpsert {
             endpoint: Box::new(ModelEndpointInput {
-                native_compaction: true,
+                native_compaction: Some(true),
                 requirements: Default::default(),
                 catalog_id: None,
                 id: Some("endpoint-one".to_string()),
@@ -36720,8 +36722,96 @@ fn session_model_telemetry_live_updates_pair_by_worker_then_clear_on_reset() {
 }
 
 #[test]
-fn native_compaction_preference_defaults_on_and_the_observation_follows_the_endpoint_identity() {
-    // An endpoint saved by an older client (field absent) prefers native compaction.
+fn native_compaction_settings_edits_and_legacy_store_preserve_explicit_preferences() {
+    let state = routing_test_state();
+    let memory = state.mem.lock().unwrap().layout.memory_dir();
+    let mut input = json!({
+        "name": "Responses endpoint", "model": "gpt-x", "api_protocol": "openai-responses",
+        "response_protocol": "xml", "base_url": "https://example.test/v1",
+        "max_llm_input_tokens": 100_000, "max_llm_output_tokens": 10_000,
+    });
+    let save = |input: &Value| {
+        let id =
+            upsert_model_endpoint(&state, serde_json::from_value(input.clone()).unwrap()).unwrap();
+        model_endpoint_config(&state, &id).unwrap()
+    };
+    let created = save(&input);
+    assert!(!created.native_compaction);
+    assert!(created.function_calling);
+    input["id"] = json!(created.id);
+    for enabled in [true, false] {
+        input["native_compaction"] = json!(enabled);
+        assert_eq!(save(&input).native_compaction, enabled);
+        input.as_object_mut().unwrap().remove("native_compaction");
+        input["name"] = json!(format!("Renamed with preference {enabled}"));
+        let renamed = save(&input);
+        assert_eq!(renamed.id, created.id);
+        assert_eq!(renamed.native_compaction, enabled);
+        let reopened = load_model_endpoints_resilient(&memory, &mut Vec::new()).unwrap();
+        assert_eq!(reopened, [renamed]);
+    }
+    input["native_compaction"] = Value::Null;
+    assert!(serde_json::from_value::<ModelEndpointInput>(input).is_err());
+
+    let mut legacy = serde_json::to_value(&created).unwrap();
+    legacy.as_object_mut().unwrap().remove("native_compaction");
+    legacy.as_object_mut().unwrap().remove("function_calling");
+    let raw = serde_json::to_vec(&[legacy]).unwrap();
+    let path = model_endpoints_path(&memory);
+    std::fs::write(&path, &raw).unwrap();
+    let mut diagnostics = Vec::new();
+    let reopened = load_model_endpoints_resilient(&memory, &mut diagnostics).unwrap();
+    assert!(diagnostics.is_empty());
+    assert_eq!(reopened.len(), 1);
+    assert!(!reopened[0].native_compaction);
+    assert!(reopened[0].function_calling);
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        raw,
+        "legacy read never rewrites the store"
+    );
+    let _ = std::fs::remove_dir_all(&state.template.data_dir);
+}
+
+#[test]
+fn native_compaction_share_import_defaults_off_but_roundtrips_explicit_values() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let state = routing_test_state();
+    let input = serde_json::from_value(json!({
+        "name": "Shared Responses endpoint", "model": "gpt-x", "api_protocol": "openai-responses",
+        "response_protocol": "xml", "base_url": "https://example.test/v1",
+        "max_llm_input_tokens": 100_000, "max_llm_output_tokens": 10_000,
+        "native_compaction": true,
+    }))
+    .unwrap();
+    let mut endpoint = normalize_model_endpoint_input(None, input).unwrap();
+    let import = |data: &str| {
+        let name = model_endpoint_share::import(&state, data).unwrap();
+        model_endpoint_reports(&state)
+            .unwrap()
+            .into_iter()
+            .find(|endpoint| endpoint.name == name)
+            .unwrap()
+    };
+    let bytes = model_endpoint_share::export(&endpoint, true, false, false).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&STANDARD.decode(bytes).unwrap()).unwrap();
+    let basic = legacy["basic"].as_object_mut().unwrap();
+    basic.remove("native_compaction");
+    basic.remove("function_calling");
+    let imported = import(&STANDARD.encode(serde_json::to_vec(&legacy).unwrap()));
+    assert!(!imported.native_compaction);
+    assert!(imported.function_calling);
+    for enabled in [true, false] {
+        endpoint.native_compaction = enabled;
+        let data = model_endpoint_share::export(&endpoint, true, false, false).unwrap();
+        assert_eq!(import(&data).native_compaction, enabled);
+    }
+    let _ = std::fs::remove_dir_all(&state.template.data_dir);
+}
+
+#[test]
+fn native_compaction_defaults_off_and_the_observation_follows_the_endpoint_identity() {
+    // Missing preference is off and does not suppress capability discovery.
     let mut input: ModelEndpointInput = serde_json::from_value(json!({
         "name": "Legacy",
         "model": "gpt-x",
@@ -36732,7 +36822,7 @@ fn native_compaction_preference_defaults_on_and_the_observation_follows_the_endp
         "max_llm_output_tokens": 10_000,
     }))
     .unwrap();
-    assert!(input.native_compaction);
+    assert_eq!(input.native_compaction, None);
     input.api_key = Some("secret-native".to_string());
     let base_config = ModelServiceConfig {
         interaction: Default::default(),
@@ -36750,14 +36840,34 @@ fn native_compaction_preference_defaults_on_and_the_observation_follows_the_endp
         http_transport: Default::default(),
     };
     let endpoint = normalize_model_endpoint_input(None, input.clone()).unwrap();
-    assert!(endpoint.native_compaction);
+    assert!(!endpoint.native_compaction);
+    assert!(endpoint.function_calling);
     assert!(endpoint.native_compaction_observation.is_none());
     assert!(native_compaction_probe_due_on_save(&endpoint));
     assert!(native_compaction_probe_due_at_startup(&endpoint));
     let mut config = base_config.clone();
     project_endpoint_onto_config(&mut config, &endpoint).unwrap();
-    assert!(config.interaction.native_compaction.enabled);
+    assert!(!config.interaction.native_compaction.enabled);
     assert!(config.interaction.native_compaction.observation.is_none());
+
+    let mut supported = endpoint.clone();
+    supported.native_compaction_observation = Some(agent_core::NativeCompactionObservation {
+        identity: agent_core::native_compaction_identity(&config),
+        supported: true,
+        reason: "fixture".into(),
+    });
+    project_endpoint_onto_config(&mut config, &supported).unwrap();
+    assert!(!agent_core::native_compaction_attempt_allowed(&config));
+    assert!(
+        ModelEndpointReport::from(&supported)
+            .native_compaction_observation
+            .unwrap()
+            .supported
+    );
+    input.native_compaction = Some(true);
+    let opted_in = normalize_model_endpoint_input(Some(&supported), input.clone()).unwrap();
+    project_endpoint_onto_config(&mut config, &opted_in).unwrap();
+    assert!(agent_core::native_compaction_attempt_allowed(&config));
 
     let unsupported = agent_core::NativeCompactionObservation {
         identity: agent_core::native_compaction_identity(&config),
@@ -36783,7 +36893,7 @@ fn native_compaction_preference_defaults_on_and_the_observation_follows_the_endp
     );
 
     // Opting out is a preference only: the observed capability is kept.
-    input.native_compaction = false;
+    input.native_compaction = Some(false);
     let opted_out = normalize_model_endpoint_input(Some(&endpoint), input.clone()).unwrap();
     assert!(!opted_out.native_compaction);
     assert_eq!(
@@ -36800,7 +36910,7 @@ fn native_compaction_preference_defaults_on_and_the_observation_follows_the_endp
 
     // Editing the model changes the identity: the old answer is dropped and
     // the probe is due again.
-    input.native_compaction = true;
+    input.native_compaction = Some(true);
     input.model = "gpt-y".to_string();
     let edited = normalize_model_endpoint_input(Some(&endpoint), input).unwrap();
     assert!(edited.native_compaction_observation.is_none());
@@ -36957,6 +37067,7 @@ fn timem_aboutme_worker_confirmation_commits_live_and_custom_wire_is_used() {
     submit_turn(&state, &sid, "Create the gateway and approve".into()).unwrap();
     confirm(&sid, "accept");
     let ep = state.mem.lock().unwrap().model_endpoints[0].clone();
+    assert!(!ep.native_compaction, "tool draft omitted the preference");
     assert!(std::iter::from_fn(||events.try_recv().ok()).any(|e| matches!(e, WireEvent::SemanticEvent{event,..} if matches!(*event,WireEvent::ModelEndpointsUpdated{ref endpoints} if endpoints.iter().any(|v|v.id==ep.id)))));
     let inspect =
         || endpoint_authoring::execute(&state, Command::Get { id: ep.id.clone() }).unwrap();
@@ -39446,7 +39557,7 @@ fn legacy_matching_endpoint(state: &AppState, session_id: &str, id: &str) -> Mod
 /// The wire shape of a directory entry, as the upsert command carries it.
 fn endpoint_input_from_config(endpoint: &ModelEndpointConfig) -> ModelEndpointInput {
     ModelEndpointInput {
-        native_compaction: true,
+        native_compaction: Some(endpoint.native_compaction),
         requirements: endpoint.requirements.clone(),
         catalog_id: endpoint.catalog_id.clone(),
         id: Some(endpoint.id.clone()),

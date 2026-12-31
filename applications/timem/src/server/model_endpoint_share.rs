@@ -34,7 +34,7 @@ struct Basic {
     reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     function_calling: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     native_compaction: bool,
 }
 
@@ -132,7 +132,7 @@ fn decode(data: &str) -> Result<ModelEndpointInput, String> {
         requirements: basic.requirements,
         reasoning_effort: basic.reasoning_effort,
         function_calling: basic.function_calling,
-        native_compaction: basic.native_compaction,
+        native_compaction: Some(basic.native_compaction),
         request_fields: advanced
             .as_ref()
             .map(|v| v.request_fields.clone())

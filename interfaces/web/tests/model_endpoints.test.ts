@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyContextWindowChoice, savedReasoningLevel, reasoningLevelIsTransient, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
+import { applyContextWindowChoice, savedReasoningLevel, reasoningLevelIsTransient, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionEnabled, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
 import { setLocale } from "../src/i18n";
 
 const endpoint = { id: "one", name: "Production", model: "gpt-4.1", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "https://api.example/v1", max_llm_input_tokens: 100_000, max_llm_output_tokens: 10_000, stream: false, function_calling: true, api_key_configured: true };
@@ -127,7 +127,7 @@ describe("function calling defaults and ownership", () => {
     // invalid_endpoint_field_source.
     const CORE_FIELD_SOURCES = ["name", "model", "provider", "api_protocol", "base_url", "function_calling", "stream", "reasoning_effort", "allowed_reasoning", "adaptive_reasoning", "max_llm_input_tokens", "max_llm_output_tokens"];
     const applied = applyEndpointTemplate(blank(), { ...modelWith("supported"), id: "fixture/kimi" });
-    expect(applied.native_compaction).toBe(true);
+    expect(applied.native_compaction).toBe(false);
     expect(Object.keys(applied.requirements?.field_sources ?? {})).toEqual(
       expect.arrayContaining(["model", "api_protocol", "base_url", "reasoning_effort"]),
     );
@@ -136,8 +136,8 @@ describe("function calling defaults and ownership", () => {
     }
     expect(applied.requirements?.field_sources).not.toHaveProperty("native_compaction");
     // A user toggling the preference keeps it out of the field sources too.
-    const toggled = editEndpoint(applied, { native_compaction: false });
-    expect(toggled.native_compaction).toBe(false);
+    const toggled = editEndpoint(applied, { native_compaction: true });
+    expect(toggled.native_compaction).toBe(true);
     expect(toggled.requirements?.field_sources).not.toHaveProperty("native_compaction");
     expect(endpointDraftChanged(applied, toggled)).toBe(true);
   });
@@ -1002,8 +1002,20 @@ describe("native compaction option", () => {
     expect(toggleEndpointNativeCompaction(current, true).native_compaction).toBe(true);
   });
 
-  it("prefers native compaction for a fresh Responses template", () => {
-    expect(applyEndpointTemplate(blank(), template).native_compaction).toBe(true);
+  it("defaults new and missing preferences to off even after a successful probe", () => {
+    expect(nativeCompactionEnabled(undefined)).toBe(false);
+    expect(nativeCompactionEnabled(observed(true))).toBe(false);
+    expect(applyEndpointTemplate(blank(), template).native_compaction).toBe(false);
+    expect(endpointDraftChanged(blank(), { ...blank(), native_compaction: false })).toBe(false);
+    expect(endpointDraftChanged(blank(), { ...blank(), native_compaction: true })).toBe(true);
+  });
+
+  it.each([true, false])("keeps explicit native compaction %s across edits and templates", enabled => {
+    const saved = { ...observed(true), native_compaction: enabled };
+    expect(nativeCompactionEnabled(saved)).toBe(enabled);
+    const edited = editEndpoint(saved, { name: "Renamed" });
+    expect(edited.native_compaction).toBe(enabled);
+    expect(applyEndpointTemplate(edited, template).native_compaction).toBe(enabled);
   });
 });
 

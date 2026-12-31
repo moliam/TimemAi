@@ -16,7 +16,7 @@ import { ToolBanner, ToolBannerDetails } from "./tool_banner";
 import { EMPTY_TURN_EDITS_SUMMARY, FileEditsChip, FileEditsPanel, TurnEditsSummaryBox, turnFileChangesSummary } from "./file_edits_view";
 import { insideMergeableStreamRow, useSelectionGestureGuard } from "./selection_gesture";
 import { EndpointSharePanel, type ShareTransport, type ShareResult } from "./endpoint_share";
-import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, creationReasoning, resetCreationReasoning, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
+import { applyContextWindowChoice, contextWindowSelectionMode, initialEndpointRequirements, creationReasoning, resetCreationReasoning, applyEndpointTemplate, capabilityModelForDraft, editEndpoint, endpointCatalogModel, catalogAcceptsImages, isImageFileName, editEndpointRequirements, changeEndpointProtocol, restoreEndpointTemplateUrl, restoreEndpointTemplateReasoning, canRestoreEndpointTemplateUrl, restoreEndpointTemplateBudget, templateBudgetSuggestion, effectiveAllowedReasoning, sessionReasoningOptions, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, parseEndpointWire, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointProtocolOptions, endpointSaveErrorMessage, toggleAllowedReasoning, nativeCompactionEnabled, nativeCompactionSupported, toggleEndpointNativeCompaction, type ProviderSpec } from "./model_endpoints";
 import { persistComposerDraftTexts, readComposerDraftTexts } from "./composer_drafts";
 import { readDockFold, writeDockFold } from "./dock_fold";
 import { SESSION_CREATE_CONFIRM_TIMEOUT_MS, sessionCreateFailure, sessionCreateUnconfirmed } from "./session_create_guard";
@@ -18345,7 +18345,7 @@ function HeaderModelControl({
                 >
                   <input
                     type="checkbox"
-                    checked={endpoint?.native_compaction !== false}
+                    checked={nativeCompactionEnabled(endpoint)}
                     aria-label={t("headerModel.nativeCompaction")}
                     onChange={(event) => onNativeCompactionChange?.(event.target.checked)}
                   />
@@ -23335,7 +23335,7 @@ function ModelEndpointEditor({
     max_llm_output_tokens: endpoint?.max_llm_output_tokens ?? 20_000,
     stream: endpoint?.stream ?? true,
     function_calling: endpoint?.function_calling ?? true,
-    native_compaction: endpoint?.native_compaction ?? true,
+    native_compaction: nativeCompactionEnabled(endpoint),
     api_key: revealedApiKey,
     http_headers: revealedHeaders ?? endpoint?.http_headers ?? {},
     request_fields: revealedRequestFields ?? endpoint?.request_fields ?? {},
@@ -23585,7 +23585,7 @@ function ModelEndpointEditor({
         >
           <input
             type="checkbox"
-            checked={draft.native_compaction !== false}
+            checked={nativeCompactionEnabled(draft)}
             aria-label={t("endpoints.nativeCompactionLabel")}
             onChange={(event) => edit({ native_compaction: event.target.checked })}
           />

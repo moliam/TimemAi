@@ -272,7 +272,7 @@ function comparableEndpointDraft(draft: ModelEndpointDraft): unknown {
     max_llm_output_tokens: draft.max_llm_output_tokens,
     stream: draft.stream,
     function_calling: draft.function_calling,
-    native_compaction: draft.native_compaction ?? true,
+    native_compaction: nativeCompactionEnabled(draft),
     api_key: draft.api_key ?? null,
     http_headers: draft.http_headers ?? {},
     request_fields: draft.request_fields ?? {},
@@ -846,6 +846,11 @@ export function restoreEndpointTemplateReasoning(
   };
 }
 
+/** Support makes the switch available; only an explicit preference turns it on. */
+export function nativeCompactionEnabled(endpoint?: Pick<ModelEndpointDraft, "native_compaction">): boolean {
+  return endpoint?.native_compaction === true;
+}
+
 /** The UI offers native compaction only after the endpoint demonstrated it. */
 export function nativeCompactionSupported(endpoint: ModelEndpoint | undefined): boolean {
   return endpoint?.api_protocol === "openai-responses"
@@ -939,11 +944,8 @@ export function applyEndpointTemplate(draft: ModelEndpointDraft, model?: Catalog
       Object.assign(next, { [key]: value }); requirements.field_sources[key] = "template";
     }
   }
-  // native_compaction follows the template like the other suggested values, but
-  // it is an endpoint-level preference rather than a template-derived
-  // requirement field: the Core field_sources whitelist rejects it, so it must
-  // never be recorded as a field source.
-  next.native_compaction = true;
+  // This endpoint preference is not template-owned and must stay out of field_sources.
+  next.native_compaction = nativeCompactionEnabled(draft);
   if (effectiveProtocol === "openai-responses") {
     next.function_calling = true;
     requirements.field_sources.function_calling = "template";

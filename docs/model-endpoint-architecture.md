@@ -46,7 +46,7 @@ Core 以 Host 稳定 endpoint ID、API 协议、去除凭据/查询/片段并规
 
 能力只能靠探测，不得按协议名、模型名或供应商推断：OpenAI 官方网关、CLI 代理（上游 ChatGPT Codex 后端）、各类兼容网关对 `/responses/compact` 与 trigger 的支持互不相同。Host 在保存接入点（观测缺失、身份变更或曾不支持）和启动（观测缺失或身份变更）时后台探测：两条短事实 + trigger，`max_output_tokens` 512；结果按身份持久化在接入点上，经 `model_endpoints` 报告（身份不匹配的旧记录不投影）广播并刷新绑定 Session；仅 Responses 且有密钥的接入点探测，`Transient` 结果不改变观测。
 
-接入点 `native_compaction` 为用户偏好，默认开启；Host 把它投影为 Core `InteractionConfig.native_compaction.enabled`（CLI/环境变量 `TIMEM_NATIVE_COMPACTION` 显式开启，默认关闭）。WebUI 只在观测为 `supported` 时显示「原生压缩」开关；取消勾选即沿用模型驱动压缩。
+接入点 `native_compaction` 默认关闭，使用 Timem 内置的模型驱动压缩。新建、套用模板或导入时，缺少该字段按 `false` 处理；已保存或分享中明确指定的 `true` / `false` 原样保留。能力探测不会替用户开启此选项。Host 把它投影为 Core `InteractionConfig.native_compaction.enabled`（CLI/环境变量 `TIMEM_NATIVE_COMPACTION` 显式开启，默认关闭）。WebUI 只在观测为 `supported` 时显示「原生压缩」开关；取消勾选即沿用模型驱动压缩。
 
 ## 用量与缓存透传
 

@@ -689,7 +689,7 @@ struct ModelEndpointConfig {
     capability_probe: Option<agent_core::PersistedCapabilityProbe>,
     /// User preference: prefer the provider's native compaction. The UI only
     /// offers it once the endpoint demonstrated the capability.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     native_compaction: bool,
     /// Core's durable probe result for the current endpoint identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2534,8 +2534,16 @@ struct ModelEndpointInput {
     reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     function_calling: bool,
-    #[serde(default = "default_true")]
-    native_compaction: bool,
+    // Older Settings clients may omit the field on an edit. Preserve the
+    // saved choice on edit; an omitted preference on creation is off.
+    #[serde(default, deserialize_with = "deserialize_present_bool")]
+    native_compaction: Option<bool>,
+}
+
+fn deserialize_present_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 /// How many members of each non-admin role to create. The admin count is
@@ -20319,7 +20327,10 @@ fn normalize_model_endpoint_input(
         reasoning_effort,
         function_calling,
         capability_probe: None,
-        native_compaction: input.native_compaction,
+        native_compaction: input
+            .native_compaction
+            .or_else(|| existing.map(|endpoint| endpoint.native_compaction))
+            .unwrap_or_default(),
         native_compaction_observation,
     };
     settings.config.interaction.native_tools_supported =
@@ -20540,7 +20551,7 @@ fn import_model_endpoints(
                 api_key,
                 reasoning_effort: candidate.reasoning_effort.clone(),
                 function_calling: true,
-                native_compaction: true,
+                native_compaction: None,
                 http_headers: candidate.http_headers.clone(),
                 request_fields: candidate.request_fields.clone(),
                 allow_cross_origin_redirects: false,
