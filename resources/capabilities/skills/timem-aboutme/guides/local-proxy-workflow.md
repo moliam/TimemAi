@@ -18,7 +18,7 @@ Use shipped software, no development. Read to EOF. In Timem keep the guide URI, 
 - Prefer streaming Responses with native tools. Confirm tradeoffs before changing protocol/model. 401/403: identify failing hop and check access. 404: check base path, protocol and model. 429: respect `Retry-After`; never rotate accounts to evade limits.
 
 **Efficiency**
-- KV cache: keep one working account or use supported per-conversation affinity. Keep model, protocol, static prefix and tool order stable; append deltas, not timestamps in the prefix. Preserve real tool changes. Timem sends no `prompt_cache_key` by default. Preserve supported scoped keys only; never share or force a global key. Leave `prompt_cache_retention` at provider default.
+- KV cache: keep one working account or use supported per-conversation affinity. Continue the same conversation instead of starting a fresh CLI thread per request. Keep model, protocol, static prefix and tool order stable; append deltas, not timestamps in the prefix. Preserve real tool changes. Timem sends no `prompt_cache_key` by default. Preserve supported scoped keys only; never share or force a global key. Leave `prompt_cache_retention` at provider default.
 - Concurrency: one resident service, overlapping independent requests; no CLI per call or global serialization. Bound queues and in-flight work within quota where supported. Report configured limits separately from observed peak in-flight requests, not total POSTs or parallel tools. Never load-test user accounts.
 - Reliability only: for idle drops on CLIProxyAPI v7.2.109 try `streaming.keepalive-seconds: 15`; for transient failures align `transient-error-cooldown-seconds: 30` and `max-retry-interval: 30`. Check version support. Heartbeats aren't progress. `max-retry-credentials` isn't concurrency. Bound combined retries; never replay partial streams or side effects.
 
@@ -49,7 +49,7 @@ Generate locally in one private operation: insert the dedicated client key in `p
 
 2. **Setting | Effective value | Verification**: name, client base URL, bind/port, protocol, model scope/ID, budgets, streaming/tools, cache policy, concurrency, per-hop timeouts, retries/cooldown/heartbeat, persistence and client key configured (yes/no only). Separate defaults, measurements and unknowns. Use the approved CA chain if needed; never include a private key. Clean up tests; leave the service and give stop/rollback steps.
 
-Optional cache check after either route: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.
+Optional cache check after either route: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem, separating first request from follow-ups. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.
 
 3. **Optional create only**
 - Show Host Memory `server.mem.space_dir` or Timem `self_tool` path → `space_dir`, plus `memory_dir` if different. Without Host use confirmed `--space`/`TIMEM_SPACE` itself or expanded Host-user `~/.timem/mem`. Never infer from guide path or append `mem` to custom paths. If uncertain ask.
