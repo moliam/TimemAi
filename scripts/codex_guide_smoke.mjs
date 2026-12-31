@@ -60,6 +60,8 @@ const prepare = (space, origin = base) => fetch(`${base}/api/codex-guide`, {
 
 try {
   const guideSource = readFileSync(new URL('../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md', import.meta.url), 'utf8');
+  const installation = readFileSync(new URL('../docs/install-and-configuration.md', import.meta.url), 'utf8');
+  assert(installation.includes(`<!-- BEGIN embedded Codex guide -->\n${guideSource}<!-- END embedded Codex guide -->`), 'installation guide differs from shipped instructions');
   // A share must work before the recipient has a running Host or chooses a MEM.
   const share = JSON.parse(guideSource.match(/```json\s*([\s\S]*?)```/)[1]);
   assert.equal(share.format, 'timem.endpoint');
@@ -119,6 +121,18 @@ try {
     } finally { ws.close(); }
   });
   await runHost(privateMem, async () => assert(await checkPrivate(), 'imported key missing after restart'));
+  // The direct-save path uses flat records, not share envelopes. On the next
+  // startup both the old entry and the new keyed one must be usable.
+  const direct = join(cwd, 'direct-save');
+  mkdirSync(direct, { mode: 0o700 });
+  const { name, basic, personal } = JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
+  const row = { id: 'endpoint_' + randomBytes(16).toString('hex'), name, ...basic, ...personal };
+  writeFileSync(join(direct, endpointName), JSON.stringify([endpoint, row]), { mode: 0o600 });
+  await runHost(direct, async () => {
+    assert(await checkPrivate(), 'direct save not loaded on restart');
+    const { server } = await (await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) })).json();
+    assert(server.model_endpoints.some(e => e.id === endpoint.id && e.name === endpoint.name));
+  });
   const mem = join(cwd, '现有 MEM');
   mkdirSync(mem);
   const path = join(mem, guideName);
