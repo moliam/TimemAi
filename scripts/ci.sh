@@ -75,6 +75,7 @@ done
 python3 -m py_compile scripts/architecture_guard.py scripts/fake_openai_server.py scripts/web_ui_matrix_check.py scripts/runtime_io_guard.py
 python3 scripts/fake_openai_server.py --self-test
 python3 -B scripts/agent_api_gateway_test.py
+python3 -B scripts/aboutme_capabilities_guide_test.py
 
 stage "== release version consistency =="
 scripts/version_consistency_check.sh
@@ -225,6 +226,9 @@ scripts/edge_regression.sh
 
 stage "== release build =="
 cargo build --locked --release --bin timem
+
+stage "== packaged Codex guide and private share import =="
+node scripts/codex_guide_smoke.mjs "${CARGO_TARGET_DIR:-target}/release/timem"
 
 stage "== real Host Web team roster acceptance =="
 TIMEM_PROMPTS_E2E=1 TIMEM_STREAM_TEST_BINARY="$ROOT_DIR/target/release/timem" node interfaces/web/tests/browser/team-roster-real-acceptance.mjs zh

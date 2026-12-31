@@ -87,7 +87,7 @@ try {
   const privateMem = join(cwd, 'private-share');
   mkdirSync(privateMem);
   const key = randomBytes(24).toString('hex');
-  const data = Buffer.from(JSON.stringify({ ...share, personal: { ...share.personal, api_key: key } })).toString('base64');
+  const data = Buffer.from(JSON.stringify({ ...share, basic: { ...share.basic, base_url: 'http://127.0.0.1:1/v1' }, personal: { ...share.personal, api_key: key } })).toString('base64');
   const checkPrivate = async () => {
     const raw = await (await fetch(`${base}/api/snapshot`, { signal: AbortSignal.timeout(5000) })).text();
     assert(!raw.includes(key) && !raw.includes(data), 'private share leaked into snapshot');
