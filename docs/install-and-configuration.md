@@ -217,9 +217,9 @@ Copy the printed instruction into Codex or another local Agent. It references th
 
 A standalone binary needs no installed resource tree. Run it by absolute path if it is not on PATH. When Web starts normally with no locally usable endpoint in its loaded MEM, it prints a short request referring to `timem-codex-guide.md` in that MEM. No network or model probe is performed to decide whether to show the suggestion. An unreadable or quarantined endpoint store is not treated as an empty configuration.
 
-In Web model endpoint settings, open **我要搭建 codex接入点** to prepare that same file even when endpoints are configured. Copy only the short request; its path refers to the Timem Host, not the device running the browser. If the original unmodified first-generation guide is present, the Host leaves it in place and uses `timem-codex-guide-v2.md`. The Host never overwrites a differing file or follows a symlink at the guide path. If preparation fails or another guide version occupies the path, use `timem --codex-guide` for the current instructions without changing files. Do not delete existing guides. `timem --codex-guide` is an offline terminal diagnostic; use the installed binary’s absolute path if necessary. Reading the guide does not start a proxy or send a model request.
+In Web model endpoint settings, open **我要搭建 codex接入点** to prepare that same file even when endpoints are configured. Copy only the short request; its path refers to the Timem Host, not the device running the browser. If a recognized unmodified previous guide is present, the Host leaves it in place and uses `timem-codex-guide-v2.md`. The Host never overwrites a differing file or follows a symlink at the guide path. If preparation fails or another guide version occupies the path, use `timem --codex-guide` for the current instructions without changing files. Do not delete existing guides. `timem --codex-guide` is an offline terminal diagnostic; use the installed binary’s absolute path if necessary. Reading the guide does not start a proxy or send a model request.
 
-The setup Agent asks before saving. Confirm the exact MEM and name. If approved, it appends one entry directly to `model_endpoints.json`. Restart Timem Host once before saving any endpoint settings: the running Host still has its old list and could overwrite the new file. No automatic restart or change of Agent bindings. Exact name collisions use `Codex_CLI_20261231`, then `Codex_CLI_20261231_2` on that date.
+The setup Agent asks before saving. Confirm the exact MEM and name. Stop the Host for that MEM before approving: background probes can overwrite external edits. Only with approval and the Host confirmed stopped does the Agent append one entry directly to `model_endpoints.json`. Start Timem Host again to load it. If the Host may still be running, the Agent skips the write. No automatic restart or change of Agent bindings. Exact name collisions use `Codex_CLI_20261231`, then `Codex_CLI_20261231_2` on that date.
 
 For Codex prompt caching, keep a working single-account route or use conversation affinity in a multi-account pool when supported. Continue the same conversation with the same Agent, model and protocol for related work. Avoid launching a new CLI thread per request. Timem separates stable instructions from incremental messages: preserve that prefix and the order of unchanged tools. Do not inject per-request IDs or clocks into the prefix. Do not freeze real tool updates for the sake of caching. A retry limit is not account affinity, and keeping a connection open is not a cache guarantee.
 
@@ -909,73 +909,3 @@ Timem Web 左下角的 **Memory** 卡片用于打开当前 MEM 的设置；卡�
 企业网关使用私有 CA 时，可在对应模型接入点填写 PEM 编码的 CA 证书链。该 CA 仅加入该接入点的模型 HTTP 客户端，不替换系统根证书。PEM 明文保存在 owner-only 的本地 Session/接入点配置中；普通浏览器快照和广播只显示“已配置”，只有用户显式打开接入点编辑器时才通过认证的请求级回复读取明文。无效、空证书束或超过 256 KiB 的 PEM 会在保存时拒绝。
 
 模型请求 JSON 序列化后上限为 32 MiB，响应上限为 16 MiB。网络错误会区分 DNS、连接、TLS、代理、请求和响应 Body；超时错误包含 `response_headers` 或 `response_body` 阶段。模型响应审计记录脱敏且有界的网关 request ID、TTFB、总耗时、响应字节数和重定向次数，不记录 API Key、自定义 Header 值或私有 CA。
-
-<!-- BEGIN embedded Codex guide -->
-# Codex → resident API proxy → Timem
-
-Use shipped software, no development. Read to EOF. In Timem keep the guide URI, step and non-secret evidence in a memo; after compaction reopen and recheck state. Clear on completion.
-
-## 1. Inspect first; ask only what changes the plan
-
-- Read-only: locate Codex, proxy, Timem Host and browser (including WSL/containers). Check OS/CPU, service user, versions, login status and listeners. Loopback must work from the Host, not just the browser. Wrong machine? Redirect the user, don't expose a port.
-- In the user's language recommend the smallest change. Ask one unresolved question at a time; wait. Example: “发现可复用的本机代理。先验证，不重装，可以吗？” For diagnosis only, report findings and stop. On resume check before repeating writes.
-- Reuse healthy services without disrupting existing clients. Otherwise agree on separate instance or replacement, downtime and rollback. Confirm expected concurrency.
-- Confirm one exact model ID or all authorized Codex models plus initial ID. Enforce scope including aliases/fallbacks; stop if impossible. Default `127.0.0.1`. Non-loopback requires agreed clients/address/port, restricted ingress, authentication and valid TLS. Keep management local. Never give clients `0.0.0.0`.
-- Confirm downloads, installs and service changes first. For each off-machine or potentially billable request explain destination, data and cost; obtain explicit permission, including automatic probes. Keep diagnostics free of secrets and raw logs.
-
-## 2. Configure only what is missing
-
-- Check PATH and service identity before installing. Offer official Codex with private interactive login or an approved existing gateway. Use a trusted OS/CPU-matched proxy binary (e.g. CLIProxyAPI); verify publisher/checksum. Offline or corporate: use approved packages, egress and CA per hop. Never bypass TLS or policy. If blocked, give the next user/admin action and defer affected steps.
-- Keep Codex intact. Never access login, upstream or management secrets. For a new proxy, generate a random, revocable client key locally and register it for Timem. For reuse, ask before provisioning a dedicated client key; never extract stored keys or rotate other clients. No supported issuance? Request admin provisioning; report blocked, not ready.
-- Keep the proxy running as a resident service in a way suited to this machine and the user's needs.
-- For migration, stage separately with a free port, distinct config and credentials, and a private backup. Verify replacement before approved cutover; on failure stop only your instance and restore prior settings.
-- Prefer streaming Responses with native tools. Confirm tradeoffs before changing protocol/model. 401/403: identify failing hop and check access. 404: check base path, protocol and model. 429: respect `Retry-After`; never rotate accounts to evade limits.
-
-**Efficiency**
-- KV cache: keep one working account or use supported per-conversation affinity. Continue the same conversation instead of starting a fresh CLI thread per request. Keep model, protocol, static prefix and tool order stable; append deltas, not timestamps in the prefix. Preserve real tool changes. Timem sends no `prompt_cache_key` by default. Preserve supported scoped keys only; never share or force a global key. Leave `prompt_cache_retention` at provider default.
-- Concurrency: one service, overlapping independent requests; no CLI per call or global serialization. Bound queues and in-flight work within quota where supported. Report configured limits separately from observed peak in-flight requests, not total POSTs or parallel tools. Never load-test user accounts.
-- Reliability only: for idle drops on CLIProxyAPI v7.2.109 try `streaming.keepalive-seconds: 15`; for transient failures align `transient-error-cooldown-seconds: 30` and `max-retry-interval: 30`. Check version support. Heartbeats aren't progress. `max-retry-credentials` isn't concurrency. Bound combined retries; never replay partial streams or side effects.
-
-## 3. Verify without writing Timem
-
-Start with isolated fixtures. Prioritize authorized chat, streaming and a harmless tool round trip. Compare sanitized evidence per hop. Report passed, failed, unsupported or pending; fixtures don't prove live readiness. Defer checks requiring enrollment. Never save just to test.
-
-- Routes: POST `/v1/responses`, `/v1/chat/completions` or `/v1/messages` as supported. Omit action suffixes from base URL. Timem adds `/v1/messages` to Anthropic bases without `/v1`. Verify model scope and denial outside it; a model listing proves no inference.
-- Auth: verify valid access and rejection of missing/invalid credentials. OpenAI defaults to Bearer; check mapped headers. Anthropic needs `x-api-key` and `anthropic-version`. Verify TLS/ingress before remote use.
-- Native: preserve `tools`, `tool_choice`, `parallel_tool_calls`, IDs, arguments, results and errors. Auto may send `timem_capability_probe` with required/auto choice, parallel false then true. Anthropic uses `any` and inverted `disable_parallel_tool_use`. Responses usually skips the probe. Never fake it. Skips, timeouts and text alone are inconclusive; parallel rejection alone doesn't rule out native tools.
-- Verify actual Native, not Inline or JSON text. Test one read-only call then two independent calls. Responses: complete `function_call` arguments, unique `call_id`s, matching `function_call_output`s next request and final answer using both. Never execute fragments.
-- Stream: check incremental events, first latency, quiet gaps and terminal status (`response.completed` with completed status or Chat finish reason). HTTP 200 alone, truncation, incomplete, failure and disconnect are not success.
-- Usage: preserve Responses `response.usage` input/output tokens, `input_tokens_details.cached_tokens` and reported reasoning tokens. For supported Chat request `stream_options.include_usage`, retain final prompt/completion counts, `prompt_tokens_details.cached_tokens` and reasoning counts. Compare nonzero fixtures across hops; preserve zeros, never invent missing counts.
-- Only if advertised: verify budgets, reasoning levels and safe image input on wire. Native compaction: normal Responses input ends with `compaction_trigger`, `store:false`, `stream:false`, no tools/images. Preserve opaque `compaction.encrypted_content` only for matching protocol/gateway/model. No separate compact route required.
-- Faults/limits/concurrency: isolated fixtures only. Check overload, pre-output and persistent errors, status/backoff and per-hop attempts. During long streams verify short calls and tool continuations complete; cancellation frees capacity.
-
-## 4. Finish: ask to save, paste the share code, show the settings
-
-Use the owner's language. If the route failed or required values are missing, explain how to unblock it; don't save or issue a broken code. Otherwise **only the write is optional**. Use two turns in the owner's private conversation. **First reply: ask only the save question and end the turn. No code or table yet.** After the answer, report the write result and deliver 2 and 3 together, even if saving was declined or blocked.
-
-### 1. Ask once, then write on approval
-
-- Confirm the Host MEM (`server.mem` or `self_tool` path: `space_dir`, store under `memory_dir`). Offline use the confirmed absolute `--space` / `TIMEM_SPACE` or Host user's expanded `~/.timem/mem`. Never infer from the guide location. Resolve uncertainty first.
-- Inspect names locally without printing the store. Default `Codex_CLI`; on exact collision append Host-local `_YYYYMMDD`, then `_2`, `_3` until free. Substitute the actual name and path: “要把「<名称>」和代理访问密钥写入「<绝对路径>/model_endpoints.json」吗？此 MEM 内共享，写入后需重启一次 Timem Host，启动可能触发探测。不写也会给你分享码和配置。” Wait for explicit consent. Reconfirm changes; never restart or switch bindings yourself.
-- Yes → read the current UTF-8 JSON array (missing file only → `[]`). Append one **flat** object: fresh unique `id` (`endpoint_` + random UUID), `name`, and all fields of `basic` and `personal` below at top level. Preserve every other entry and unknown field. Never write the share envelope to disk.
-- Require a private owner-controlled directory and no concurrent writers. Reject links, malformed stores or changed inputs. Write an exclusive same-directory temporary file (0600 or owner-only ACL), flush and sync, recheck original and name, atomically replace, reread and verify. Clean up temporary files. On uncertainty check before retrying; never duplicate.
-- Report saved vs not saved. After success: “请现在重启一次 Timem Host。重启前不要保存接入点，否则可能覆盖本次写入。” The Host loads the file at startup, not on external edits. Don't wait for restart before delivering 2 and 3.
-
-### 2. Paste the complete 分享码
-
-Replace the example with the same effective settings. Include verified daily `basic.reasoning_effort` or omit it and mark pending.
-
-```json
-{"format":"timem.endpoint","version":1,"name":"Codex_CLI","basic":{"model":"example-model","api_protocol":"openai-responses","response_protocol":"json","base_url":"http://127.0.0.1:8317/v1","max_llm_input_tokens":32000,"max_llm_output_tokens":4096,"stream":true,"requirements":{"version":1},"function_calling":true,"native_compaction":false},"personal":{"api_key":"<NEW_PROXY_CLIENT_KEY>","http_headers":{},"private_ca_pem":""}}
-```
-
-Insert only the dedicated registered proxy client key in `personal.api_key`. Encode UTF-8 JSON as standard padded Base64 without prefix. Decode locally to verify all fields. **Paste the exact full single line in a code block**, never a path, placeholder or shortened text. Base64 is reversible: warn the owner to treat it as a password. Use private output only; never print the raw key separately or send credentials to logs, command arguments, group chats or third parties. Revoke on exposure.
-
-If not saved, paste once in 设置 → 模型接入点 → 导入分享; no second key needed. If saved, don't import again. Loopback works only on the proxy host.
-
-### 3. Show readable connection details
-
-**Setting | Effective value | Verification**: show name, full `base_url` link, bind/port, API and response protocols, model scope/ID, input/output budgets, reasoning, streaming, tools, cache policy, concurrency, timeouts, retries/cooldown/heartbeat, persistence and key configured (yes/no only). Separate measured, configured and pending. Give stop/rollback steps. After restart or import verify the actual entry; distinguish saved from loaded and tested. Obtain permission for probes and live chat/tool checks.
-
-Optional cache check after successful load or import: with consent per call compare two synthetic suffixes once on a verified long common prefix, tools and account. Compare cached/input tokens upstream → proxy → Timem, separating first request from follow-ups. Positive counts show hits, not cause; missing is unknown even if displayed as zero. For zero check prefix, length, routing and expiry. No padding or retries for hits.
-<!-- END embedded Codex guide -->

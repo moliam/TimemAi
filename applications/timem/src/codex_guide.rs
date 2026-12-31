@@ -27,12 +27,26 @@ fn materialize(mem: &Path) -> io::Result<PathBuf> {
     publish(&mem, NAME)
 }
 
-// An unmodified first-generation guide may already be in a running user's MEM.
-// Keep it intact and use one bounded alternate slot, never a user-chosen path.
-const PREVIOUS_GUIDE_LEN: u64 = 12_875;
-const PREVIOUS_GUIDE_SHA256: [u8; 32] = [
-    0xa6, 0xe8, 0x43, 0x2f, 0x6c, 0x1e, 0x16, 0x16, 0xd4, 0xfa, 0x7f, 0x5c, 0x6c, 0x7d, 0x85, 0xba,
-    0x73, 0xfc, 0x0b, 0x91, 0xf4, 0xc2, 0xf2, 0xdc, 0x37, 0x99, 0x20, 0xa4, 0x53, 0xe1, 0x4e, 0x2d,
+// Keep unmodified shipped guides intact and use one bounded alternate
+// slot, never a user-chosen path.
+const LEGACY_GUIDES: [(u64, [u8; 32]); 2] = [
+    (
+        12_875,
+        [
+            0xa6, 0xe8, 0x43, 0x2f, 0x6c, 0x1e, 0x16, 0x16, 0xd4, 0xfa, 0x7f, 0x5c, 0x6c, 0x7d,
+            0x85, 0xba, 0x73, 0xfc, 0x0b, 0x91, 0xf4, 0xc2, 0xf2, 0xdc, 0x37, 0x99, 0x20, 0xa4,
+            0x53, 0xe1, 0x4e, 0x2d,
+        ],
+    ),
+    // Guide shipped at cf72daf6.
+    (
+        11_107,
+        [
+            0x07, 0x30, 0xd0, 0x19, 0xff, 0x91, 0xcf, 0xb5, 0x40, 0xf8, 0x55, 0x57, 0x7f, 0x24,
+            0xe2, 0x92, 0x4f, 0xa5, 0x54, 0x52, 0x1a, 0x0e, 0x7d, 0xd4, 0xff, 0x5c, 0xe2, 0xa1,
+            0xee, 0x40, 0xd1, 0x02,
+        ],
+    ),
 ];
 
 fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
@@ -40,7 +54,8 @@ fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
     match fs::symlink_metadata(&path) {
         Ok(meta)
             if meta.is_file()
-                && (meta.len() == GUIDE.len() as u64 || meta.len() == PREVIOUS_GUIDE_LEN) =>
+                && (meta.len() == GUIDE.len() as u64
+                    || LEGACY_GUIDES.iter().any(|(len, _)| meta.len() == *len)) =>
         {
             let mut options = fs::OpenOptions::new();
             options.read(true);
@@ -57,16 +72,22 @@ fn publish(mem: &Path, name: &str) -> io::Result<PathBuf> {
             let file = options.open(&path)?;
             if file.metadata()?.is_file() {
                 let mut contents = Vec::new();
-                file.take((GUIDE.len() as u64).max(PREVIOUS_GUIDE_LEN) + 1)
-                    .read_to_end(&mut contents)?;
+                let max_len = LEGACY_GUIDES
+                    .iter()
+                    .map(|(len, _)| *len)
+                    .fold(GUIDE.len() as u64, u64::max);
+                file.take(max_len + 1).read_to_end(&mut contents)?;
                 if contents == GUIDE.as_bytes() {
                     return Ok(path);
                 }
-                if name == NAME && contents.len() as u64 == PREVIOUS_GUIDE_LEN {
-                    let digest = ring::digest::digest(&ring::digest::SHA256, &contents);
-                    if digest.as_ref() == PREVIOUS_GUIDE_SHA256 {
-                        return publish(mem, "timem-codex-guide-v2.md");
-                    }
+                if name == NAME
+                    && LEGACY_GUIDES.iter().any(|(len, expected)| {
+                        contents.len() as u64 == *len
+                            && ring::digest::digest(&ring::digest::SHA256, &contents).as_ref()
+                                == expected.as_slice()
+                    })
+                {
+                    return publish(mem, "timem-codex-guide-v2.md");
                 }
             }
         }

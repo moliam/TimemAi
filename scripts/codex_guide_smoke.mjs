@@ -60,8 +60,6 @@ const prepare = (space, origin = base) => fetch(`${base}/api/codex-guide`, {
 
 try {
   const guideSource = readFileSync(new URL('../resources/capabilities/skills/timem-aboutme/guides/local-proxy-workflow.md', import.meta.url), 'utf8');
-  const installation = readFileSync(new URL('../docs/install-and-configuration.md', import.meta.url), 'utf8');
-  assert(installation.includes(`<!-- BEGIN embedded Codex guide -->\n${guideSource}<!-- END embedded Codex guide -->`), 'installation guide differs from shipped instructions');
   // A share must work before the recipient has a running Host or chooses a MEM.
   const share = JSON.parse(guideSource.match(/```json\s*([\s\S]*?)```/)[1]);
   assert.equal(share.format, 'timem.endpoint');
@@ -122,7 +120,7 @@ try {
   });
   await runHost(privateMem, async () => assert(await checkPrivate(), 'imported key missing after restart'));
   // The direct-save path uses flat records, not share envelopes. On the next
-  // startup both the old entry and the new keyed one must be usable.
+  // startup both the old entry and the new keyed one must be visible in the Host snapshot.
   const direct = join(cwd, 'direct-save');
   mkdirSync(direct, { mode: 0o700 });
   const { name, basic, personal } = JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
@@ -137,9 +135,9 @@ try {
   mkdirSync(mem);
   const path = join(mem, guideName);
   const store = join(mem, endpointName);
-  // For upgrade coverage supply the previous release's extracted guide as argv[3].
-  if (process.argv[3]) {
-    const previous = readFileSync(process.argv[3]);
+  // Exercise each supplied previous guide, including same-length tampering.
+  for (const legacyPath of process.argv.slice(3)) {
+    const previous = readFileSync(legacyPath);
     const alternate = join(mem, 'timem-codex-guide-v2.md');
     writeFileSync(path, previous);
     await runHost(mem, async (_, err) => {
