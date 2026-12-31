@@ -551,16 +551,19 @@ async function saveActionFlow() {
         latin: latin === paint(f,'Agent 123'), han: paint(f,'汉字中文') === paint(alias,'汉字中文') };
       choose('agent','system'); choose('user','kaiti');
       await new Promise(resolve => requestAnimationFrame(resolve));
-      result.switched = !family(agent).includes('Timem Kai') && family(user).startsWith('"Timem Kai"');
+      // User bold defaults on; the optional native face must still fall back to regular Kai.
+      result.switched = !family(agent).includes('Timem Kai') && /^(?:"Timem Kai Bold", )?"Timem Kai", /.test(family(user));
       choose('user','system'); probe.remove(); return result;
     })()`);
     assert(kai.f.startsWith('"Timem Kai"') && kai.independent && kai.latin && kai.switched && (!kai.available || kai.han), `Kai role and glyph selection: ${JSON.stringify(kai)}`);
     console.log('PASS Kai role, Latin and local glyphs', kai);
-    // A CSS weight alone can still paint Regular (or synthetic bold). Compare
-    // actual Han glyphs to independently loaded macOS faces when installed.
-    if (process.platform === 'darwin') {
+    // Verify actual Han faces. Linux UKai has only a Book face, so its
+    // Agent bold must change the pixels without switching to another font.
+    const mac = process.platform === 'darwin';
+    if (mac || process.platform === 'linux') {
+      const localFaces = mac ? ['STKaitiSC-Regular', 'STKaitiSC-Bold'] : ['AR PL UKai CN'];
       const nativeKai = await browser.evaluate(`(async () => {
-        const faces = ['Regular', 'Bold'].map(style => new FontFace('KaiRef' + style, 'local("STKaitiSC-' + style + '")'));
+        const faces = ${JSON.stringify(localFaces)}.map(name => new FontFace('KaiRef', 'local("' + name + '")'));
         try { await Promise.all(faces.map(face => face.load())); } catch { return null; }
         const probe = document.createElement('div');
         probe.id = 'kai-check';
@@ -572,25 +575,38 @@ async function saveActionFlow() {
         await browser.call('DOM.enable');
         await browser.call('CSS.enable');
         const {root} = await browser.call('DOM.getDocument');
-        for (const role of ['agent', 'user']) {
+        for (const role of mac ? ['agent', 'user'] : ['agent']) {
           const selector = role === 'agent' ? '#kai-check p' : '#kai-check .turn-user-entry';
           const {nodeId} = await browser.call('DOM.querySelector', {nodeId:root.nodeId, selector});
           const panel = '[aria-labelledby="appearance-' + role + '-fonts-title"]';
           const original = await browser.evaluate(`document.querySelector('${panel} input[type=checkbox]').checked`);
+          const ink = [];
           for (const bold of [false, true]) {
-            await browser.evaluate(`(async () => {
+            const coverage = await browser.evaluate(`(async () => {
               const box = document.querySelector('${panel} input[type=checkbox]');
               const select = document.querySelector('${panel} select');
               select.value = 'kaiti'; select.dispatchEvent(new Event('change', {bubbles:true}));
               if (box.checked !== ${bold}) box.click();
               await new Promise(resolve => requestAnimationFrame(resolve));
-              document.querySelector('${selector}').offsetHeight;
+              const text = document.querySelector('${selector}');
+              text.offsetHeight;
               await document.fonts.ready;
+              if (${mac}) return null;
+              const style = getComputedStyle(text);
+              const ctx = document.createElement('canvas').getContext('2d');
+              ctx.font = style.fontWeight + ' 32px ' + style.fontFamily;
+              ctx.fillText(text.innerText, 0, 42);
+              return ctx.getImageData(0, 0, 160, 60).data.reduce((sum, v, i) => i % 4 === 3 ? sum + v : sum, 0);
             })()`);
             const {fonts} = await browser.call('CSS.getPlatformFontsForNode', {nodeId});
-            const expected = 'STKaitiSC-' + (bold ? 'Bold' : 'Regular');
+            ink.push(coverage);
+            const expected = mac ? 'STKaitiSC-' + (bold ? 'Bold' : 'Regular') : 'UKaiCN';
             assert(fonts.some(f => f.postScriptName === expected && f.glyphCount === 4),
               role + ' should render ' + expected + ': ' + JSON.stringify(fonts));
+          }
+          if (!mac) {
+            assert(ink[1] > ink[0], 'Agent bold must increase UKaiCN ink: ' + ink);
+            console.log('PASS Linux UKaiCN Agent ink', ink);
           }
           await browser.evaluate(`(() => {
             const box = document.querySelector('${panel} input[type=checkbox]');
@@ -600,8 +616,8 @@ async function saveActionFlow() {
           })()`);
         }
         await browser.evaluate(`document.getElementById('kai-check').remove()`);
-        console.log('PASS macOS Kai actual Regular/Bold glyphs for both roles');
-      } else console.log('SKIP native Kai glyphs: Regular/Bold not accessible');
+        if (mac) console.log('PASS macOS Kai actual Regular/Bold glyphs for both roles');
+      } else console.log('SKIP inaccessible local Kai faces:', localFaces);
     }
     await browser.evaluate(`([...document.querySelectorAll('.segmented-control button')].find(b => b.textContent.trim() === '浅色')).click()`);
     await waitFor(() => browser.evaluate(`document.documentElement.dataset.theme === 'light'`), "light theme applied");

@@ -287,6 +287,7 @@ async function main() {
     const team = `document.querySelector('.session-team-block[data-team-id="team-1"]')`;
     await browser.evaluate(`${team}.querySelector('.session-group-toggle').click()`);
     await waitFor(() => browser.evaluate(`${team}.querySelector('.session-group-toggle').getAttribute('aria-expanded') === 'false'`), "team collapses");
+    await browser.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
     const icon = `${team}.querySelector('.session-group-icon')`;
     for (const theme of ["dark", "light"]) {
       assert(await browser.evaluate(`(() => {
@@ -297,7 +298,8 @@ async function main() {
         // Repainting an inset shadow here used to keep the main thread busy at display rate.
         const frames = animation.effect.getKeyframes();
         if (!frames.every(k => 'opacity' in k && !('boxShadow' in k) && !('backgroundColor' in k))) return false;
-        animation.pause();
+        // Seek synchronously without overriding CSS playback; a scripted pause
+        // can leave a detached pseudo-element animation when motion is reduced.
         animation.currentTime = 0;
         const { backgroundColor, color } = getComputedStyle(logo);
         const tint = getComputedStyle(logo, '::before');

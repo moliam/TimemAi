@@ -14,11 +14,11 @@
     unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
   }
 }
-/* macOS exposes separate faces. Both role weights (550/650) match 700.
-   Keep local Kai fallbacks for systems without the native bold face. */
+/* Keep native bold separate: mapping a regular-only face to 700 prevents
+   synthesis, and a missing 700 source in the regular family can skip Kai. */
 @font-face {
-  font-family: "Timem Kai";
-  src: local("STKaitiSC-Bold"), local("Kaiti SC Bold"), local("AR PL UKai CN"), local("STKaitiSC-Regular"), local("Kaiti SC Regular"), local("Kaiti SC"), local("STKaiti"), local("\6977\4f53-\7b80"), local("\6977\4f53"), local("KaiTi"), local("FZKai-Z03");
+  font-family: "Timem Kai Bold";
+  src: local("STKaitiSC-Bold"), local("Kaiti SC Bold");
   font-weight: 700;
   unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+20000-323AF;
 }
@@ -40,6 +40,8 @@
 :root[data-agent-chinese-font="heiti"] { --agent-chinese-font: "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", "Source Han Sans SC", "Noto Sans CJK SC", sans-serif; }
 :root[data-agent-chinese-font="kaiti"] { --agent-other-font: "Timem Kai", var(--agent-latin-font); --agent-chinese-font: "Kaiti SC", STKaiti, KaiTi, "FZKai-Z03", "Noto Serif CJK SC", serif; }
 :root[data-agent-chinese-font="songti"] { --agent-chinese-font: "Songti SC", STSong, SimSun, "Source Han Serif SC", "Noto Serif CJK SC", serif; }
+:root[data-user-chinese-font="kaiti"][data-user-bold="true"] { --user-other-font: "Timem Kai Bold", "Timem Kai", var(--user-latin-font); }
+:root[data-agent-chinese-font="kaiti"][data-agent-bold="true"] { --agent-other-font: "Timem Kai Bold", "Timem Kai", var(--agent-latin-font); }
 :root[data-user-bold="true"] { --user-font-weight: 550; }
 :root[data-agent-bold="true"] { --agent-font-weight: 650; }
 :root[data-text-size="small"] { --content-size: 12.6px; --content-lh: 19px; --content-lh-user: 20px; --content-lh-md: 21px; }

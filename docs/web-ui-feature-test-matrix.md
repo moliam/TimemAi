@@ -84,7 +84,7 @@ code and tests. If a row cannot be fully automated, record the manual smoke in
 
 ### Appearance: local Kai checks
 
-- `resource-caps-save-acceptance.mjs` exercises the role selectors and bold checkboxes. On macOS with both Kaiti SC faces available, Chrome must report all four Han glyphs in `STKaitiSC-Regular` (normal) and `STKaitiSC-Bold` (user 550, Agent 650). A family name or a synthesized weight alone is not evidence. Without those faces the portable Latin, role isolation and fallback checks still run.
+- `resource-caps-save-acceptance.mjs` exercises the role selectors and bold checkboxes. On macOS with both Kaiti SC faces available, Chrome must report all four Han glyphs in `STKaitiSC-Regular` (normal) and `STKaitiSC-Bold` (user 550, Agent 650). A family name or a synthesized weight alone is not evidence. On Linux with AR PL UKai CN, switching Agent bold must visibly change Han glyphs without switching away from Kai. The portable Latin, role isolation and fallback checks still run when platform-specific faces are absent.
 - For WebKit compare the **rendered DOM** with native regular and bold samples at the same size. Canvas font resolution may differ from DOM text.
 
 - **macOS Safari, Kaiti SC enabled in Font Book, AR PL UKai absent**: Record OS/Safari versions and `CSS.supports('(font: -apple-system-body) or (-webkit-touch-callout: none)')`. Select 楷体 for Agent only, then for user only. Compare “汉字風语中文楷体 Agent 123” against a direct Kaiti SC sample in Web Inspector, also after reload. Actual Han glyphs match Kai; Latin and the other role are unchanged. Check rendered fonts, not only computed family. Report a false feature probe or unresolved alias separately.

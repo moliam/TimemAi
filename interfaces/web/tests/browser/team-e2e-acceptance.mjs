@@ -533,10 +533,26 @@ async function main() {
     await browser.call("Page.reload", { ignoreCache: true });
     await waitFor(() => browser.evaluate(`!!${rowFor("Zoe")}`), "Zoe after reload");
     assert((await untitled()) === 1, `reload must not add a default Session: ${await untitled()}`);
-    // Every team block keeps its heading above its member rows and never
-    // nests another block (a member row belongs to exactly one block).
-    assert(await browser.evaluate(`(() => { const blocks = Array.from(document.querySelectorAll('.session-team-block')); return blocks.every((b) => { const heading = b.querySelector(':scope > .session-group-heading'); const rows = Array.from(b.querySelectorAll(':scope > .session-group-list > [data-session-id]') ?? []); return !!heading && !b.querySelector('.session-team-block') && rows.every((row) => !row.closest('.session-team-block:not([data-team-id="' + b.dataset.teamId + '"])')); }); })()`), "block structure: heading, own rows, no nesting");
-    assert(await browser.evaluate(`Array.from(document.querySelectorAll('.session-list [data-session-id]')).every((row) => row.closest('.session-team-block') === row.closest('.session-team-block') && (row.closest('.session-team-block') ? row.closest('.session-team-block').querySelectorAll('[data-session-id]').length >= 1 : true))`), "every row is in at most one block");
+    // Compare rendered membership with the Host, including folded previews.
+    const groups = client.inbox.findLast(e => e.type === 'session_groups_updated').groups;
+    const owners = new Map(groups.flatMap(g => g.members.map(m => [m.session_id, g.id])));
+    const rendered = await browser.evaluate(`(() => {
+      const blocks = [...document.querySelectorAll('.session-list .session-team-block')];
+      return {
+        teams: blocks.map(b => ({ id: b.dataset.teamId, heading: !!b.querySelector('.session-group-heading'), nested: !!b.querySelector('.session-team-block') })),
+        rows: [...document.querySelectorAll('.session-list [data-session-id]')].map(row => ({
+          id: row.dataset.sessionId, team: row.closest('.session-team-block')?.dataset.teamId ?? null,
+        })),
+      };
+    })()`);
+    for (const id of [teamId, secondId]) {
+      assert(rendered.teams.some(t => t.id === id && t.heading && !t.nested), `missing or nested team ${id}`);
+      assert(rendered.rows.some(row => row.team === id), `no rendered members for ${id}`);
+    }
+    assert(new Set(rendered.rows.map(row => row.id)).size === rendered.rows.length, 'each Agent appears only once');
+    for (const row of rendered.rows) {
+      assert(row.team === (owners.get(row.id) ?? null), `wrong team for ${row.id}`);
+    }
     // Real Chrome + embedded WebUI + real Host. Only model and lark-cli are mocked.
     const zoe = await browser.evaluate(`(${rowFor("Zoe")}).dataset.sessionId`);
     await browser.evaluate(`(${rowFor("管理员-1")}).querySelector('.session').click()`);

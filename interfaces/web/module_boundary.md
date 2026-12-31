@@ -6,7 +6,7 @@ one presentation implementation of the same UI-neutral Core Turn semantics used
 by Shell, iOS, desktop, and future clients; browser framework choices must not
 become Agent lifecycle rules.
 
-Chat typography: when Kai is selected, a local-only CJK-range face precedes the role’s Latin stack so platform fallback cannot claim Han first. Map regular and bold to their distinct local Kaiti SC faces when available. Keep the ordinary family stack for missing faces, other scripts and the other role. No font download or availability inference from `document.fonts.check`.
+Chat typography: when Kai is selected, a local-only CJK-range face precedes the role’s Latin stack so platform fallback cannot claim Han first. When the role’s bold option is on, try the native Kaiti SC Bold family before regular Kai. Never register a regular-only face as 700: Linux UKai needs browser synthesis for Agent bold. Keep the ordinary family stack for missing faces, other scripts and the other role. No font download or availability inference from `document.fonts.check`.
 
 Before changing this module, read `docs/turn-state-projection-architecture.md` for the shared Core, Bridge, Interface, and lifecycle boundary.
 
