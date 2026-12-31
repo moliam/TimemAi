@@ -427,6 +427,12 @@ endpoint edit cannot be overwritten by an older probe result. The per-endpoint
 which only records explicit opt-outs: absent = on) is projected onto the live config as
 `InteractionConfig.reasoning_auto_adjust` next to the session reasoning override,
 and is sent as `session_endpoint_reasoning_auto_adjust_update`. Only explicit selections use `update_session_endpoint_reasoning_effort`.
+The Host resolves compatible endpoint-specific pins before the legacy Agent
+preference, then the shared endpoint policy. Empty effort clears the pin.
+Input limits must fit the selected catalog model and output reservation;
+incompatible saved preferences are retained but skipped. A preference edit
+refreshes the route batch without changing the active member or the durable
+first choice. A worker lifecycle sample cannot replace a bound input limit.
 Each active-endpoint selection advances the runtime-only selection revision,
 even if the default is unchanged. Core projects temporary `reason_effort`
 changes on the active Turn, not into stored preferences or a second Host cache.

@@ -1,6 +1,6 @@
 // With Node >= 22, run from an empty scratch directory, outside the repo:
 // node /path/to/model_route_retry_loopback.mjs /path/to/copied/timem 19064 backoff
-// Cases: backoff, exhausted, inflight, healthy, rejected, unchanged, stop, tools,
+// Cases: defaults, backoff, exhausted, inflight, healthy, rejected, unchanged, stop, tools,
 // projection-team, projection-retry, projection-non429, projection-stop.
 // projection-team optionally accepts the absolute path to a Node Chrome observer as
 // argv[5]. IPC in: {url, teamId, targetId}; out: {phase} in order ready,
@@ -116,8 +116,8 @@ try {
     }
     return (pred,limit)=>find(start,pred,limit);
   }
-  async function save(id){
-    await command('model_endpoint_upsert',{endpoint:{id,name:`Fixture ${id}`,model:`fixture-${id}`,api_protocol:'openai-compatible',response_protocol:'json',base_url:`${base}/${id}/v1`,max_llm_input_tokens:32000,max_llm_output_tokens:1024,api_key:'fixture-key',function_calling:false,native_compaction:false}});
+  async function save(id, policy = {}){
+    await command('model_endpoint_upsert',{endpoint:{id,name:`Fixture ${id}`,model:`fixture-${id}`,api_protocol:'openai-compatible',response_protocol:'json',base_url:`${base}/${id}/v1`,max_llm_input_tokens:32000,max_llm_output_tokens:1024,api_key:'fixture-key',function_calling:false,native_compaction:false,...policy}});
   }
   async function runProjectionCase(id) {
     const caseInboxStart = inbox.length;
@@ -255,7 +255,57 @@ try {
       id = (await created(e => e.type === 'session_created')).session.session_id;
     }
     await runProjectionCase(id);
-  } else await runAdoptionCase();
+  } else if (mode === 'defaults') await runDefaultsCase();
+  else await runAdoptionCase();
+
+  async function runDefaultsCase() {
+    const shared = (id, reasoning_effort) => save(id, {
+      reasoning_effort, requirements:{version:1, allowed_reasoning:['low','medium','high','xhigh']},
+    });
+    await shared('A', 'medium');
+    await shared('B', 'medium');
+    const create = async name => {
+      const scan = await command('session_create', {display_name:name, model_endpoint_id:'A'});
+      return (await scan(e => e.type === 'session_created')).session.session_id;
+    };
+    const id = await create('Pinned');
+    const sibling = await create('Following');
+    const profile = async session => (await snapshot()).sessions.find(s => s.session_id === session).runtime_profile;
+    const pick = reasoning_effort => command('session_endpoint_reasoning_effort_update', {
+      session_id:id, endpoint_id:'A', reasoning_effort,
+    });
+    await command('model_endpoint_chain_apply', {session_id:id, endpoint_ids:['A','B']});
+    await pick('xhigh');
+    await shared('A', 'high');
+    assert.equal((await profile(id)).reasoning_effort, 'xhigh');
+    assert.equal((await profile(sibling)).reasoning_effort, 'high');
+    const releaseA = holdAttempt(1, 429);
+    const releaseB = holdAttempt('B', 200);
+    const active = await command('turn_submit', {session_id:id,text:'Complete the synthetic fixture.'});
+    await waitFor(() => order.length === 1, () => 'missing initial request');
+    assert.equal(JSON.parse(payloads[0]).reasoning_effort, 'xhigh');
+    await pick('');
+    const cleared = await profile(id);
+    assert.equal(cleared.endpoint_reasoning_efforts?.A, undefined);
+    assert.equal(cleared.reasoning_effort, 'high');
+    await shared('B', 'low');
+    assert.deepEqual(order, ['A'], 'editing defaults must not interrupt a live request');
+    releaseA();
+    await waitFor(() => order.includes('B'), () => `missing standby: ${order}`, 45_000);
+    assert.deepEqual(order, ['A','A','A','B']);
+    assert.deepEqual(payloads.map(raw => JSON.parse(raw).reasoning_effort), ['xhigh','high','high','low']);
+    await active(e => e.type === 'session_runtime_updated' && e.session_id === id && e.runtime_profile.active_model_endpoint_id === 'B');
+    await pick('medium');
+    const live = await profile(id);
+    assert.deepEqual(live.model_endpoint_ids, ['A','B']);
+    assert.equal(live.active_model_endpoint_id, 'B');
+    assert.equal(live.reasoning_effort, 'low');
+    assert.equal(live.endpoint_reasoning_efforts.A, 'medium');
+    releaseB();
+    assert.equal((await active(e => e.type === 'turn_finished' && e.session_id === id)).outcome.text, 'fixture success');
+    assert.equal(inbox.filter(e => e.type === 'turn_started' && e.session_id === id).length, 1);
+    console.log('PASS defaults: isolated pins, inherit on clear, real retry A xhigh→high→high, standby B low, reconnect and edit');
+  }
 
   async function runAdoptionCase() {
   if(mode==='tools') await writeFile(join(space,'fixture-result.txt'),toolMarker);

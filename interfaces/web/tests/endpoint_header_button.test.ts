@@ -67,6 +67,30 @@ describe("header endpoint selector", () => {
     expect(source).toContain('aria-busy={compressing}');
   });
 
+  it("edits the saved endpoint preference in both pickers, separately from the live pill", () => {
+    expect(source.match(/<ReasoningPicker\s/g)).toHaveLength(2);
+    expect(source).toContain('choice={reasoningChoice}');
+    expect(source).toContain('choice={endpointReasoningChoice(session?.runtime_profile, endpoint, catalog)}');
+    expect(source).toContain('const reasoningValue = sharedReasoningLevel(endpoint, catalog)');
+    const picker = source.slice(source.indexOf("function ReasoningPicker("), source.indexOf("function HeaderModelControl("));
+    expect(picker).toContain('<option value="">{follow}</option>');
+    expect(picker).toContain('<option disabled value={value}>');
+    expect(picker).toContain('onChange={(event) => onChange(event.target.value)}');
+    expect(picker).not.toContain("selectedReasoning");
+    for (const strings of [enCatalog, zhCatalog]) {
+      expect(strings.modelService.effortPin).not.toBe(strings.modelService.effortFollow);
+      expect(strings.modelService.effortCurrent).toContain("{level}");
+      expect(strings.modelService.effortAgent).toContain("Agent");
+    }
+  });
+
+  it("resets input drafts when the active Agent or endpoint changes and skips unchanged blur", () => {
+    expect(source).toContain('const draftOwner = `${session?.session_id}:${endpoint?.id}:');
+    expect(source).toContain('if (!open || switched)');
+    expect(source).toContain('endpointInputChange(input.value, inputWindow)');
+    expect(source).toContain('if (change !== undefined) onMaxInputCommit(endpoint.id, change)');
+  });
+
   it("guards context apply against duplicate in-flight submissions", () => {
     expect(source).toContain("appliedContextValueRef");
     expect(source).toContain("draftValue !== appliedContextValueRef.current");

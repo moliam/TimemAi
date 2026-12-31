@@ -9930,13 +9930,44 @@ struct RouteSwapUi {
     on_applied: Option<(ModelServiceConfig, Vec<ModelServiceConfig>)>,
     on_preview: Option<(usize, ModelServiceConfig)>,
     retries: usize,
+    retry_numbers: Vec<u32>,
+    switched: Vec<(String, u64)>,
+    waiting: Vec<(String, u64, bool)>,
     previews: usize,
     cancel_before_dispatch: bool,
 }
 
 impl TurnUi for RouteSwapUi {
-    fn on_model_retry(&mut self, _: u32, _: u32, _: Duration, _: &str) {
+    fn on_core_topic_events(&mut self, events: &[CoreTopicEvent]) {
+        for event in events {
+            if event.topic.name == crate::CORE_TOPIC_MODEL_ENDPOINT_FAILOVER
+                && event.payload["phase"] == "switched"
+            {
+                self.switched.push((
+                    event.payload["endpoint_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                    event.payload["model_route_revision"].as_u64().unwrap(),
+                ));
+            }
+        }
+    }
+
+    fn on_turn_projection(&mut self, projection: &TurnProjection) {
+        if let TurnProjection::Active(active) = projection {
+            if let (TurnActivity::WaitingModel { rate_limited, .. }, Some(live)) =
+                (&active.activity, &active.reasoning)
+            {
+                self.waiting
+                    .push((live.effort.clone(), live.selection_revision, *rate_limited));
+            }
+        }
+    }
+
+    fn on_model_retry(&mut self, attempt: u32, _: u32, _: Duration, _: &str) {
         self.retries += 1;
+        self.retry_numbers.push(attempt);
         if let Some(route) = self.on_retry.take() {
             *self.pending.borrow_mut() = Some(route);
         }
@@ -10248,6 +10279,324 @@ fn run_retry_routes(
     assert_eq!(outcome.text, "ok");
     let _ = fs::remove_dir_all(dir);
     model.sent
+}
+
+fn retry_reasoning_endpoint(
+    id: &str,
+    revision: u64,
+    effort: &str,
+    auto: bool,
+) -> ModelServiceConfig {
+    let mut config = retry_endpoint(id, false);
+    config.api_protocol = crate::ApiProtocol::OpenAiResponses;
+    config.interaction.tool_call_mode = crate::ToolCallMode::Native;
+    config.interaction.model_route_revision = revision;
+    config.interaction.reasoning_auto_adjust = auto;
+    config.openai_compatible.requirements.version = 1;
+    config.openai_compatible.requirements.allowed_reasoning =
+        Some(vec!["low".into(), "medium".into(), "high".into()]);
+    config.openai_compatible.requirements.adaptive_reasoning = Some(false);
+    config.openai_compatible.reasoning_effort = Some(effort.into());
+    config
+}
+
+// Record at ModelClient dispatch, not the preview hook: ordinary unchanged
+// retries intentionally reuse an assembled request without another preview.
+struct RetryWireModel {
+    pending: std::rc::Rc<PendingRouteCell>,
+    edit: Option<(usize, ModelServiceConfig, Vec<ModelServiceConfig>)>,
+    errors: VecDeque<&'static str>,
+    sent: Vec<(String, u64, String, bool)>,
+}
+
+impl ModelClient for RetryWireModel {
+    fn call_model(
+        &mut self,
+        _: &ModelServiceConfig,
+        _: &str,
+        _: &Path,
+        _: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        panic!("expected a formal interaction")
+    }
+
+    fn call_model_interaction(
+        &mut self,
+        config: &ModelServiceConfig,
+        request: &ModelInteractionRequest,
+        audit: &Path,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<LlmResponse, String> {
+        let body = crate::prepare_model_interaction_http_request(config, request)
+            .model_request
+            .body;
+        self.sent.push((
+            config.interaction.model_endpoint_id.clone().unwrap(),
+            config.interaction.model_route_revision,
+            body["reasoning"]["effort"].as_str().unwrap().into(),
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "reason_effort"),
+        ));
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|(index, ..)| *index == self.sent.len())
+        {
+            let (_, primary, chain) = self.edit.take().unwrap();
+            *self.pending.borrow_mut() = Some((primary, chain));
+        }
+        if let Some(error) = self.errors.pop_front() {
+            return Err(error.into());
+        }
+        NativeFinishModel.call_model(config, &request.rendered_prompt, audit, cancelled)
+    }
+}
+
+fn run_retry_wire(
+    ui: &mut RouteSwapUi,
+    mut chain: Vec<ModelServiceConfig>,
+    edit: Option<(usize, ModelServiceConfig, Vec<ModelServiceConfig>)>,
+    errors: impl IntoIterator<Item = &'static str>,
+) -> RetryWireModel {
+    let dir = tmp_dir("retry_wire");
+    let mut core = test_core("STATIC", test_profile(), &dir);
+    let mut model = RetryWireModel {
+        pending: ui.pending.clone(),
+        edit,
+        errors: errors.into_iter().collect(),
+        sent: Vec::new(),
+    };
+    let outcome = run_session_turn_with_model_client_and_failover(
+        &mut core,
+        &mut retry_reasoning_endpoint("A", 1, "medium", true),
+        &mut chain,
+        TurnInput {
+            input: "finish",
+            session: "retry_wire",
+            audit_file: &dir.join("audit.json"),
+            runtime: "test",
+            run_bash_target: "test_machine",
+            additional_context: None,
+            images: &[],
+        },
+        ui,
+        None,
+        &mut model,
+    );
+    assert_eq!(outcome.text, "Native summary delivered early.");
+    let _ = fs::remove_dir_all(dir);
+    model
+}
+
+#[test]
+fn retry_refresh_uses_edited_standby_even_on_final_strike() {
+    let quota = "model_http_429: rate limited";
+    for edit_at in [1, 3] {
+        let mut ui = RouteSwapUi::default();
+        let model = run_retry_wire(
+            &mut ui,
+            vec![retry_reasoning_endpoint("B", 1, "high", true)],
+            Some((
+                edit_at,
+                retry_reasoning_endpoint("A", 2, "medium", true),
+                vec![retry_reasoning_endpoint("B", 2, "low", false)],
+            )),
+            [quota; 3],
+        );
+        assert_eq!(ui.retry_numbers, [1, 2]);
+        assert_eq!(ui.previews, 2, "unchanged A should not be reassembled");
+        assert_eq!(ui.switched, [("B".into(), 2)]);
+        assert_eq!(model.sent.len(), 4);
+        for (index, (id, generation, effort, tool)) in model.sent[..3].iter().enumerate() {
+            assert_eq!((id.as_str(), effort.as_str(), *tool), ("A", "medium", true));
+            assert_eq!(*generation, if index < edit_at { 1 } else { 2 });
+        }
+        assert_eq!(model.sent[3], ("B".into(), 2, "low".into(), false));
+    }
+}
+
+#[test]
+fn retry_refresh_rebuilds_same_endpoint_without_clearing_quota_or_strikes() {
+    let quota = "model_http_429: rate limited";
+    let mut next = retry_reasoning_endpoint("A", 2, "high", false);
+    next.interaction.reasoning_selection_revision = 7;
+    let mut ui = RouteSwapUi {
+        on_retry: Some((next, vec![retry_reasoning_endpoint("B", 2, "low", true)])),
+        ..Default::default()
+    };
+    let model = run_retry_wire(
+        &mut ui,
+        vec![retry_reasoning_endpoint("B", 1, "low", true)],
+        None,
+        [quota; 3],
+    );
+    assert_eq!(ui.retry_numbers, [1, 2]);
+    assert_eq!(ui.switched, [("B".into(), 2)]);
+    assert!(ui.waiting.contains(&("high".into(), 7, true)));
+    assert!(!ui.waiting.contains(&("high".into(), 7, false)));
+    assert_eq!(
+        model.sent,
+        [
+            ("A".into(), 1, "medium".into(), true),
+            ("A".into(), 2, "high".into(), false),
+            ("A".into(), 2, "high".into(), false),
+            ("B".into(), 2, "low".into(), true),
+        ]
+    );
+}
+
+#[test]
+fn retry_refresh_single_endpoint_uses_remaining_budget_not_another_hundred() {
+    let mut ui = RouteSwapUi::default();
+    let budget = model_system_retry_policy().max_attempts;
+    let model = run_retry_wire(
+        &mut ui,
+        vec![],
+        Some((2, retry_reasoning_endpoint("A", 2, "low", false), vec![])),
+        std::iter::repeat_n("model_network_error: reset", budget as usize),
+    );
+    assert_eq!(ui.retry_numbers, (1..=budget).collect::<Vec<_>>());
+    assert_eq!(model.sent.len(), budget as usize + 1);
+    assert_eq!(model.sent[2], ("A".into(), 2, "low".into(), false));
+    assert!(ui.switched.is_empty());
+}
+
+#[test]
+fn retry_refresh_does_not_walk_a_transient_head_twice() {
+    let transient = "model_http_503: unavailable";
+    let mut ui = RouteSwapUi::default();
+    let route = |id, rev| retry_reasoning_endpoint(id, rev, "medium", true);
+    // First failure skips A immediately. Editing B must not replay A on
+    // B's tenth strike, even when the saved chain still lists A before C.
+    for edit_at in [2, 11] {
+        let model = run_retry_wire(
+            &mut ui,
+            vec![route("B", 1), route("C", 1)],
+            Some((
+                edit_at,
+                retry_reasoning_endpoint("B", 2, "high", false),
+                vec![route("A", 2), route("C", 2)],
+            )),
+            std::iter::once("missing_api_key").chain([transient; 10]),
+        );
+        assert_eq!(model.sent.len(), 12);
+        assert!(model.sent[1..11].iter().all(|call| call.0 == "B"));
+        assert_eq!(model.sent[11], ("C".into(), 2, "medium".into(), true));
+        assert_eq!(ui.retry_numbers, (1..10).collect::<Vec<_>>());
+        ui = RouteSwapUi::default();
+    }
+}
+
+#[test]
+fn retry_refresh_unavailable_tail_honors_new_standby_or_explicit_pick() {
+    for explicit in [false, true] {
+        let mut ui = RouteSwapUi::default();
+        let mut c = retry_reasoning_endpoint("C", 2, "high", false);
+        let pick = crate::PreferredEndpointAttempt::default();
+        let edit = if explicit {
+            c.interaction.preferred_attempt = Some(pick.clone());
+            (2, c, vec![])
+        } else {
+            // B was the last remaining endpoint. The updated preference list
+            // still includes A, but it was already tried before B.
+            (
+                2,
+                retry_reasoning_endpoint("B", 2, "medium", true),
+                vec![retry_reasoning_endpoint("A", 2, "medium", true), c],
+            )
+        };
+        let model = run_retry_wire(
+            &mut ui,
+            vec![retry_reasoning_endpoint("B", 1, "medium", true)],
+            Some(edit),
+            ["missing_api_key"; 2],
+        );
+        assert_eq!(
+            model.sent,
+            [
+                ("A".into(), 1, "medium".into(), true),
+                ("B".into(), 1, "medium".into(), true),
+                ("C".into(), 2, "high".into(), false),
+            ]
+        );
+        assert_eq!(ui.switched, [("B".into(), 1), ("C".into(), 2)]);
+        assert!(ui.retry_numbers.is_empty());
+        assert_eq!(pick.is_pending(), !explicit);
+    }
+}
+
+#[test]
+fn retry_refresh_removed_or_cooling_standby_keeps_single_route_budget() {
+    for (edit_at, had_standby) in [(1, false), (3, true)] {
+        let mut cooled = retry_reasoning_endpoint("D", 2, "low", false);
+        cooled.interaction.rate_limit_cooldown = true;
+        let mut ui = RouteSwapUi::default();
+        let model = run_retry_wire(
+            &mut ui,
+            if had_standby {
+                vec![retry_reasoning_endpoint("B", 1, "high", true)]
+            } else {
+                vec![]
+            },
+            Some((
+                edit_at,
+                retry_reasoning_endpoint("A", 2, "high", false),
+                vec![cooled],
+            )),
+            ["model_http_429: rate limited"; 4],
+        );
+        assert_eq!(ui.retry_numbers, [1, 2, 3, 4]);
+        assert_eq!(model.sent[4], ("A".into(), 2, "high".into(), false));
+        assert!(ui.switched.is_empty());
+    }
+}
+
+#[test]
+fn retry_refresh_bounds_batches_separately_and_scopes_protocol_rejections() {
+    let mut routes = RoundRetryRoutes::default();
+    let mut ui = RouteSwapUi::default();
+    let mut active = retry_reasoning_endpoint("A", 1, "medium", true);
+    let mut chain = vec![];
+    let mut retry = RetryProgress {
+        attempt: 9,
+        parallel_tool_control_omitted: true,
+        reasoning_input_rejected: true,
+        ..Default::default()
+    };
+    for index in 0..=RoundRetryRoutes::LIMIT {
+        let mut next = active.clone();
+        next.interaction.model_route_revision += 1;
+        match index {
+            0 => next.interaction.reasoning_selection_revision += 1,
+            1 => next.model = "changed-model".into(),
+            _ => {}
+        }
+        *ui.pending.borrow_mut() = Some((next, vec![]));
+        let rebuilt = routes.refresh_current(&mut ui, &mut active, &mut chain, "test", &mut retry);
+        assert_eq!(rebuilt, index < 2);
+        assert_eq!(retry.attempt, 9);
+        assert_eq!(retry.parallel_tool_control_omitted, index == 0);
+        assert_eq!(retry.reasoning_input_rejected, index == 0);
+        assert_eq!(
+            ui.pending.borrow().is_some(),
+            index == RoundRetryRoutes::LIMIT
+        );
+    }
+    assert_eq!(routes.changes, 0);
+    let selected = retry_endpoint("C", true);
+    *ui.pending.borrow_mut() = Some((selected.clone(), vec![]));
+    assert!(routes.adopt(
+        &mut ui,
+        &mut active,
+        &mut chain,
+        RetryRouteTrigger::BeforeDispatch,
+        "test"
+    ));
+    assert_eq!(active, selected);
+    assert!(active.interaction.has_pending_preference());
 }
 
 #[test]

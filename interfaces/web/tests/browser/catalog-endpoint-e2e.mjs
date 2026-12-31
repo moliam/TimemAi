@@ -499,8 +499,11 @@ await evaluate(`document.querySelector('.endpoint-token-budget').focus()`);
 await call('Input.dispatchKeyEvent', {type:'keyDown',key:'ArrowUp',code:'ArrowUp',windowsVirtualKeyCode:38});
 await call('Input.dispatchKeyEvent', {type:'keyUp',key:'ArrowUp',code:'ArrowUp',windowsVirtualKeyCode:38});
 assert(await evaluate(`document.querySelector('.endpoint-token-budget').value === '200000'`), 'arrow does not step by one');
-await call('Input.dispatchKeyEvent', {type:'keyDown',key:'a',code:'KeyA',modifiers:2,windowsVirtualKeyCode:65});
-await call('Input.dispatchKeyEvent', {type:'keyUp',key:'a',code:'KeyA',modifiers:2,windowsVirtualKeyCode:65});
+// macOS binds Select All to Command, not Control. CDP does not infer the
+// platform editing command from modifiers on every headless Chrome build.
+const selectAll = {key:'a',code:'KeyA',modifiers:process.platform === 'darwin' ? 4 : 2,windowsVirtualKeyCode:65};
+await call('Input.dispatchKeyEvent', {...selectAll,type:'keyDown',commands:['selectAll']});
+await call('Input.dispatchKeyEvent', {...selectAll,type:'keyUp'});
 await call('Input.insertText', {text:'250000'});
 assert(await evaluate(`document.querySelector('.endpoint-token-budget').value === '250000'`), 'budget directly editable');
 await setField('.endpoint-editor input.endpoint-token-budget:not(.endpoint-context-window *)','0');

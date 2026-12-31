@@ -143,7 +143,7 @@ impl Request {
 pub enum EndpointReasoning {
     /// Keep whatever override the target endpoint already carries.
     Keep,
-    /// Clear the target's override so it follows the shared default.
+    /// Clear only the target endpoint override, inheriting the Agent default first.
     Clear,
     /// Pin this level.
     Level(String),
@@ -156,8 +156,8 @@ pub enum Change {
     Input(Option<u32>),
     Rounds(String),
     /// Switch this Agent to another saved endpoint. The reasoning intent is
-    /// three-state: keep the target's existing override, clear it (follow the
-    /// shared default), or pin a level. `target_revision` and
+    /// three-state: keep the target's existing override, clear it (inherit),
+    /// or pin a level. `target_revision` and
     /// `target_override` bind the confirmation to the definition and the
     /// override state the user saw; the Host re-validates both. The route and
     /// the override are applied and persisted from one candidate; a failure
@@ -578,14 +578,6 @@ impl Scope {
                     .as_str()
                     .ok_or("endpoint_revision_unavailable")?
                     .to_string();
-                let shared = target["reasoning_shared_default"]
-                    .as_str()
-                    .unwrap_or("模型默认");
-                let effective_after = match &intent {
-                    EndpointReasoning::Keep => target_override.as_deref().unwrap_or(shared),
-                    EndpointReasoning::Clear => shared,
-                    EndpointReasoning::Level(level) => level.as_str(),
-                };
                 let current_chain = expected["model_endpoint_ids"]
                     .as_array()
                     .map(|a| {
@@ -600,6 +592,30 @@ impl Scope {
                 // user's rule is that those two act directly, without waking
                 // or contacting anyone.
                 if relation == AgentRelation::ApprovalRequired {
+                    // Use the target Agent's reviewed global preference, never
+                    // the effective level of its previously active endpoint.
+                    // Keep the raw pin intact for the Host's stale-state check.
+                    let compatible = |saved: &Value| {
+                        let level = match saved.as_str()? {
+                            "disabled" => "none",
+                            level => level,
+                        };
+                        target["allowed_reasoning"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find(|allowed| *allowed == level)
+                    };
+                    let inherited = compatible(&expected["reasoning_effort_override"])
+                        .or_else(|| target["reasoning_shared_default"].as_str())
+                        .unwrap_or("未指定");
+                    let effective_after = match &intent {
+                        EndpointReasoning::Keep => {
+                            compatible(&target["reasoning_override"]).unwrap_or(inherited)
+                        }
+                        EndpointReasoning::Clear => inherited,
+                        EndpointReasoning::Level(level) => level.as_str(),
+                    };
                     let message = format!(
                         "切换另一 Agent 的接入点（不改共享接入点定义）\n执行者：{}\n目标 Agent：{}\n目标当前：{} · {}（链：{}）\n目标接入点：{} · {}（revision {}，目标当前覆盖：{}）\n推理档：{}\n单点取代目标当前链；从目标的下一次模型请求生效，已发出的请求不变。不通知、不唤醒目标。",
                         actor_mailbox.as_deref().ok_or("agent_relation_unavailable")?,
@@ -620,7 +636,7 @@ impl Scope {
                                 format!("保留目标已有覆盖 → {effective_after}")
                             }
                             EndpointReasoning::Clear => {
-                                format!("清除覆盖，跟随共享默认 → {effective_after}")
+                                format!("清除此接入点的覆盖，继承默认 → {effective_after}")
                             }
                             EndpointReasoning::Level(level) => {
                                 format!("设为 {level} → {effective_after}")

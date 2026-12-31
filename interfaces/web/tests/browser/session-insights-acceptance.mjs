@@ -143,7 +143,7 @@ const makeSnapshot = (session, resourceCaps = fullResourceCaps, reload = false) 
         transport: { type: "stdio", command: "fixture", args: [], env: {} } },
       state: id === "active" ? "connected" : "disabled", tools: [],
     })),
-    model_endpoints: [headerEndpoint],
+    model_endpoints: [{ ...headerEndpoint, reasoning_effort: "high" }],
   },
   sessions: [session], role_library: { roles: [], groups: [] }, session_groups: [],
 });
@@ -210,16 +210,19 @@ function withReasoningEffort(session, effort) {
   const effective = (active ? profile.endpoint_reasoning_efforts?.[active] : undefined) ?? effort;
   return { ...session, runtime_profile: { ...profile, reasoning_effort: effective } };
 }
-function withEndpointReasoningEffort(session, endpointId, effort) {
+function withEndpointReasoningEffort(session, endpointId, effort, sharedDefault) {
   const profile = session.runtime_profile ?? {};
-  const overrides = { ...(profile.endpoint_reasoning_efforts ?? {}), [endpointId]: effort };
+  const overrides = { ...(profile.endpoint_reasoning_efforts ?? {}) };
+  if (effort === "") delete overrides[endpointId];
+  else overrides[endpointId] = effort;
   return {
     ...session,
     runtime_profile: {
       ...profile,
       endpoint_reasoning_efforts: overrides,
       reasoning_selection_revision: (profile.reasoning_selection_revision ?? 0) + 1,
-      reasoning_effort: activeReasoningEndpoint(profile) === endpointId ? effort : profile.reasoning_effort,
+      reasoning_effort: activeReasoningEndpoint(profile) === endpointId
+        ? (overrides[endpointId] ?? sharedDefault) : profile.reasoning_effort,
     },
   };
 }
@@ -251,6 +254,8 @@ function withChain(session, ids) {
 
 async function startHost(session, reload = false) {
   let authoritative = session;
+  // Keep the custom endpoint list across command echoes, including delayed chain commits.
+  let models;
   let authoritativeCaps = fullResourceCaps;
   let enabledSkills = 1;
   let inactiveSkills = [];
@@ -320,7 +325,8 @@ async function startHost(session, reload = false) {
         authoritative = withReasoningEffort(authoritative, command.reasoning_effort);
         broadcastHello();
       } else if (command.type === "session_endpoint_reasoning_effort_update") {
-        authoritative = withEndpointReasoningEffort(authoritative, command.endpoint_id, command.reasoning_effort);
+        const endpoint = models?.model_endpoints.find(row => row.id === command.endpoint_id);
+        authoritative = withEndpointReasoningEffort(authoritative, command.endpoint_id, command.reasoning_effort, endpoint?.reasoning_effort);
         broadcastHello();
       } else if (command.type === "session_runtime_update" && command.key === "TIMEM_MAX_LLM_INPUT") {
         authoritative = withSessionMaxInput(authoritative, Number(command.value));
@@ -372,26 +378,22 @@ async function startHost(session, reload = false) {
     peers.add(peer);
     socket.on("error", () => peers.delete(peer));
     socket.on("close", () => peers.delete(peer));
-    peer.send({
-      type: "hello", snapshot: makeSnapshot(authoritative, authoritativeCaps, reload),
-      event_cursor: eventSeq, event_replay_floor: 0,
-    });
+    peer.send(hello());
   });
-  const broadcastHello = (models) => {
+  const hello = () => {
     const snapshot = makeSnapshot(authoritative, authoritativeCaps, reload);
-    for (const peer of peers) {
-      peer.send({
-        type: "hello",
-        snapshot: models ? { ...snapshot, server: { ...snapshot.server, ...models } } : snapshot,
-        event_cursor: eventSeq, event_replay_floor: 0,
-      });
-    }
+    Object.assign(snapshot.server, models);
+    return { type: "hello", snapshot, event_cursor: eventSeq, event_replay_floor: 0 };
+  };
+  const broadcastHello = () => {
+    const event = hello();
+    for (const peer of peers) peer.send(event);
   };
   await new Promise((settle) => server.listen(0, "127.0.0.1", settle));
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     commands,
-    setSession(next, models) { authoritative = next; broadcastHello(models); },
+    setSession(next, nextModels) { authoritative = next; models = nextModels; broadcastHello(); },
     emit(event) {
       eventSeq++;
       for (const peer of peers) peer.send({ type: "semantic_event", event_seq: eventSeq,
@@ -573,6 +575,210 @@ async function checkReasoningFailover(host, browser) {
   await expectChip(backup, "xhigh", true, "current adjusted request restores the marker");
   project(8, { state: "finished", token, outcome: { kind: "completed" } });
   await expectChip(backup, "high", false, "finished Turn restores the backup catalog default");
+}
+
+async function checkEndpointPreferences(host, browser) {
+  const endpoint = (id, reasoning_effort, allowed_reasoning) => ({
+    ...headerEndpoint, id, name: `Route ${id}`, model: `model-${id}`, reasoning_effort,
+    requirements: { ...headerEndpoint.requirements, allowed_reasoning },
+  });
+  const a = endpoint("a", "low", ["low", "medium", "high", "xhigh"]);
+  const b = endpoint("b", "medium", ["low", "medium", "high"]);
+  const c = endpoint("c", "max", ["none", "low", "high", "max"]);
+  const models = { model_endpoints: [a, b, c] };
+  const session = makeSession();
+  const route = (active, level, overrides = { a: "xhigh" }) => ({
+    ...session.runtime_profile, model_endpoint_ids: [a.id, b.id, c.id], model_endpoint_id: a.id,
+    active_model_endpoint_id: active.id, model: active.model, reasoning_effort: level,
+    reasoning_selection_revision: 10, endpoint_reasoning_efforts: overrides,
+  });
+  const clickOn = async selector => {
+    const point = await center(browser, selector);
+    assert(point, `missing ${selector}`);
+    await click(browser, point);
+  };
+  const header = ".header-model-popover-select";
+  const row = ep => `.endpoint-chain-row[data-endpoint-id="${ep.id}"]`;
+  const picker = ep => `${row(ep)} .endpoint-chain-effort`;
+  const openHeader = async () => {
+    await clickOn(".header-model-control");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('${header}')`), "open reasoning preferences");
+  };
+  const openChain = async () => {
+    await clickOn("#header-model-popover .header-model-popover-action");
+    await waitFor(() => browser.evaluate(`!!document.querySelector('.endpoint-menu')`), "open endpoint chain");
+  };
+  const closeChain = async () => {
+    await clickOn(".endpoint-menu-close");
+    await waitFor(() => browser.evaluate(`!document.querySelector('.endpoint-menu')`), "close endpoint chain");
+  };
+  const chip = (ep, value, transient = false) => waitFor(() => browser.evaluate(`(() => {
+    const level = document.querySelector('.header-model-control-reasoning');
+    return document.querySelector('.header-model-control-name')?.textContent === '${ep.model}' &&
+      level?.textContent === '${value}' && (level.dataset.transient === 'true') === ${transient};
+  })()`), `${ep.model} chip ${value} (transient=${transient})`);
+  // Check what Chrome actually selected, including its visible label and every
+  // selectable option. A stale override may be shown, but must not be offered.
+  const preference = (selector, ep, value, source, baseline) => waitFor(() => browser.evaluate(`(() => {
+    const s = document.querySelector('${selector}');
+    const option = s?.selectedOptions[0];
+    return option && !s.disabled && s.getBoundingClientRect().width > 0 &&
+      s.dataset.endpointId === '${ep.id}' && s.dataset.source === '${source}' &&
+      s.dataset.default === '${ep.reasoning_effort}' && s.dataset.effective === '${baseline}' &&
+      s.value === '${value}' && option.disabled === ${source === "invalid"} &&
+      option.label.endsWith(' · ${baseline}') && option.label.split(' · ')[0].length > 0 &&
+      s.options[0].label.split(' · ')[0] !== s.options[s.options.length - 1].label.split(' · ')[0] &&
+      JSON.stringify([...s.options].filter(o => !o.disabled).map(o => o.value)) ===
+        '${JSON.stringify(["", ...ep.requirements.allowed_reasoning])}';
+  })()`), `${selector} ${ep.id}: ${source} ${value} → ${baseline}`);
+  const follow = (selector, ep) => preference(selector, ep, "", "default", ep.reasoning_effort);
+  const fixed = (selector, ep, value) => preference(selector, ep, value, "fixed", value);
+  const sharedDefaults = async () => {
+    for (const ep of models.model_endpoints) {
+      assert(await browser.evaluate(`(() => {
+        const candidate = document.querySelector('.available ${row(ep)} .endpoint-chain-pick small');
+        return candidate?.innerText.toLowerCase().split('·').some(part => part.trim() === '${ep.reasoning_effort}');
+      })()`), `${ep.id} candidate displays only its shared default`);
+    }
+  };
+  const start = host.commands.length;
+  const writes = () => host.commands.slice(start).filter(cmd =>
+    ["model_endpoint_chain_apply", "session_endpoint_reasoning_effort_update", "session_reasoning_effort_update",
+      "session_endpoint_max_input_tokens_update", "session_runtime_update"].includes(cmd.type));
+  let expectedWrites = 0;
+  const nextWrite = async type => {
+    expectedWrites++;
+    await waitFor(() => writes().length >= expectedWrites, `${type} #${expectedWrites}`);
+    const cmd = writes()[expectedWrites - 1];
+    assert(cmd.type === type && cmd.session_id === session.session_id, `unexpected write #${expectedWrites}: ${cmd.type}`);
+    return cmd;
+  };
+  const add = async (ep, ids) => {
+    await clickOn(`.available ${row(ep)}`);
+    const cmd = await nextWrite("model_endpoint_chain_apply");
+    assert(JSON.stringify(cmd.endpoint_ids) === JSON.stringify(ids), `apply ${ids} in order`);
+    await waitFor(() => browser.evaluate(`!document.querySelector('.endpoint-chain-pending') &&
+      [...document.querySelectorAll('.selected .endpoint-chain-row')].map(r => r.dataset.endpointId).join() === '${ids}'`),
+      `Host confirms ${ids}`);
+  };
+  // macOS Chrome does not change a closed select with Home/End. Native
+  // type-ahead cycles through Pin entries, or returns to Follow. Refocus to
+  // clear the previous search prefix; verify each resulting write in order.
+  const pick = async (selector, ep, value) => {
+    const key = await browser.evaluate(`(() => {
+      const s = document.querySelector('${selector}');
+      s.blur();
+      s.focus();
+      return [...s.options].find(o => !o.disabled && o.value === '${value}').label[0].toLowerCase();
+    })()`);
+    for (const type of ["keyDown", "keyUp"]) {
+      await browser.call("Input.dispatchKeyEvent", {
+        type, key, code: `Key${key.toUpperCase()}`, windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0),
+        text: type === "keyDown" ? key : undefined,
+      });
+    }
+    const cmd = await nextWrite("session_endpoint_reasoning_effort_update");
+    assert(cmd.endpoint_id === ep.id && cmd.reasoning_effort === value,
+      `${selector} must send ${ep.id}=${JSON.stringify(value)}, got ${cmd.endpoint_id}=${JSON.stringify(cmd.reasoning_effort)}`);
+    if (value) await fixed(selector, ep, value);
+    else await follow(selector, ep);
+  };
+
+  host.setSession({ ...session, runtime_profile: { ...route(a, "xhigh"), model_endpoint_ids: [a.id] } }, models);
+  await chip(a, "xhigh");
+  await openHeader();
+  await fixed(header, a, "xhigh");
+  await openChain();
+  await sharedDefaults();
+  await add(b, [a.id, b.id]);
+  await follow(picker(b), b);
+  await add(c, [a.id, b.id, c.id]);
+  await follow(picker(c), c);
+  await fixed(picker(a), a, "xhigh");
+  // Inherited labels are longer than bare levels. The closed picker must
+  // have enough space to show the full value, including the suffix.
+  assert(await browser.evaluate(`(() => {
+    const s = document.querySelector('${picker(b)}');
+    const natural = s.cloneNode(true);
+    natural.style.cssText = 'position:fixed; visibility:hidden; max-width:none; width:max-content;';
+    s.after(natural);
+    try { return s.clientWidth >= natural.clientWidth; } finally { natural.remove(); }
+  })()`), 'the standby selector fits the inherited level without clipping');
+  await clickOn(`${row(b)} .endpoint-chain-maxinput`);
+  assert(await browser.evaluate(`document.activeElement.matches('${row(b)} .endpoint-chain-maxinput')`),
+    "B's context limit actually receives focus before blur");
+  await pick(picker(b), b, "low");
+  await chip(a, "xhigh");
+  await sharedDefaults();
+  await pick(picker(b), b, "");
+  await follow(picker(c), c);
+
+  const activeB = { ...route(b, "medium"), reasoning_selection_revision: 12 };
+  host.setSession({ ...session, runtime_profile: activeB }, models);
+  await chip(b, "medium");
+  await waitFor(() => browser.evaluate(`!!document.querySelector('${row(b)}.current')`), "B is in use, not preferred A");
+  await fixed(picker(a), a, "xhigh");
+  await follow(picker(b), b);
+  await closeChain();
+  await openHeader();
+  await follow(header, b);
+  await pick(header, b, "low");
+  await chip(b, "low");
+  await pick(header, b, "");
+  await chip(b, "medium");
+
+  const token = { session_id: session.session_id, turn_id: "preferences", epoch: 1 };
+  const temporary = { state: "active", token, input_admission: "open", stop_requested: false,
+    activity: { kind: "waiting_model", round: 1 },
+    reasoning: { endpoint_id: b.id, effort: "high", selection_revision: 14, model_adjusted: true } };
+  host.emit({ type: "turn_projection", projection: { revision: 1, projection: temporary } });
+  await chip(b, "high", true);
+  await follow(header, b);
+  await openChain();
+  await follow(picker(b), b);
+  await follow(picker(c), c);
+  await fixed(picker(a), a, "xhigh");
+  await sharedDefaults();
+
+  // Capability change: xhigh is no longer allowed on C. Never silently select
+  // its first option (none), erase the preference, or show B's live adjustment.
+  const stale = { ...route(c, "max", { a: "xhigh", c: "xhigh" }), reasoning_selection_revision: 14 };
+  const liveTurn = { revision: 1, projection: temporary };
+  host.setSession({ ...session, turn_projection: liveTurn, runtime_profile: {
+    ...route(b, "medium", stale.endpoint_reasoning_efforts), reasoning_selection_revision: 14,
+  } }, models);
+  await preference(picker(c), c, "xhigh", "invalid", "max"); // No active C scalar to mask an invalid fallback.
+  await chip(b, "high", true);
+  host.setSession({ ...session, turn_projection: liveTurn, runtime_profile: stale }, models);
+  await chip(c, "max");
+  await waitFor(() => browser.evaluate(`!!document.querySelector('${row(c)}.current')`), "C is now in use");
+  await preference(picker(c), c, "xhigh", "invalid", "max");
+  await follow(picker(b), b);
+  await closeChain();
+  await openHeader();
+  await preference(header, c, "xhigh", "invalid", "max");
+  await pick(header, c, "");
+  await chip(c, "max");
+  for (const level of c.requirements.allowed_reasoning) {
+    await pick(header, c, level); // Includes explicit none and pinning the default max.
+    await chip(c, level);
+  }
+  await openChain();
+  await fixed(picker(c), c, "max");
+  await pick(picker(c), c, "");
+  await fixed(picker(a), a, "xhigh");
+  await follow(picker(b), b);
+  // A valid legacy Agent default outranks the shared default for B and
+  // invalid C, but not A's own pin. The shared column must not change.
+  host.setSession({ ...session, runtime_profile: { ...stale, reasoning_selection_revision: 21,
+    reasoning_effort_override: "high", reasoning_effort: "high" } }, models);
+  await chip(c, "high");
+  await preference(picker(c), c, "xhigh", "invalid", "high");
+  await preference(picker(b), b, "", "legacy", "high");
+  await fixed(picker(a), a, "xhigh");
+  await sharedDefaults();
+  await closeChain();
+  assert(writes().length === expectedWrites, "no extra writes on focus, switch, invalid preference or model adjustment");
 }
 
 async function main() {
@@ -851,6 +1057,7 @@ async function main() {
     assert(await browser.evaluate(`!document.querySelector('.header-model-control .lucide-sparkles')`), "collapsed control has no decorative sparkles");
     assert(await browser.evaluate(`document.querySelector('.header-model-control').title.includes('Context usage 7%')`), "collapsed control exposes context usage on hover");
     await checkReasoningFailover(host, browser);
+    await checkEndpointPreferences(host, browser);
     // Model-side transient reasoning level: chip shows the live level, is tinted amber, and recovers.
     host.setSession({ ...makeSession(), turn_projection: { revision: 1, projection: { state: "active",
       token: { session_id: "session-insights", turn_id: "turn_1", epoch: 1 },
@@ -1112,24 +1319,24 @@ async function main() {
     const active = { state: "active", token, input_admission: "open", stop_requested: false,
       activity: { kind: "waiting_model", round: 2 },
       reasoning: { endpoint_id: "ep-header", effort: "high", selection_revision: 1, model_adjusted: true } };
-    const expectEffort = (value, why) => waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === '${value}' && document.querySelector('.header-model-control-reasoning').textContent === '${value}'`), why);
+    const expectEffort = (saved, live, why) => waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === '${saved}' && document.querySelector('.header-model-control-reasoning').textContent === '${live}'`), why);
     host.setSession({ ...temporary, turn_projection: { revision: 2, projection: active } });
-    await expectEffort("high", "active model step overrides the saved default in the header");
+    await expectEffort("medium", "high", "active model step changes the chip, not the saved selection");
     const finished = { revision: 3, projection: { state: "finished", token, outcome: { kind: "completed" } } };
     host.setSession({ ...temporary, turn_projection: finished });
-    await expectEffort("medium", "finished projection restores the saved default");
+    await expectEffort("medium", "medium", "finished projection restores the saved default");
     host.setSession({ ...temporary, turn_projection: { revision: 4, projection: active } });
-    await expectEffort("high", "boost is visible before the manual pick");
+    await expectEffort("medium", "high", "boost is visible before the manual pick");
     await browser.evaluate(`(() => {
       const select = document.querySelector('.header-model-popover-select');
       Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'low');
       select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    await expectEffort("low", "manual selection beats the previous request still in flight");
+    await expectEffort("low", "low", "manual selection beats the previous request still in flight");
     assert(await browser.evaluate(`!document.querySelector('.header-model-control-reasoning').hasAttribute('data-transient')`),
       "manual selection invalidates the old adjusted request's tint");
     host.setSession({ ...withEndpointReasoningEffort(temporary, "ep-header", "low"), turn_projection: finished });
-    await expectEffort("low", "manual selection survives the end of the turn");
+    await expectEffort("low", "low", "manual selection survives the end of the turn");
     // Regression: an existing per-endpoint selection must not shadow the header.
     host.setSession({ ...makeSession(), runtime_profile: { ...makeSession().runtime_profile, reasoning_effort: 'low', endpoint_reasoning_efforts: { 'ep-header': 'low' } } });
     await waitFor(() => browser.evaluate(`document.querySelector('.header-model-popover-select').value === 'low'`), "header shows the endpoint override");
@@ -1263,7 +1470,7 @@ async function main() {
       const selected = document.querySelector('.endpoint-chain-col.selected .endpoint-chain-effort');
       return selected?.value === 'high' && candidate.innerText.includes('High') &&
         candidate.innerText.includes('16K/4.1K') && candidate.scrollWidth <= candidate.clientWidth;
-    })()`), "candidate shows the Agent override beside the token limits without clipping");
+    })()`), "candidate shows the shared default beside the token limits without clipping");
     const selectedCurrentRow = await browser.evaluate(`(() => {
       const row = document.querySelector('.endpoint-chain-col.selected .endpoint-chain-row.current');
       if (!row) return null;

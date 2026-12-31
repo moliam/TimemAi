@@ -571,6 +571,51 @@ fn use_binds_target_chain_revision_and_override_in_one_confirmation_then_sends_o
 }
 
 #[test]
+fn use_approval_previews_only_compatible_target_preferences_without_rewriting_the_pin() {
+    let fixture = Fixture::new("use-inheritance");
+    let (scope, _) = scope(&fixture);
+    for (clear, pin, global, expected) in [
+        (false, "low", "high", "low"),
+        (false, "obsolete", "high", "high"),
+        (true, "low", "high", "high"),
+        (true, "high", "obsolete", "low"),
+        (false, "obsolete", "disabled", "none"),
+    ] {
+        let mut preview = named_switch_fixture("approval_required");
+        preview["current"]["reasoning_effort_override"] = json!(global);
+        preview["endpoint"]["reasoning_override"] = json!(pin);
+        preview["endpoint"]["allowed_reasoning"] = json!(["none", "low", "high"]);
+        let mut runtime = HostRuntime::new(HostDecision::Accept);
+        runtime.named = Some(preview.clone());
+        let mut args = vec!["endpoint", "use", "ep-b"];
+        if clear {
+            args.extend(["reasoning_effort", "default"]);
+        }
+        args.extend(["--agent", "targe1"]);
+        scope.execute(parse(&args).unwrap(), &mut runtime).unwrap();
+        let confirms = runtime.confirms.borrow();
+        assert_eq!(confirms.len(), 1);
+        let intent = if clear {
+            "清除此接入点的覆盖，继承默认"
+        } else {
+            "保留目标已有覆盖"
+        };
+        assert!(
+            confirms[0].contains(&format!("推理档：{intent} → {expected}\n")),
+            "{}",
+            confirms[0]
+        );
+        let commands = runtime.commands.borrow();
+        assert_eq!(commands.len(), 2);
+        let apply = &commands[1]["ApplyCurrent"];
+        assert_eq!(apply["expected"], preview["current"]);
+        let change = apply["change"].as_str().unwrap();
+        assert!(change.contains(&format!("target_override: Some({pin:?})")));
+        assert!(change.contains(if clear { "Clear" } else { "Keep" }));
+    }
+}
+
+#[test]
 fn use_declined_sends_nothing() {
     let fixture = Fixture::new("use-decline");
     let (scope, _) = scope(&fixture);

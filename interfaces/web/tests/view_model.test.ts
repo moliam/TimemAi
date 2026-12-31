@@ -2989,6 +2989,35 @@ describe("web topic view model", () => {
     expect(current.max_llm_input_tokens).toBe(100_000);
   });
 
+  it("keeps the active endpoint window when a worker reports an earlier limit", () => {
+    const current = applySessionRuntimeProfile(session("session_1"), {
+      model_endpoint_id: "primary",
+      active_model_endpoint_id: "backup",
+      model: "backup-model",
+      api_protocol: "openai-compatible",
+      response_protocol: "xml",
+      base_url: "https://example.test/v1",
+      timeout_secs: 60,
+      max_llm_input_tokens: 91_000,
+      max_llm_output_tokens: 9_000,
+      max_rounds: "50",
+      work_instructions: "silent",
+      api_key_configured: true,
+    });
+    for (const worker_id of [current.primary_worker_id, "worker_subtask"]) {
+      const updated = applyCoreTopicToSession(current, {
+        ...topic("core.lifecycle", {
+          worker: { display_name: "Updated worker" },
+          max_llm_input_tokens: 128_000,
+        }),
+        worker_id,
+        context_id: current.active_context_id,
+      }, assistantMessage);
+      expect(updated.workers.find((w) => w.worker_id === worker_id)?.display_name).toBe("Updated worker");
+      expect(updated.max_llm_input_tokens).toBe(91_000);
+    }
+  });
+
   it("accepts lifecycle topics that introduce a new scoped worker and context", () => {
     const current = { ...session("session_1"), display_name: "Session0" };
     const lifecycle: CoreTopicEvent = {

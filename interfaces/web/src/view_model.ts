@@ -2513,8 +2513,12 @@ export function applyCoreTopicToSession(
       typeof (worker as Record<string, unknown>).display_name === "string"
         ? (worker as Record<string, string>).display_name
         : session.display_name;
-    const maxLlmInputTokens =
-      typeof event.payload.max_llm_input_tokens === "number"
+    // A lifecycle event describes the worker that started, not necessarily
+    // the route now active on the Agent. Bound limits come from the Host.
+    const profile = session.runtime_profile;
+    const maxLlmInputTokens = profile?.active_model_endpoint_id || profile?.model_endpoint_id
+      ? profile.max_llm_input_tokens
+      : typeof event.payload.max_llm_input_tokens === "number"
         ? event.payload.max_llm_input_tokens
         : session.max_llm_input_tokens;
     workers = event.worker_id

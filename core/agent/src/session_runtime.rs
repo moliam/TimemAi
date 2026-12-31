@@ -783,6 +783,7 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         retry_routes.apply_unfiltered(ui, core, config, failover)
                     };
                 if route_changed {
+                    retry_routes.resume = None;
                     consecutive_endpoint_failures = 0;
                 }
                 let runtime_changed =
@@ -1013,6 +1014,9 @@ fn run_session_turn_with_model_client_and_reminder_override(
                         NativeCompactionOutcome::Fallback => {}
                     }
                 }
+                if let Some(retry) = &retry_routes.resume {
+                    retry.apply_downgrades(&mut interaction_request);
+                }
                 let attempt_config = std::mem::take(&mut output_limit_retry)
                     .then(|| {
                         output_limit_retry_config(
@@ -1031,7 +1035,16 @@ fn run_session_turn_with_model_client_and_reminder_override(
                 let reasoning = request_reasoning(config, &interaction_request);
                 let dispatched_reasoning =
                     reasoning_upgrade.as_ref().map(|change| change.to.clone());
-                publish_turn_projection(ui, turn_projection.waiting_model(rounds, reasoning));
+                let mut waiting = turn_projection.waiting_model(rounds, reasoning);
+                if retry_routes
+                    .resume
+                    .as_ref()
+                    .is_some_and(|retry| retry.rate_limited)
+                {
+                    // Rebuilding the same unanswered request must not briefly clear 429.
+                    waiting = turn_projection.set_model_rate_limited(true);
+                }
+                publish_turn_projection(ui, waiting);
                 ui.on_reasoning_upgrade(reasoning_upgrade);
                 // Inline history already lives in the prompt deltas. Only native
                 // requests carry additional structured exchanges on the wire.
@@ -1064,16 +1077,30 @@ fn run_session_turn_with_model_client_and_reminder_override(
                     &mut turn_projection,
                 );
                 match model_call {
-                    Ok(RetryOutcome::RouteChanged { waited }) => {
+                    Ok(
+                        RetryOutcome::RouteChanged { waited } | RetryOutcome::Rebuild { waited },
+                    ) => {
                         model_wait_this_turn = model_wait_this_turn.saturating_add(waited);
                         if take_cancel_request(ui, &mut turn_projection) {
                             break cancelled_turn_parts(core.current_stats(), latest_usage.clone());
                         }
-                        publish_turn_projection(ui, turn_projection.set_model_rate_limited(false));
-                        consecutive_endpoint_failures = 0;
+                        let resume = retry_routes.resume.as_ref();
+                        if resume.is_none() {
+                            publish_turn_projection(
+                                ui,
+                                turn_projection.set_model_rate_limited(false),
+                            );
+                            consecutive_endpoint_failures = 0;
+                        } else {
+                            output_limit_retry = attempt_config.is_some();
+                        }
                         redispatching_retry_round = true;
                         ui.on_model_service_route_applied(core, config);
-                        project_turn_reasoning(core, config, true);
+                        project_turn_reasoning(
+                            core,
+                            config,
+                            resume.is_none_or(|retry| retry.reset_offset),
+                        );
                         core.set_response_protocol(config.response_protocol);
                         core.sync_native_compaction_view(&crate::native_compaction_identity(
                             config,
@@ -1315,6 +1342,9 @@ fn run_session_turn_with_model_client_and_reminder_override(
                                         Some(&err),
                                     ),
                                 ]);
+                                if retry_routes.traversed.len() < RoundRetryRoutes::LIMIT {
+                                    retry_routes.traversed.push(QuotaRoute::of(config));
+                                }
                                 *config = failover.remove(0);
                                 project_turn_reasoning(core, config, true);
                                 consecutive_endpoint_failures = 0;
@@ -1727,6 +1757,34 @@ fn append_debug_reasoning(buffer: &mut String, text: &str, truncated: &mut bool)
 enum RetryOutcome {
     Response(ModelCallOutcome<LlmResponse>),
     RouteChanged { waited: Duration },
+    Rebuild { waited: Duration },
+}
+
+/// A new batch can change the prompt and available tools without starting a
+/// new attempt. Keep the original budget and request-local protocol fallbacks.
+#[derive(Default)]
+struct RetryProgress {
+    attempt: u32,
+    parallel_tool_control_omitted: bool,
+    reasoning_input_rejected: bool,
+    rate_limited: bool,
+    reset_offset: bool,
+}
+
+impl RetryProgress {
+    fn apply_downgrades(&self, request: &mut ModelInteractionRequest) {
+        if self.parallel_tool_control_omitted {
+            request.send_parallel_tool_calls = false;
+            request.parallel_tool_calls = false;
+        }
+        if self.reasoning_input_rejected {
+            for exchange in &mut request.native_exchanges {
+                for call in &mut exchange.calls {
+                    call.assistant_continuation = None;
+                }
+            }
+        }
+    }
 }
 
 /// The live chain is bounded by the Host. Also bound revisions that could
@@ -1737,6 +1795,12 @@ struct RoundRetryRoutes {
     // A manual pick can revisit an endpoint, including one that never failed.
     // Bound route changes separately from the set of real quota failures.
     changes: usize,
+    // Do not spend the explicit pick budget on ordinary batch updates.
+    refreshes: usize,
+    // Unlike quota exhaustion, a traversed standby is local to the current
+    // automatic traversal. An explicit new pick starts a fresh traversal.
+    traversed: Vec<QuotaRoute>,
+    resume: Option<RetryProgress>,
 }
 
 #[derive(Clone, Copy)]
@@ -1804,6 +1868,89 @@ impl RoundRetryRoutes {
     fn clear(&mut self) {
         self.exhausted.clear();
         self.changes = 0;
+        self.refreshes = 0;
+        self.traversed.clear();
+        self.resume = None;
+    }
+
+    fn traversed(&self, config: &ModelServiceConfig) -> bool {
+        self.traversed.iter().any(|old| old.matches(config))
+    }
+
+    /// Refresh a committed route in place, never choose a new retry target.
+    /// Called only after backoff or at the terminal strike, not by the wait
+    /// poller. A newer explicit pick is exclusively owned by `adopt`.
+    fn refresh_current(
+        &mut self,
+        ui: &mut dyn TurnUi,
+        config: &mut ModelServiceConfig,
+        failover: &mut Vec<ModelServiceConfig>,
+        session: &str,
+        retry: &mut RetryProgress,
+    ) -> bool {
+        if self.refreshes >= Self::LIMIT || self.traversed.len() >= Self::LIMIT {
+            return false;
+        }
+        let Some(id) = config.interaction.model_endpoint_id.as_ref() else {
+            return false;
+        };
+        let mut standby = false;
+        let mut select = |primary: &ModelServiceConfig, chain: &[ModelServiceConfig]| {
+            if primary.interaction.has_pending_preference()
+                || primary.interaction.model_route_revision
+                    <= config.interaction.model_route_revision
+            {
+                return None;
+            }
+            standby = primary.interaction.model_endpoint_id.as_ref() != Some(id);
+            if standby
+                && !self.traversed(primary)
+                && !self.exhausted.iter().any(|old| old.matches(primary))
+            {
+                return None;
+            }
+            std::iter::once(primary)
+                .chain(chain)
+                .position(|candidate| candidate.interaction.model_endpoint_id.as_ref() == Some(id))
+        };
+        let Some((replacement, mut remaining)) = ui.take_pending_model_service_route(&mut select)
+        else {
+            return false;
+        };
+        self.refreshes += 1;
+        // A committed preference list may include a head we already passed.
+        remaining.retain(|candidate| {
+            !self.traversed(candidate)
+                && !self.exhausted.iter().any(|old| old.matches(candidate))
+                && !candidate.interaction.rate_limit_cooldown
+        });
+        *failover = remaining;
+        // Changes to routing metadata alone (notably an edited standby)
+        // require neither another negotiation nor another preview of A.
+        config.interaction.model_route_revision = replacement.interaction.model_route_revision;
+        config.interaction.rate_limit_cooldown = replacement.interaction.rate_limit_cooldown;
+        config.interaction.preferred_attempt = replacement.interaction.preferred_attempt.clone();
+        let rebuild = *config != replacement;
+        let provider_changed = config.model != replacement.model
+            || config.api_protocol != replacement.api_protocol
+            || config.response_protocol != replacement.response_protocol
+            || config.base_url != replacement.base_url
+            || config.openai_compatible.requirements.provider
+                != replacement.openai_compatible.requirements.provider;
+        if provider_changed {
+            retry.parallel_tool_control_omitted = false;
+            retry.reasoning_input_rejected = false;
+        }
+        retry.reset_offset = provider_changed
+            || config.interaction.reasoning_selection_revision
+                != replacement.interaction.reasoning_selection_revision;
+        *config = replacement;
+        if standby {
+            ui.on_core_topic_events(&[crate::host::model_endpoint_switched_topic_event(
+                session, config,
+            )]);
+        }
+        rebuild
     }
 
     // Initial request assembly and ordinary non-quota terminal failover may
@@ -1816,6 +1963,7 @@ impl RoundRetryRoutes {
         failover: &mut Vec<ModelServiceConfig>,
     ) -> bool {
         if !self.exhausted.is_empty()
+            || !self.traversed.is_empty()
             || self.changes >= Self::LIMIT
             || !ui.apply_pending_model_service_route(core, config, failover)
         {
@@ -1858,6 +2006,7 @@ impl RoundRetryRoutes {
             }
             let eligible = |candidate: &&ModelServiceConfig| {
                 !QuotaRoute::is_same_route(current, candidate)
+                    && !self.traversed(candidate)
                     && !self.exhausted.iter().any(|old| old.matches(candidate))
                     && !candidate.interaction.rate_limit_cooldown
             };
@@ -1881,6 +2030,9 @@ impl RoundRetryRoutes {
         self.changes += 1;
         let from = std::mem::replace(config, replacement);
         *failover = replacement_failover;
+        if config.interaction.has_pending_preference() {
+            self.traversed.clear();
+        }
         if matches!(trigger, RetryRouteTrigger::Quota(_)) {
             self.remember(&from);
         }
@@ -1888,7 +2040,8 @@ impl RoundRetryRoutes {
         // Keep the committed chain intact unless this round saw a real quota failure.
         if !self.exhausted.is_empty() {
             failover.retain(|candidate| {
-                !self.exhausted.iter().any(|old| old.matches(candidate))
+                !self.traversed(candidate)
+                    && !self.exhausted.iter().any(|old| old.matches(candidate))
                     && !candidate.interaction.rate_limit_cooldown
             });
         }
@@ -1987,8 +2140,7 @@ fn call_model_with_system_retries(
         .collect();
     let live = |delta: &str| grants.get(delta).is_none_or(|token| !token.is_revoked());
     let mut effective_request = request.clone();
-    let mut parallel_tool_control_omitted = false;
-    let mut reasoning_input_rejected = false;
+    let mut retry = retry_routes.resume.take().unwrap_or_default();
     // Streaming deltas arrive far faster than anyone reads; coalescing the
     // preview publishes to ~10x/second cuts wire traffic and, more
     // importantly, the client-side markdown re-render cost per arrival.
@@ -2000,7 +2152,7 @@ fn call_model_with_system_retries(
     // may never arrive.
     let preview_last_publish: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
     let preview_pending = std::cell::Cell::new(false);
-    for attempt in 0..=retry_policy.max_attempts {
+    for attempt in retry.attempt..=retry_policy.max_attempts {
         let model_wait_start = Instant::now();
         // Only the attempt that actually produces the accepted response is
         // retained; a retried attempt's partial reasoning must not merge into
@@ -2035,6 +2187,13 @@ fn call_model_with_system_retries(
             session,
         ) {
             return Ok(RetryOutcome::RouteChanged {
+                waited: total_model_wait.saturating_add(total_retry_wait),
+            });
+        }
+        if retry_routes.refresh_current(ui, config, failover, session, &mut retry) {
+            retry.attempt = attempt;
+            retry_routes.resume = Some(retry);
+            return Ok(RetryOutcome::Rebuild {
                 waited: total_model_wait.saturating_add(total_retry_wait),
             });
         }
@@ -2191,8 +2350,8 @@ fn call_model_with_system_retries(
                     response,
                     model_wait: total_model_wait,
                     retry_wait: total_retry_wait,
-                    parallel_tool_control_omitted,
-                    reasoning_input_rejected,
+                    parallel_tool_control_omitted: retry.parallel_tool_control_omitted,
+                    reasoning_input_rejected: retry.reasoning_input_rejected,
                     reasoning,
                     reasoning_truncated,
                 }));
@@ -2203,7 +2362,8 @@ fn call_model_with_system_retries(
                 }
                 let rate_limited = is_model_rate_limited_error(&err);
                 publish_turn_projection(ui, turn_projection.set_model_rate_limited(rate_limited));
-                if !parallel_tool_control_omitted
+                retry.rate_limited = rate_limited;
+                if !retry.parallel_tool_control_omitted
                     && effective_request.is_native()
                     && effective_request.send_parallel_tool_calls
                     && config.interaction.parallel_tool_calls == crate::ParallelToolCalls::Auto
@@ -2211,12 +2371,11 @@ fn call_model_with_system_retries(
                 {
                     // Retry the same formal round once with only the optional
                     // provider control field omitted. Native tools remain on.
-                    effective_request.send_parallel_tool_calls = false;
-                    effective_request.parallel_tool_calls = false;
-                    parallel_tool_control_omitted = true;
+                    retry.parallel_tool_control_omitted = true;
+                    retry.apply_downgrades(&mut effective_request);
                     continue;
                 }
-                if !reasoning_input_rejected
+                if !retry.reasoning_input_rejected
                     && effective_request.is_native()
                     && crate::retry_policy::is_reasoning_content_input_rejected(&err)
                 {
@@ -2226,36 +2385,43 @@ fn call_model_with_system_retries(
                     // field at runtime. Strip it for the immediate retry; the
                     // downgrade is latched on the core below so later requests
                     // are built without it from the start.
-                    for exchange in effective_request.native_exchanges.iter_mut() {
-                        for call in exchange.calls.iter_mut() {
-                            call.assistant_continuation = None;
-                        }
-                    }
-                    reasoning_input_rejected = true;
+                    retry.reasoning_input_rejected = true;
+                    retry.apply_downgrades(&mut effective_request);
                     continue;
                 }
                 if let Some(profiler) = profiler.as_deref_mut() {
                     profiler.record_model_wait(&config.model, &UsageStats::zero(), model_wait);
                 }
-                let failover_available = !failover.is_empty();
                 // Try the new route even on the final strike. Do not disturb a
                 // healthy in-flight request, or make an ineligible edit wake it.
                 let retryable = is_retryable_model_system_error(&err);
+                let unavailable = is_endpoint_unavailable_error(&err);
                 let trigger = if rate_limited {
                     RetryRouteTrigger::Quota(&err)
                 } else {
                     RetryRouteTrigger::Transient(&err)
                 };
-                let mut adopt_route = |ui: &mut dyn TurnUi| {
-                    (rate_limited || retryable)
-                        && retry_routes.adopt(ui, config, failover, trigger, session)
-                };
-                if adopt_route(ui) {
+                if (rate_limited || retryable || unavailable)
+                    && retry_routes.adopt(ui, config, failover, trigger, session)
+                {
                     return Ok(RetryOutcome::RouteChanged {
                         waited: total_model_wait.saturating_add(total_retry_wait),
                     });
                 }
-                if failover_available && is_endpoint_unavailable_error(&err) {
+                // An edit may land on the final strike. Refresh before deciding
+                // whether a standby still exists. If the last one disappeared,
+                // keep the ordinary delay and resume the same attempt budget.
+                let final_strike = retryable
+                    && consecutive_failures.saturating_add(1)
+                        >= model_failover_failure_threshold(&err);
+                // Even a former tail can have a newly committed standby.
+                let rebuild = (unavailable || (!failover.is_empty() && final_strike))
+                    && retry_routes.refresh_current(ui, config, failover, session, &mut retry);
+                let failover_available = !failover.is_empty();
+                let mut adopt_route = |ui: &mut dyn TurnUi| {
+                    retry_routes.adopt(ui, config, failover, trigger, session)
+                };
+                if failover_available && unavailable {
                     // A missing key or a rejected credential cannot recover by
                     // waiting: hand the raw error to the caller so the ordered
                     // failover chain takes over immediately instead of burning
@@ -2331,6 +2497,13 @@ fn call_model_with_system_retries(
                 }
                 if ui.is_cancel_requested() {
                     return Err("cancelled_by_user".to_string());
+                }
+                if rebuild {
+                    retry.attempt = attempt + 1;
+                    retry_routes.resume = Some(retry);
+                    return Ok(RetryOutcome::Rebuild {
+                        waited: total_model_wait.saturating_add(total_retry_wait),
+                    });
                 }
             }
         }

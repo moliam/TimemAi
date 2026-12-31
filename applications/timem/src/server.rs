@@ -1316,6 +1316,9 @@ struct WebSessionRuntimeProfile {
     model_endpoint_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    /// Legacy Agent-wide preference, independent of the active endpoint's effective H0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort_override: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     endpoint_reasoning_efforts: BTreeMap<String, String>,
     /// Only explicit opt-outs from automatic adjustment are stored.
@@ -3585,8 +3588,8 @@ enum ClientCommand {
         reasoning_effort: String,
     },
     /// Per-endpoint "allow automatic adjustment" switch for the `reason_effort`
-    /// tool. Off by default; on exposes the tool and lets model steps store
-    /// the resulting level as the session's own selection.
+    /// tool. On by default; adjustments apply only to the active Turn and
+    /// never replace the user's saved selection.
     SessionEndpointReasoningAutoAdjustUpdate {
         session_id: String,
         endpoint_id: String,
@@ -8505,7 +8508,6 @@ fn handle_command_with_external_access(
             session_id,
             reasoning_effort,
         } => {
-            let reasoning_effort = nonempty_text(reasoning_effort, "reasoning effort")?;
             let runtime_profile =
                 update_session_reasoning_effort(state, &session_id, &reasoning_effort)?;
             publish_semantic(
@@ -8521,7 +8523,6 @@ fn handle_command_with_external_access(
             endpoint_id,
             reasoning_effort,
         } => {
-            let reasoning_effort = nonempty_text(reasoning_effort, "reasoning effort")?;
             let runtime_profile = update_session_endpoint_reasoning_effort(
                 state,
                 &session_id,
@@ -12109,6 +12110,14 @@ fn restore_stored_session(
         forward_compatible_cache,
     };
     let mut runtime = runtime;
+    // Older rows stored just the bound id. Use the normal chain refresh even
+    // if the cached model matches: the cache cannot attest to per-endpoint
+    // settings (notably automatic adjustment) or changes in allowed levels.
+    if runtime.model_endpoint_ids.is_empty() {
+        runtime
+            .model_endpoint_ids
+            .extend(runtime.model_endpoint_id.clone());
+    }
     // The one legacy migration, before the row exists: a stored Agent with
     // no binding and exactly one complete directory match is bound here, so
     // the Worker spawned below starts on the migrated route and the row
@@ -21152,12 +21161,54 @@ fn apply_session_sticky_key(config: &mut ModelServiceConfig, session_id: &str) {
 }
 
 fn supported_reasoning_levels(config: &ModelServiceConfig) -> Vec<String> {
-    if let Some(levels) = &config.openai_compatible.requirements.allowed_reasoning {
-        return levels.clone();
+    let allowed = config
+        .openai_compatible
+        .requirements
+        .allowed_reasoning
+        .as_ref();
+    let Some(model) = agent_core::model_requirements::capabilities(config) else {
+        return allowed.cloned().unwrap_or_default();
+    };
+    let Some(protocol) = model
+        .protocols
+        .iter()
+        .find(|p| p.protocol == config.api_protocol.label() && p.disabled_reason.is_none())
+    else {
+        return Vec::new();
+    };
+    // The same model can have a fixed policy on Chat and selectable levels
+    // on Responses. An endpoint's subset cannot broaden either protocol.
+    allowed
+        .unwrap_or(&model.efforts)
+        .iter()
+        .filter(|level| {
+            model.efforts.contains(level)
+                && protocol
+                    .fixed_effort
+                    .as_ref()
+                    .is_none_or(|fixed| fixed == *level)
+        })
+        .cloned()
+        .collect()
+}
+
+fn reasoning_level_label(level: &str) -> &str {
+    if level == "disabled" {
+        "none"
+    } else {
+        level
     }
-    agent_core::model_requirements::capabilities(config)
-        .map(|model| model.efforts.clone())
-        .unwrap_or_default()
+}
+
+fn catalog_reasoning_default(config: &ModelServiceConfig) -> Option<String> {
+    // Legacy endpoints with no saved effort leave the choice unspecified.
+    if config.openai_compatible.requirements.version == 0 {
+        return None;
+    }
+    let model = agent_core::model_requirements::capabilities(config)?;
+    supported_reasoning_levels(config)
+        .contains(&model.default_effort)
+        .then(|| model.default_effort.clone())
 }
 
 /// Effective per-endpoint "allow automatic adjustment" switch. The map only
@@ -21167,52 +21218,50 @@ fn endpoint_reasoning_auto_adjust_enabled(map: &BTreeMap<String, bool>, endpoint
     map.get(endpoint_id).copied().unwrap_or(true)
 }
 
-/// Projects the user's per-endpoint "allow automatic adjustment" switch onto
-/// the live config so Core can decide whether the `reason_effort` tool is
-/// offered for this turn. Absent means on.
-fn apply_session_reasoning_auto_adjust(config: &mut ModelServiceConfig, enabled: Option<bool>) {
-    config.interaction.reasoning_auto_adjust = enabled.unwrap_or(true);
+fn supports_input_window(config: &ModelServiceConfig, input: u32) -> bool {
+    input != 0
+        && agent_core::model_requirements::capabilities(config).is_none_or(|model| {
+            (model.min_input..=model.max_input).contains(&input)
+                && input
+                    <= model
+                        .context_window
+                        .saturating_sub(config.max_llm_output_tokens)
+        })
 }
 
-fn apply_session_reasoning_override(
-    config: &mut ModelServiceConfig,
-    reasoning_effort_override: Option<&str>,
-) {
-    let Some(effort) = reasoning_effort_override else {
-        return;
-    };
-    if supported_reasoning_levels(config)
-        .iter()
-        .any(|level| level == effort)
-    {
-        config.openai_compatible.enable_thinking = None;
-        config.openai_compatible.reasoning_effort = Some(effort.to_string());
-    }
-}
-
-/// Effective session reasoning selection for one endpoint: the per-endpoint
-/// override wins, then falls back to the session-wide choice.
-fn session_endpoint_reasoning_override<'a>(
-    runtime: &'a WebSessionRuntime,
-    endpoint_id: &str,
-) -> Option<&'a str> {
-    runtime
-        .endpoint_reasoning_efforts
-        .get(endpoint_id)
-        .map(String::as_str)
-        .or(runtime.reasoning_effort_override.as_deref())
-}
-
-/// Per-endpoint session input-token window; keeps the projected endpoint
-/// default when no session override exists.
-fn apply_session_endpoint_input_override(
-    config: &mut ModelServiceConfig,
+/// Resolve each layer against *this* endpoint. Retain incompatible saved
+/// preferences for the user to clear or reuse on a later compatible model.
+fn session_endpoint_config(
     runtime: &WebSessionRuntime,
-    endpoint_id: &str,
-) {
-    if let Some(tokens) = runtime.endpoint_max_input_tokens.get(endpoint_id) {
-        config.max_llm_input_tokens = *tokens;
+    session_id: &str,
+    endpoint: &ModelEndpointConfig,
+) -> Result<ModelServiceConfig, String> {
+    let mut config = runtime.settings.config.clone();
+    project_endpoint_onto_config(&mut config, endpoint)?;
+    apply_session_sticky_key(&mut config, session_id);
+    if let Some(&tokens) = runtime.endpoint_max_input_tokens.get(&endpoint.id) {
+        if supports_input_window(&config, tokens) {
+            config.max_llm_input_tokens = tokens;
+        }
     }
+    let levels = supported_reasoning_levels(&config);
+    if let Some(effort) = runtime
+        .endpoint_reasoning_efforts
+        .get(&endpoint.id)
+        .into_iter()
+        .chain(runtime.reasoning_effort_override.as_ref())
+        .map(|level| reasoning_level_label(level))
+        .find(|level| levels.iter().any(|allowed| allowed.as_str() == *level))
+    {
+        config.openai_compatible.reasoning_effort = Some(effort.to_string());
+        // The probe identity includes reasoning options.
+        project_model_endpoint_capability(&mut config, endpoint);
+    }
+    config.interaction.reasoning_auto_adjust = endpoint_reasoning_auto_adjust_enabled(
+        &runtime.endpoint_reasoning_auto_adjust,
+        &endpoint.id,
+    );
+    Ok(config)
 }
 
 fn bind_endpoint_to_runtime(
@@ -21220,22 +21269,7 @@ fn bind_endpoint_to_runtime(
     session_id: &str,
     endpoint: &ModelEndpointConfig,
 ) -> Result<(), String> {
-    project_endpoint_onto_config(&mut runtime.settings.config, endpoint)?;
-    apply_session_sticky_key(&mut runtime.settings.config, session_id);
-    if let Some(tokens) = runtime.endpoint_max_input_tokens.get(&endpoint.id) {
-        runtime.settings.config.max_llm_input_tokens = *tokens;
-    }
-    let reasoning_override =
-        session_endpoint_reasoning_override(runtime, &endpoint.id).map(str::to_string);
-    apply_session_reasoning_override(&mut runtime.settings.config, reasoning_override.as_deref());
-    apply_session_reasoning_auto_adjust(
-        &mut runtime.settings.config,
-        runtime
-            .endpoint_reasoning_auto_adjust
-            .get(&endpoint.id)
-            .copied(),
-    );
-
+    runtime.settings.config = session_endpoint_config(runtime, session_id, endpoint)?;
     runtime.standby_routes = Default::default();
     runtime.model_endpoint_id = Some(endpoint.id.clone());
     runtime.active_model_endpoint_id = Some(endpoint.id.clone());
@@ -21271,52 +21305,51 @@ struct WorkerModelServiceRoute {
     failover: Vec<ModelServiceConfig>,
 }
 
+/// Keep settings, cache and durable binding on the first preference. The
+/// Worker may start from a standby without rewriting any of those values.
+fn worker_route_from_endpoints(
+    session: &WebSession,
+    endpoints: &[ModelEndpointConfig],
+) -> Result<WorkerModelServiceRoute, String> {
+    let runtime = &session.runtime;
+    let mut config = runtime.settings.config.clone();
+    apply_session_sticky_key(&mut config, &session.session_id);
+    let mut failover = Vec::new();
+    for id in &runtime.model_endpoint_ids {
+        if config.interaction.model_endpoint_id.as_ref() == Some(id) {
+            continue;
+        }
+        // Skip a vanished standby but never dispatch on a vanished active route.
+        if let Some(endpoint) = endpoints.iter().find(|ep| ep.id == *id) {
+            failover.push(session_endpoint_config(
+                runtime,
+                &session.session_id,
+                endpoint,
+            )?);
+        }
+    }
+    if let Some(active) = &runtime.active_model_endpoint_id {
+        if config.interaction.model_endpoint_id.as_ref() != Some(active) {
+            let index = failover
+                .iter()
+                .position(|candidate| {
+                    candidate.interaction.model_endpoint_id.as_ref() == Some(active)
+                })
+                .ok_or("model_endpoint_not_found")?;
+            let primary = std::mem::replace(&mut config, failover.remove(index));
+            failover.insert(0, primary);
+        }
+    }
+    Ok(WorkerModelServiceRoute { config, failover })
+}
+
+#[cfg(test)]
 fn worker_model_service_route_for_session(
     state: &AppState,
     session: &WebSession,
 ) -> Result<WorkerModelServiceRoute, String> {
-    let mut config = session.runtime.settings.config.clone();
-    apply_session_sticky_key(&mut config, &session.session_id);
-    let active_endpoint_id = config.interaction.model_endpoint_id.as_deref();
-    let endpoints = state
-        .mem
-        .lock()
-        .map_err(|_| "mem_state_poisoned".to_string())?
-        .model_endpoints
-        .clone();
-    let mut failover = Vec::new();
-    for endpoint_id in &session.runtime.model_endpoint_ids {
-        if active_endpoint_id == Some(endpoint_id.as_str()) {
-            continue;
-        }
-        // A stored chain can reference an endpoint deleted after it was set.
-        // A vanished standby must not poison the whole route: skip it so the
-        // active config keeps working and failover stays available.
-        let Some(endpoint) = endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == *endpoint_id)
-        else {
-            continue;
-        };
-        let mut fallback = config.clone();
-        project_endpoint_onto_config(&mut fallback, endpoint)?;
-        apply_session_sticky_key(&mut fallback, &session.session_id);
-        apply_session_endpoint_input_override(&mut fallback, &session.runtime, endpoint_id);
-        apply_session_reasoning_override(
-            &mut fallback,
-            session_endpoint_reasoning_override(&session.runtime, endpoint_id),
-        );
-        apply_session_reasoning_auto_adjust(
-            &mut fallback,
-            session
-                .runtime
-                .endpoint_reasoning_auto_adjust
-                .get(endpoint_id)
-                .copied(),
-        );
-        failover.push(fallback);
-    }
-    Ok(WorkerModelServiceRoute { config, failover })
+    let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+    worker_route_from_endpoints(session, &mem.model_endpoints)
 }
 
 fn commit_model_endpoint_candidate(
@@ -21400,9 +21433,13 @@ fn commit_model_endpoint_candidate(
     candidate.runtime.standby_routes = StandbyRoutes {
         revision: generation,
         preferred_attempt,
-        views: route
-            .failover
-            .iter()
+        // The Worker may receive B first and A as its fallback. Keep a view
+        // for every non-durable member, including the active B in that case.
+        views: std::iter::once(&route.config)
+            .chain(&route.failover)
+            .filter(|config| {
+                config.interaction.model_endpoint_id != candidate.runtime.model_endpoint_id
+            })
             .map(|config| {
                 Ok(StandbyRoute {
                     endpoint_id: config
@@ -21416,8 +21453,7 @@ fn commit_model_endpoint_candidate(
                     ),
                     takes_images: route_images_knowledge(config),
                     allowed_reasoning: supported_reasoning_levels(config),
-                    catalog_default: agent_core::model_requirements::capabilities(config)
-                        .map(|model| model.default_effort.clone()),
+                    catalog_default: catalog_reasoning_default(config),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?
@@ -21643,38 +21679,11 @@ fn apply_model_endpoint_candidate(
             .ok_or("model_endpoint_not_found")?
     };
     prepare(&mut candidate)?;
-    let base_config = candidate.runtime.settings.config.clone();
-    bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, active)?;
+    bind_endpoint_to_runtime(&mut candidate.runtime, &candidate.session_id, first)?;
+    candidate.runtime.active_model_endpoint_id = Some(active.id.clone());
     candidate.runtime.standby_routes.preferred_attempt = preferred_attempt;
     candidate.runtime.model_endpoint_ids = pruned_ids;
-    let mut failover = Vec::new();
-    for endpoint in &endpoints {
-        if endpoint.id == active.id {
-            continue;
-        }
-        let mut config = base_config.clone();
-        project_endpoint_onto_config(&mut config, endpoint)?;
-        apply_session_sticky_key(&mut config, &candidate.session_id);
-        apply_session_endpoint_input_override(&mut config, &candidate.runtime, &endpoint.id);
-        apply_session_reasoning_override(
-            &mut config,
-            session_endpoint_reasoning_override(&candidate.runtime, &endpoint.id),
-        );
-        apply_session_reasoning_auto_adjust(
-            &mut config,
-            candidate
-                .runtime
-                .endpoint_reasoning_auto_adjust
-                .get(&endpoint.id)
-                .copied(),
-        );
-        failover.push(config);
-    }
-
-    let route = WorkerModelServiceRoute {
-        config: candidate.runtime.settings.config.clone(),
-        failover,
-    };
+    let route = worker_route_from_endpoints(&candidate, &endpoints)?;
     commit_model_endpoint_candidate(state, session_id, candidate, route, refresh_revision)
 }
 
@@ -21683,159 +21692,86 @@ fn update_session_reasoning_effort(
     session_id: &str,
     reasoning_effort: &str,
 ) -> Result<WebSessionRuntimeProfile, String> {
-    let (mut candidate, active_endpoint) = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions.get(session_id).ok_or("session_not_found")?;
-        let active_endpoint_id = session
-            .runtime
-            .active_model_endpoint_id
-            .as_deref()
-            .or(session.runtime.model_endpoint_id.as_deref())
-            .ok_or("session_model_endpoint_not_bound")?;
-        let endpoint = state
-            .mem
-            .lock()
-            .map_err(|_| "mem_state_poisoned".to_string())?
-            .model_endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == active_endpoint_id)
-            .cloned()
-            .ok_or("model_endpoint_not_found")?;
-        (session.clone(), endpoint)
-    };
-
-    let mut active_config = candidate.runtime.settings.config.clone();
-    project_endpoint_onto_config(&mut active_config, &active_endpoint)?;
-    apply_session_sticky_key(&mut active_config, session_id);
-    // An empty selection means "follow the model default": drop the session
-    // override instead of validating it as a concrete level. Re-projecting
-    // above already restored the endpoint's own reasoning configuration.
-    let clear_override = reasoning_effort.trim().is_empty();
-    if !clear_override
-        && !supported_reasoning_levels(&active_config)
-            .iter()
-            .any(|level| level == reasoning_effort)
-    {
-        return Err("session_reasoning_effort_unsupported".to_string());
-    }
-    candidate.runtime.advance_reasoning_selection()?;
-    candidate.runtime.reasoning_effort_override = if clear_override {
-        None
-    } else {
-        Some(reasoning_effort.to_string())
-    };
-    apply_session_reasoning_override(
-        &mut active_config,
-        session_endpoint_reasoning_override(&candidate.runtime, &active_endpoint.id),
-    );
-    active_config.interaction.reasoning_selection_revision = candidate
-        .runtime
-        .settings
-        .config
-        .interaction
-        .reasoning_selection_revision;
-    apply_session_endpoint_input_override(
-        &mut active_config,
-        &candidate.runtime,
-        &active_endpoint.id,
-    );
-    apply_session_reasoning_auto_adjust(
-        &mut active_config,
-        candidate
-            .runtime
-            .endpoint_reasoning_auto_adjust
-            .get(&active_endpoint.id)
-            .copied(),
-    );
-    candidate.runtime.settings.config = active_config;
-    candidate
-        .runtime
-        .env
-        .extend(session_cached_env_values(&candidate.runtime.settings));
-    let next_route = worker_model_service_route_for_session(state, &candidate)?;
-
-    commit_model_endpoint_candidate(state, session_id, candidate, next_route, None)
+    update_session_endpoint_override(state, session_id, None, |candidate, projected| {
+        let effort = validate_session_effort(projected, reasoning_effort)?;
+        candidate.runtime.advance_reasoning_selection()?;
+        candidate.runtime.reasoning_effort_override = effort;
+        Ok(())
+    })
 }
 
-/// Shared apply path for per-endpoint session overrides: refreshes the live
-/// route of the targeted endpoint when it is active and persists the updated
-/// runtime. The override must target an endpoint in the session chain.
+fn validate_session_effort(
+    config: &ModelServiceConfig,
+    value: &str,
+) -> Result<Option<String>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let effort = value.trim();
+    if !supported_reasoning_levels(config)
+        .iter()
+        .any(|level| level == effort)
+    {
+        return Err("session_reasoning_effort_unsupported".into());
+    }
+    Ok(Some(effort.to_owned()))
+}
+
+/// Editing a preference is not a routing decision. Reproject the full batch
+/// from one directory snapshot, keeping the currently active member even if
+/// the first member is healthy. None targets the legacy Agent-wide default.
 fn update_session_endpoint_override(
     state: &AppState,
     session_id: &str,
-    endpoint_id: &str,
-    mutate: impl FnOnce(&mut WebSession) -> Result<(), String>,
+    endpoint_id: Option<&str>,
+    mutate: impl FnOnce(&mut WebSession, &ModelServiceConfig) -> Result<(), String>,
 ) -> Result<WebSessionRuntimeProfile, String> {
-    let endpoint_id = endpoint_id.to_string();
-    let (mut candidate, active_endpoint) = {
-        let sessions = state
-            .sessions
-            .lock()
-            .map_err(|_| "session_store_poisoned".to_string())?;
-        let session = sessions.get(session_id).ok_or("session_not_found")?;
-        if !session.runtime.model_endpoint_ids.contains(&endpoint_id) {
-            return Err("session_model_endpoint_not_in_chain".to_string());
-        }
-        let active_id = session
-            .runtime
-            .active_model_endpoint_id
-            .as_deref()
-            .or(session.runtime.model_endpoint_id.as_deref())
-            .ok_or("session_model_endpoint_not_bound")?;
-        let endpoint = state
-            .mem
-            .lock()
-            .map_err(|_| "mem_state_poisoned".to_string())?
-            .model_endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == active_id)
-            .cloned()
-            .ok_or("model_endpoint_not_found")?;
-        (session.clone(), endpoint)
-    };
-
-    mutate(&mut candidate)?;
-
-    // Re-project the live config when the override targets the active route so
-    // the change takes effect before the next model API request.
-    let active_id = candidate
-        .runtime
+    let mut candidate = state
+        .sessions
+        .lock()
+        .map_err(|_| "session_store_poisoned")?
+        .get(session_id)
+        .ok_or("session_not_found")?
+        .clone();
+    let runtime = &candidate.runtime;
+    let active = runtime
         .active_model_endpoint_id
-        .as_deref()
-        .or(candidate.runtime.model_endpoint_id.as_deref());
-    if active_id == Some(endpoint_id.as_str()) || candidate.runtime.active_standby().is_some() {
-        let mut active_config = candidate.runtime.settings.config.clone();
-        project_endpoint_onto_config(&mut active_config, &active_endpoint)?;
-        apply_session_sticky_key(&mut active_config, session_id);
-        apply_session_endpoint_input_override(
-            &mut active_config,
-            &candidate.runtime,
-            &active_endpoint.id,
-        );
-        apply_session_reasoning_override(
-            &mut active_config,
-            session_endpoint_reasoning_override(&candidate.runtime, &active_endpoint.id),
-        );
-        apply_session_reasoning_auto_adjust(
-            &mut active_config,
-            candidate
-                .runtime
-                .endpoint_reasoning_auto_adjust
-                .get(&active_endpoint.id)
-                .copied(),
-        );
-        candidate.runtime.settings.config = active_config;
-        candidate
-            .runtime
-            .env
-            .extend(session_cached_env_values(&candidate.runtime.settings));
+        .clone()
+        .or_else(|| runtime.model_endpoint_id.clone())
+        .ok_or("session_model_endpoint_not_bound")?;
+    let target = endpoint_id.unwrap_or(&active);
+    let mut chain = runtime.model_endpoint_ids.clone();
+    if chain.is_empty() {
+        chain.push(active.clone());
     }
-    let next_route = worker_model_service_route_for_session(state, &candidate)?;
-
-    commit_model_endpoint_candidate(state, session_id, candidate, next_route, None)
+    if !chain.iter().any(|id| id == target) {
+        return Err("session_model_endpoint_not_in_chain".into());
+    }
+    let endpoints = {
+        let mem = state.mem.lock().map_err(|_| "mem_state_poisoned")?;
+        chain
+            .iter()
+            .filter_map(|id| mem.model_endpoints.iter().find(|ep| &ep.id == id).cloned())
+            .collect::<Vec<_>>()
+    };
+    let endpoint = endpoints
+        .iter()
+        .find(|ep| ep.id == target)
+        .ok_or("model_endpoint_not_found")?;
+    let mut projected = runtime.settings.config.clone();
+    project_endpoint_onto_config(&mut projected, endpoint)?;
+    let preferred = runtime.standby_routes.preferred_attempt.clone();
+    mutate(&mut candidate, &projected)?;
+    let first = endpoints.first().ok_or("model_endpoint_not_found")?;
+    bind_endpoint_to_runtime(&mut candidate.runtime, session_id, first)?;
+    candidate.runtime.model_endpoint_ids = endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.clone())
+        .collect();
+    candidate.runtime.active_model_endpoint_id = Some(active);
+    candidate.runtime.standby_routes.preferred_attempt = preferred;
+    let route = worker_route_from_endpoints(&candidate, &endpoints)?;
+    commit_model_endpoint_candidate(state, session_id, candidate, route, None)
 }
 
 /// Per-endpoint session reasoning effort. An empty selection clears the
@@ -21847,49 +21783,34 @@ fn update_session_endpoint_reasoning_effort(
     endpoint_id: &str,
     reasoning_effort: &str,
 ) -> Result<WebSessionRuntimeProfile, String> {
-    let effort = reasoning_effort.trim().to_string();
     let endpoint_id_owned = endpoint_id.to_string();
-    update_session_endpoint_override(state, session_id, endpoint_id, |candidate| {
-        let clear_override = effort.is_empty();
-        if !clear_override {
-            // Validate against a freshly projected config for this endpoint.
-            let endpoint = state
-                .mem
-                .lock()
-                .map_err(|_| "mem_state_poisoned".to_string())?
-                .model_endpoints
-                .iter()
-                .find(|endpoint| endpoint.id == endpoint_id_owned.as_str())
-                .cloned()
-                .ok_or("model_endpoint_not_found")?;
-            let mut projected = candidate.runtime.settings.config.clone();
-            project_endpoint_onto_config(&mut projected, &endpoint)?;
-            if !supported_reasoning_levels(&projected).contains(&effort) {
-                return Err("session_reasoning_effort_unsupported".to_string());
+    update_session_endpoint_override(
+        state,
+        session_id,
+        Some(endpoint_id),
+        |candidate, projected| {
+            let effort = validate_session_effort(projected, reasoning_effort)?;
+            let runtime = &mut candidate.runtime;
+            if runtime
+                .active_model_endpoint_id
+                .as_ref()
+                .or(runtime.model_endpoint_id.as_ref())
+                == Some(&endpoint_id_owned)
+            {
+                runtime.advance_reasoning_selection()?;
             }
-        }
-        let runtime = &mut candidate.runtime;
-        if runtime
-            .active_model_endpoint_id
-            .as_ref()
-            .or(runtime.model_endpoint_id.as_ref())
-            == Some(&endpoint_id_owned)
-        {
-            runtime.advance_reasoning_selection()?;
-        }
-        if clear_override {
-            candidate
-                .runtime
-                .endpoint_reasoning_efforts
-                .remove(&endpoint_id_owned);
-        } else {
-            candidate
-                .runtime
-                .endpoint_reasoning_efforts
-                .insert(endpoint_id_owned, effort.clone());
-        }
-        Ok(())
-    })
+            if let Some(effort) = effort {
+                runtime
+                    .endpoint_reasoning_efforts
+                    .insert(endpoint_id_owned, effort);
+            } else {
+                runtime
+                    .endpoint_reasoning_efforts
+                    .remove(&endpoint_id_owned);
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Per-endpoint "allow automatic adjustment" switch. Absent means on, so the
@@ -21901,7 +21822,7 @@ fn update_session_endpoint_reasoning_auto_adjust(
     enabled: bool,
 ) -> Result<WebSessionRuntimeProfile, String> {
     let endpoint_id_owned = endpoint_id.to_string();
-    update_session_endpoint_override(state, session_id, endpoint_id, |candidate| {
+    update_session_endpoint_override(state, session_id, Some(endpoint_id), |candidate, _| {
         let runtime = &mut candidate.runtime;
         if runtime
             .active_model_endpoint_id
@@ -21942,23 +21863,31 @@ fn update_session_endpoint_max_input_tokens(
         return Err("session_max_input_tokens_invalid".to_string());
     }
     let endpoint_id_owned = endpoint_id.to_string();
-    update_session_endpoint_override(state, session_id, endpoint_id, |candidate| {
-        match max_input_tokens {
-            Some(tokens) => {
-                candidate
-                    .runtime
-                    .endpoint_max_input_tokens
-                    .insert(endpoint_id_owned, tokens);
+    update_session_endpoint_override(
+        state,
+        session_id,
+        Some(endpoint_id),
+        |candidate, projected| {
+            if max_input_tokens.is_some_and(|tokens| !supports_input_window(projected, tokens)) {
+                return Err("session_max_input_tokens_invalid".into());
             }
-            None => {
-                candidate
-                    .runtime
-                    .endpoint_max_input_tokens
-                    .remove(&endpoint_id_owned);
+            match max_input_tokens {
+                Some(tokens) => {
+                    candidate
+                        .runtime
+                        .endpoint_max_input_tokens
+                        .insert(endpoint_id_owned, tokens);
+                }
+                None => {
+                    candidate
+                        .runtime
+                        .endpoint_max_input_tokens
+                        .remove(&endpoint_id_owned);
+                }
             }
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
 }
 
 /// Applies the per-Agent "include thinking chain in context" choice to its
@@ -26005,7 +25934,13 @@ fn handle_scoped_worker_event(
                                     stored_worker.display_name = worker.display_name.clone();
                                 }
                             }
-                            session.max_llm_input_tokens = lifecycle.max_llm_input_tokens;
+                            // Worker startup can arrive after a binding edit or failover.
+                            // Only the committed active profile owns a bound input limit.
+                            if session.runtime.active_model_endpoint_id.is_none()
+                                && session.runtime.model_endpoint_id.is_none()
+                            {
+                                session.max_llm_input_tokens = lifecycle.max_llm_input_tokens;
+                            }
                         }
                     }
                     set_worker_state(state, session_id, worker_id, "ready");
@@ -28151,6 +28086,7 @@ impl WebSessionRuntimeProfile {
         profile.model_endpoint_id = runtime.model_endpoint_id.clone();
         profile.active_model_endpoint_id = runtime.active_model_endpoint_id.clone();
         profile.model_endpoint_ids = runtime.model_endpoint_ids.clone();
+        profile.reasoning_effort_override = runtime.reasoning_effort_override.clone();
         profile.endpoint_reasoning_efforts = runtime.endpoint_reasoning_efforts.clone();
         profile.endpoint_reasoning_auto_adjust = runtime.endpoint_reasoning_auto_adjust.clone();
         profile.endpoint_max_input_tokens = runtime.endpoint_max_input_tokens.clone();
@@ -28169,6 +28105,7 @@ impl WebSessionRuntimeProfile {
             endpoint_reasoning_efforts: BTreeMap::new(),
             endpoint_reasoning_auto_adjust: BTreeMap::new(),
             endpoint_max_input_tokens: BTreeMap::new(),
+            reasoning_effort_override: None,
             reasoning_effort: config.openai_compatible.reasoning_effort.clone(),
             model: config.model.clone(),
             api_protocol: config.api_protocol.label().to_string(),

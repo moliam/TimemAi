@@ -1684,6 +1684,13 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 - 连带修正 e2e 既有缺陷（Kimi 卡点解除后首次暴露）：`verifyReasoningChecks` 对每个 chip 无条件取 mark 矩形，但 `styles.css` 对 `data-enabled="false"` 的 check 用 `display:none`（矩形全 0）；`reasoningPanel()` 在 `fresh()` 后无模板、`allowed_reasoning` 为空时 7 个候选全 disabled → `r.top>=box.top` 恒假。修法：按 `data-enabled` 分流——enabled 档保留原「选中可见 + 右上角不压文字」几何断言，disabled 档断言 mark `display:none`、`.endpoint-reasoning-chip-state` 提示存在且不溢出 chip；全 disabled 是合法样本（无模板新草稿），不再要求存在选中档。
 - 验证（真实 Chrome + 隔离 Host，基线 Rust 3d753cc4 + 当前 dist）：`catalog-endpoint-e2e.mjs` **8/8 PASS**（top actions、Kimi Code save/reopen、reasoning chips/adaptive/three rows、narrow sticky、narrow reasoning、cancel discards、catalog constraints、Zhipu templates）——修复前在 Kimi 处稳定超时，其后段落从未执行到；解除后无其他被掩盖回归。
 
+## 2026-12-31 接入点默认值与 Agent 覆盖
+
+| 功能 | 归属与风险 | 回归 |
+|---|---|---|
+| 共享日常值、固定与跟随 | Web 展示与 Host 解析、保存；不能跨端点、跨 Agent 或跨轮串值 | Web 矩阵 Endpoint defaults；`web_host_tests.rs` 的 `endpoint_levels_`、`lifecycle_cannot_replace_a_bound_endpoint_context_limit`；`scripts/self_endpoint_use_acceptance.mjs` 重启验证 |
+| 同序配置更新 | Host 保留首选与活动端，Core 保留重试预算、改用已提交配置 | `session_runtime_tests.rs`；仓库外运行 `model_route_retry_loopback.mjs <binary> <port> defaults`，断言独立 Agent、清除、429 重试和备用实发、重连与活动端 |
+
 ## 2026-12-31 主动改选首选接入点优先尝试一次
 
 - 触发背景：Agent 已从旧 A 改选新 B，但旧请求 503 按 10 秒间隔重试到 100 次，同轮仍不尝试 B。根因是 Core 只在 429 后查看新路由，Host 的冷却优先选择又会跳过新首选；这是机制缺陷，不是界面显示问题。

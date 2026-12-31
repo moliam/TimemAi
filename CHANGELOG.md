@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Keep the Agent's reasoning and input limits separate for each endpoint. The header and endpoint list distinguish following the default from a fixed choice. Clearing a choice restores inheritance, and changing a standby no longer selects it or copies another endpoint's settings. In-flight calls keep their original settings; subsequent retries use the updated defaults.
 - An explicit change of an Agent's first model endpoint is tried on the next real model request, including after a 503 retry or while cooling, without interrupting a healthy response, replaying tools, or bypassing Stop. Same-preference refreshes, standby edits, and stale background probes do not consume or overwrite the choice; ordinary quota and transient backoff policies stay in force.
 - Show the actual failover route in the session profile and `self get`. Mark temporary reasoning changes only when a model adjustment affected the request, not for ordinary fallback or critical requests.
 - Report a missing model endpoint when a local mail recipient cannot start, rather than claiming delivery and waiting for a read timeout.

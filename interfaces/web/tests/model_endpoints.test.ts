@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyContextWindowChoice, savedReasoningLevel, headerReasoning, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionEnabled, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
+import { applyContextWindowChoice, savedReasoningLevel, headerReasoning, endpointReasoningChoice, sharedReasoningLevel, endpointInputWindow, endpointInputChange, capabilityModelForDraft, editEndpoint, endpointCatalogModel, effectiveAllowedReasoning, endpointCapabilityIssue, endpointCapabilityIssueMessage, endpointContextWindowWarning, endpointDraftChanged, endpointReasoningCandidates, endpointImportCommandErrorMessage, endpointImportIssueMessage, endpointLabelForProfile, endpointDraftValid, endpointMatchesProfile, endpointNameForProfile, endpointSaveErrorMessage, formatContextWindowTokens, isValidMaxLlmInputTokens, MODEL_CONTEXT_WINDOW_OPTIONS, MAX_ENDPOINT_CHAIN_LENGTH, moveEndpointInChain, nativeCompactionEnabled, nativeCompactionSupported, parseEndpointWire, REASONING_EFFORT_OPTIONS, sessionReasoningOptions, toggleAllowedReasoning, toggleEndpointInChain, toggleEndpointNativeCompaction, type ModelEndpoint } from "../src/model_endpoints";
 import { setLocale } from "../src/i18n";
 
 const endpoint = { id: "one", name: "Production", model: "gpt-4.1", api_protocol: "openai-compatible", response_protocol: "xml", base_url: "https://api.example/v1", max_llm_input_tokens: 100_000, max_llm_output_tokens: 10_000, stream: false, function_calling: true, api_key_configured: true };
@@ -979,6 +979,81 @@ describe("endpoint chain helpers", () => {
   });
 });
 
+
+describe("Agent route preferences are not shared endpoint settings", () => {
+  const route = {
+    ...endpoint, id: "backup", api_protocol: "openai-responses", model: template.model,
+    requirements: { version: 1, provider: template.provider, field_sources: {} },
+    reasoning_effort: "high", max_llm_input_tokens: 64000, max_llm_output_tokens: 32000,
+  };
+  const active = { model_endpoint_id: "primary", active_model_endpoint_id: "backup", reasoning_effort: "max" };
+  const choice = (profile = {}) => endpointReasoningChoice(profile, route, [template]);
+
+  it("does not borrow an effective scalar from a different or unidentified route", () => {
+    for (const profile of [{ reasoning_effort: "low" }, { ...active, active_model_endpoint_id: "primary" }]) {
+      expect(choice(profile)).toMatchObject({ value: "", source: "default", shared: "high", effective: "high" });
+    }
+    expect(choice(active)).toMatchObject({ value: "", effective: "max", shared: "high" });
+    expect(choice({ endpoint_reasoning_efforts: { backup: "high" } })).toMatchObject({
+      source: "fixed", value: "high", shared: "high", effective: "high",
+    });
+  });
+
+  it("retains invalid pins for clearing, skipping each unsupported layer independently", () => {
+    const stale = { endpoint_reasoning_efforts: { backup: "xhigh" } };
+    const legacy = { reasoning_effort_override: "low" };
+    expect(choice({ ...stale, ...legacy })).toMatchObject({
+      source: "invalid", value: "xhigh", effective: "low", inherited: "low", shared: "high",
+    });
+    expect(choice(legacy)).toMatchObject({ source: "legacy", value: "", effective: "low" });
+    expect(choice({ ...stale, reasoning_effort_override: "medium" })).toMatchObject({ effective: "high" });
+    expect(choice({ ...legacy, endpoint_reasoning_efforts: { backup: "max" } })).toMatchObject({
+      value: "max", effective: "max", source: "fixed", inherited: "low",
+    });
+  });
+
+  it("never guesses a first level, or injects a v1 catalog default for a legacy route", () => {
+    const empty = { ...route, reasoning_effort: null };
+    expect(sharedReasoningLevel(empty, [template])).toBe("low");
+    expect(sharedReasoningLevel({ ...empty, requirements: { ...route.requirements, version: 0 } }, [template])).toBe("");
+    const subset = { ...empty, requirements: { ...route.requirements, allowed_reasoning: ["max", "high"] } };
+    for (const catalog of [[], [template]]) {
+      const saved = endpointReasoningChoice(undefined, subset, catalog);
+      expect(saved.options).toEqual(["max", "high"]);
+      expect(saved.effective).toBe("");
+      expect(headerReasoning(undefined, "backup", 1, saved.effective, saved.options, saved.shared))
+        .toEqual({ value: "", transient: false });
+    }
+    expect(sharedReasoningLevel({ ...route, reasoning_effort: "disabled" }, [])).toBe("none");
+    expect(choice({ endpoint_reasoning_efforts: { backup: "disabled" } })).toMatchObject({ value: "none", effective: "none" });
+  });
+
+  it("restricts fixed Chat to none without hiding the same model’s Responses choices", () => {
+    const model = { ...template, model: "gpt-6-sol", protocols: [...template.protocols,
+      { ...template.protocols[0], protocol: "openai-compatible", fixed_effort: "none" }] };
+    const chat = { ...route, model: model.model, api_protocol: "openai-compatible", reasoning_effort: "disabled" };
+    const profile = { endpoint_reasoning_efforts: { backup: "high" }, reasoning_effort_override: "max" };
+    expect(endpointReasoningChoice(profile, chat, [model])).toMatchObject({
+      options: ["none"], value: "high", source: "invalid", shared: "none", effective: "none",
+    });
+    expect(endpointReasoningChoice(profile, { ...chat, api_protocol: "openai-responses" }, [model]))
+      .toMatchObject({ options: model.efforts, source: "fixed", effective: "high" });
+  });
+
+  it("takes the active input cap from the Host, validates inactive caps, and never pins on blur", () => {
+    const profile = { max_llm_input_tokens: 72000, endpoint_max_input_tokens: { backup: 199000 } };
+    const window = endpointInputWindow(route, [template], profile);
+    expect(window).toMatchObject({ min: 3000, max: 198000, effective: 64000, invalid: true, override: 199000 });
+    expect(endpointInputWindow(route, [template], { ...profile, ...active }).effective).toBe(72000);
+    expect(endpointInputWindow(route, [], profile).effective).toBe(199000);
+    for (const raw of ["64000", "2999", "198001", "4.5", "bad"]) expect(endpointInputChange(raw, window)).toBeUndefined();
+    expect(endpointInputChange("", window)).toBeNull();
+    expect(endpointInputChange("198000", window)).toBe(198000);
+    const inherited = endpointInputWindow(route, [template]);
+    expect(endpointInputChange("", inherited)).toBeUndefined();
+    expect(endpointInputChange("64000", inherited)).toBeUndefined();
+  });
+});
 
 describe("Session reasoning selector", () => {
   it("uses declared endpoint levels before catalog levels", () => {

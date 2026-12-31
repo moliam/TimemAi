@@ -77,6 +77,14 @@ For local command admission, start with `cargo test --locked -p agent_core --lib
   A transient failure does not exhaust standbys; an ordinary refresh cannot
   revive quota failures on a later transient failover. Chain reloads share a
   round-local bound independent of the number of distinct quota failures.
+  A newer batch for the same endpoint refreshes the retry in place only at
+  formal dispatch (after backoff) or before taking a standby at a final strike.
+  Metadata-only and standby edits do not rebuild the active request. A changed
+  active request reassembles tools and reasoning without resetting strikes,
+  retry budget or rate-limit state. Request downgrades survive only for the
+  same provider, model and protocol. Refreshes have a separate round-local
+  bound. Ordinary refreshes cannot restore traversed, cooled or exhausted
+  candidates. An explicit pick may start a new traversal.
 - A stable host-adapter surface for both deployment shapes: a simple synchronous
   host may call Core and render the projection directly; an asynchronous,
   reconnectable, or remote UI may place a reconnectable Bridge in front of

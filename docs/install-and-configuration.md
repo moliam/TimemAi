@@ -271,13 +271,22 @@ pruned at the next chain application and the surviving chain is persisted, so a
 deleted standby cannot wedge new requests. A chain whose entries are all gone
 keeps failing closed until a valid endpoint is selected.
 
-Below the model ID, the Web header renders only `推理：` and a Session-scoped
-reasoning selector; it does not render the API protocol there. Its choices come
-from the current model's declared supported levels. If no levels are declared,
-the field displays `无`. A selection is persisted with the Session and layered
-over compatible primary and standby route snapshots without modifying any
-shared endpoint configuration. It takes effect at the same next-model-request
-boundary as endpoint edits and switches.
+**Which reasoning setting applies?**
+
+- System settings and the shared list show the endpoint's own daily level. A
+  known model may supply a default; an unspecified level is not `none` (off).
+- The Agent's ordered list and **Model & context** in the header edit the same
+  preference for **one Agent and one endpoint**. Follow uses that endpoint's
+  default (or a compatible Agent-wide preference on older Agents). Pin fixes a
+  level, even if it matches today's default. Choose Follow to remove the pin.
+  Unsupported old choices are marked and skipped, not silently replaced.
+- The header also shows the current request's level. A temporary adjustment
+  never rewrites a saved choice. Editing an endpoint does not interrupt a request.
+
+For example, pinning the primary to `xhigh` leaves a standby following its own
+`medium`. If the standby default changes to `high`, only followers change.
+The input limit also belongs to one Agent and endpoint: clear a custom limit to
+follow the shared value. Focusing a field without editing it never pins a limit.
 
 Legacy Sessions without an ID migrate only on a unique full configuration match,
 including secrets. Diverged or ambiguous legacy configurations require explicit

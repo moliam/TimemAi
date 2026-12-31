@@ -176,6 +176,16 @@ when the count reaches zero. Direct single-turn shells use `1` while the current
 turn continues and `0` when it is finished. Session-worker hosts override this
 with the shared atomic worker runtime count.
 
+### Agent endpoint preferences
+
+`runtime_profile.reasoning_effort` describes the active configuration, never a
+default for other rows. The optional `reasoning_effort_override` is a legacy
+Agent-wide preference; `endpoint_reasoning_efforts` holds endpoint-specific
+pins. Unsupported pins remain removable. `session_endpoint_reasoning_effort_update`
+uses `reasoning_effort: ""` to remove the identified pin; `none` means off,
+not removal. A missing field is not an instruction to clear. The profile and
+`turn_projection.reasoning` remain separate even when their labels coincide.
+
 ### `core.model.endpoint_failover`
 
 `switching` describes a failed attempt, not an active-route commit. `switched`

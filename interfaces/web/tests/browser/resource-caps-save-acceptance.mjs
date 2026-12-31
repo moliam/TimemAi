@@ -224,6 +224,10 @@ async function startHost(session, resourceCaps = DEFAULT_CAPS) {
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     setSession(next) { authoritative = next; },
+    publishEndpoints(endpoints) {
+      const event = { type: 'model_endpoints_updated', endpoints };
+      for (const peer of peers) peer.send({ type: 'semantic_event', event_seq: 41, event });
+    },
     commands,
     close() { return new Promise((settle) => server.close(settle)); },
   };
@@ -424,6 +428,49 @@ async function newReasoningFlow() {
     await waitFor(() => saves().length, 'explicit save');
     assert(saves().length===1 && saves()[0].endpoint.reasoning_effort==='low' && saves()[0].endpoint.model==='manual', 'explicit effort in single command');
     console.log('PASS new endpoint: catalog, fixed protocol, manual ID, focus, preserved inputs, explicit save');
+
+    const row = (id, level, version = 1, provider = 'fixture') => ({
+      id, name: id, model: 'example', catalog_id: provider ? 'fixture/example' : null,
+      api_protocol: 'openai-responses', response_protocol: 'xml', stream: true,
+      function_calling: true, base_url: 'https://example.test/v1', api_key_configured: false,
+      http_headers: {}, request_fields: {}, allow_cross_origin_redirects: false,
+      max_llm_input_tokens: 90000, max_llm_output_tokens: 20000, reasoning_effort: level,
+      requirements: { version, provider, field_sources: {} },
+    });
+    host.publishEndpoints([
+      row('inherit', null), row('legacy', null, 0), row('custom', null, 1, null),
+      row('off', 'disabled'), row('none', 'none', 1, null),
+      { ...row('fixed', 'none'), api_protocol: 'openai-compatible' },
+    ]);
+    const editRow = async index => {
+      await waitFor(() => run(`document.querySelectorAll('.endpoint-settings-select').length === 6`), 'shared definitions');
+      await run(`document.querySelectorAll('.endpoint-settings-select')[${index}].click()`);
+      await waitFor(() => run(`!!field('.endpoint-reasoning-daily select')`), 'edit daily');
+      await run(`window.daily = field('.endpoint-reasoning-daily select'); void 0`);
+      assert(await run(`field('.endpoint-editor button.primary').disabled`), 'opening a saved endpoint is not an edit');
+    };
+    const saveEdit = async () => {
+      const count = saves().length;
+      await run(`saveDraft()`);
+      await waitFor(() => saves().length > count, 'edit command');
+      // This fixture only ACKs an upsert. Close the draft, do not claim a Host commit.
+      await run(`field('.endpoint-editor-buttons button.secondary').click()`);
+      return saves().at(-1).endpoint;
+    };
+    await editRow(0);
+    assert(await run(`!daily.value && daily.selectedOptions[0].textContent.includes('medium')`), 'v1 distinguishes inheritance from pinning the same value');
+    await run(`fill('.endpoint-reasoning-daily select','medium')`);
+    assert((await saveEdit()).reasoning_effort === 'medium', 'explicit catalog default must not serialize as null');
+    for (const [index, expected] of [[1, null], [2, null], [3, 'disabled'], [4, 'none']]) {
+      await editRow(index);
+      assert(await run(expected ? `daily.value==='none'` : `!daily.value && daily.selectedOptions[0].textContent==='未设置'`), 'no invented first level or catalog default: ' + index);
+      await run(`fill('.endpoint-editor-grid > label input[autofocus], .endpoint-editor-grid > label:first-of-type input','renamed-${index}')`);
+      const saved = await saveEdit();
+      assert(saved.reasoning_effort === expected && saved.requirements.version === (index === 1 ? 0 : 1), 'unrelated edit preserves policy and raw value: ' + index);
+    }
+    await editRow(5);
+    assert(await run(`daily.value==='none' && daily.disabled && !daily.querySelector('option[value="high"]')`), 'fixed protocol excludes other catalog efforts on edit');
+    console.log('PASS shared endpoint editor: unset, inherited, explicit defaults, legacy policy, off aliases, fixed protocol');
   } finally {
     await browser.close();
     await host.close();

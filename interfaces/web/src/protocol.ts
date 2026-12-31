@@ -306,6 +306,8 @@ export type Session = {
     active_model_endpoint_id?: string | null;
     model_endpoint_ids?: string[];
     reasoning_selection_revision?: number;
+    /** Legacy Agent-wide preference, not the effective effort of the live route. */
+    reasoning_effort_override?: string | null;
     /** Per-endpoint session reasoning selections keyed by endpoint id. */
     endpoint_reasoning_efforts?: Record<string, string>;
     /** Per-endpoint "allow automatic adjustment" opt-outs; absent means on. */

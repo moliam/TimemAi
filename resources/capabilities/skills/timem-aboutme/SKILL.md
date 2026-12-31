@@ -52,11 +52,11 @@ description: 按用户要求修改当前 Agent 的持久配置，包括添加并
 "$TIMEM_CLI" self get
 ```
 
-先看 `endpoint_id`、`model`、实际 `reasoning_effort`（有效值）、`reasoning_override`（本 Agent 的覆盖）、`reasoning_shared_default`（接入点保存档或目录默认）和 `allowed_reasoning`。只运行用户要求的那一条修改，告诉用户变更范围，等待确认卡，再回读并据实报告。确认期间状态改变则重新核对，不自动重试。新设置从下一次模型请求生效，不改变已发出的请求。没有活动接入点时不要猜目标。若仍有 `endpoint_id` 但 `revision` 为 null，绑定仍可读，共享定义不可用；不要执行 `self set` 或 `self endpoint use`，先等待绑定刷新。
+先看 `endpoint_id`、`model`、`reasoning_effort`（当前接入点的有效日常档，不是本轮临时调档）、`reasoning_override`（本 Agent 在该接入点的手选档）、`reasoning_effort_override`（历史 Agent 全局默认）、`reasoning_shared_default`（共享接入点的保存档或适用的目录默认）和 `allowed_reasoning`。只运行用户要求的那一条修改，告诉用户变更范围，等待确认卡，再回读并据实报告。确认期间状态改变则重新核对，不自动重试。新设置从下一次模型请求生效，不改变已发出的请求。没有活动接入点时不要猜目标。若仍有 `endpoint_id` 但 `revision` 为 null，绑定仍可读，共享定义不可用；不要执行 `self set` 或 `self endpoint use`，先等待绑定刷新。
 
-- `reasoning_effort`：只选返回的可用档位；`default` 清除当前接入点的覆盖。
+- `reasoning_effort`：只选返回的可用档位；`default` 只清除当前接入点的覆盖。优先用合法手选档，再用兼容的历史 Agent 全局默认，最后跟随共享默认。不兼容的偏好保留但不生效；若仍无默认则为未指定，不猜第一档。
 - `reasoning_auto_adjust`：`true` / `false`，当前接入点是否允许自动调整，和指定档位独立。
-- `max_input_tokens`：正整数或 `default`，当前接入点的输入上限，不会扩大模型真实容量。
+- `max_input_tokens`：正整数或 `default`，当前接入点的输入上限，需满足目录范围和总上下文预算；旧设置越界时保留但不生效。
 - `max_rounds`：当前 Agent 的轮数上限，1–10000 或 `unlimited`。
 
 ## 普通 Skill

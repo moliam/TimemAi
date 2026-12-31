@@ -387,8 +387,14 @@ import {
   moveEndpointInChain,
   REASONING_EFFORT_DISABLED,
   REASONING_EFFORT_OPTIONS,
+  editorDailyDefault,
+  editorPolicyDraft,
   headerReasoning,
   savedReasoningLevel,
+  endpointReasoningChoice,
+  sharedReasoningLevel,
+  endpointInputWindow,
+  endpointInputChange,
   toggleEndpointInChain,
 } from "./model_endpoints";
 import { createFrameEventQueue, inboundBudget } from "./frame_event_queue";
@@ -4879,15 +4885,22 @@ function TimemApp() {
           activeSession?.runtime_profile,
         ));
   const headerCatalog = server?.model_catalog ?? [];
-  const headerReasoningOptions = sessionReasoningOptions(headerModelEndpoint, headerCatalog);
   const headerProfile = activeSession?.runtime_profile;
+  const headerBound = !!activeEndpointId && !!headerModelEndpoint &&
+    (headerProfile?.model_endpoint_ids ?? []).includes(activeEndpointId);
+  const headerChoice = headerBound
+    ? endpointReasoningChoice(headerProfile, headerModelEndpoint, headerCatalog)
+    : undefined;
+  const headerReasoningOptions = headerChoice?.options ?? sessionReasoningOptions(headerModelEndpoint, headerCatalog);
+  const headerBaseline = headerChoice?.effective ??
+    savedReasoningLevel(headerProfile, activeEndpointId, headerModelEndpoint, headerCatalog);
   const reasoningChip = headerReasoning(
     activeSession?.turn_projection?.projection,
     activeEndpointId,
     headerProfile?.reasoning_selection_revision,
-    savedReasoningLevel(headerProfile, activeEndpointId, headerModelEndpoint, headerCatalog),
+    headerBaseline,
     headerReasoningOptions,
-    endpointCatalogModel(headerModelEndpoint, headerCatalog)?.default_effort ?? "",
+    headerChoice?.shared ?? "",
   );
   // Per-endpoint switch; absent means on (default). Read from the Host's
   // runtime profile only (never a local shadow).
@@ -4898,23 +4911,8 @@ function TimemApp() {
   const headerContextReading = activeSession ? sessionContextReading(activeSession) : undefined;
   const headerContextUsed = headerContextReading?.usage.prompt_tokens ?? 0;
   const headerContextComposition = headerContextReading?.composition;
-  const headerContextLimit = activeSession?.max_llm_input_tokens || undefined;
-  const headerContextBound =
-    !!headerModelEndpoint &&
-    (activeSession?.runtime_profile?.model_endpoint_ids ?? []).includes(
-      headerModelEndpoint.id,
-    );
-  const headerReasoningBound =
-    !!activeEndpointId &&
-    (activeSession?.runtime_profile?.model_endpoint_ids ?? []).includes(
-      activeEndpointId,
-    );
-  const headerContextOverride =
-    !!headerModelEndpoint &&
-    Object.hasOwn(
-      activeSession?.runtime_profile?.endpoint_max_input_tokens ?? {},
-      headerModelEndpoint.id,
-    );
+  const headerWindow = headerBound ? endpointInputWindow(headerModelEndpoint, headerCatalog, headerProfile) : undefined;
+  const headerContextLimit = headerWindow?.effective ?? (activeSession?.max_llm_input_tokens || undefined);
   const headerContextCompressPending = activeSession
     ? sessionContextCompressPending(activeSession)
     : false;
@@ -6211,13 +6209,14 @@ function TimemApp() {
                     endpoint={headerModelEndpoint}
                     endpointLabel={headerModelLabel}
                     reasoningOptions={headerReasoningOptions}
+                    reasoningChoice={headerChoice}
+                    contextWindow={headerWindow}
                     reasoningValue={reasoningChip.value}
                     reasoningTransient={reasoningChip.transient}
                     reasoningLocked={runtimeLocked}
                     contextUsed={headerContextUsed}
                     contextComposition={headerContextComposition}
                     contextLimit={headerContextLimit}
-                    contextOverride={headerContextOverride && headerContextBound}
                     compressPending={headerContextCompressPending}
                     buttonRef={runtimeButtonRef}
                     reasoningAutoAdjust={headerReasoningAutoAdjust}
@@ -6243,7 +6242,7 @@ function TimemApp() {
                     onReasoningChange={(effort) => {
                       if (!activeSession) return;
                       const accepted =
-                        headerReasoningBound && activeEndpointId
+                        headerBound && activeEndpointId
                           ? sendCommand({
                               type: "session_endpoint_reasoning_effort_update",
                               session_id: activeSession.session_id,
@@ -6280,7 +6279,7 @@ function TimemApp() {
                     }}
                     onContextLimitChange={(tokens) => {
                       if (!activeSession || !headerModelEndpoint) return;
-                      const accepted = headerContextBound
+                      const accepted = headerBound
                         ? sendCommand({
                             type: "session_endpoint_max_input_tokens_update",
                             session_id: activeSession.session_id,
@@ -6794,6 +6793,7 @@ function TimemApp() {
           )}
           {showRuntime && (
             <ModelEndpointPanel
+              key={activeSession?.session_id}
               panelRef={runtimePanelRef}
               server={server}
               session={activeSession}
@@ -18015,18 +18015,67 @@ function ResidentFileMeta({ sizeBytes }: { sizeBytes: number | undefined }) {
   );
 }
 
+function ReasoningPicker({
+  choice, endpointId, className, label, disabled, onChange,
+}: {
+  choice: ReturnType<typeof endpointReasoningChoice>;
+  endpointId: string;
+  className: string;
+  label: string;
+  disabled?: boolean;
+  onChange: (effort: string) => void;
+}) {
+  useT();
+  const { options, value, source, effective, shared, followsAgent, inherited } = choice;
+  const follow = followsAgent ? t("modelService.effortLegacy", { level: inherited })
+    : inherited ? t("modelService.effortFollow", { level: inherited }) : t("modelService.effortFollowUnset");
+  const hint = [
+    label,
+    t("modelService.effortShared", { level: shared || t("modelService.reasoningUnavailable") }),
+    followsAgent && t("modelService.effortAgent", { level: inherited }),
+    source === "invalid" && t("modelService.effortStale", { level: value }),
+  ].filter(Boolean).join(" · ");
+  return (
+    <select
+      className={className}
+      aria-label={label}
+      title={hint}
+      data-endpoint-id={endpointId}
+      data-source={source}
+      data-default={shared}
+      data-effective={effective}
+      disabled={disabled || (!options.length && !value)}
+      value={value}
+      onPointerDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      <option value="">{follow}</option>
+      {source === "invalid" && (
+        <option disabled value={value}>
+          {effective ? t("modelService.effortInvalid", { level: effective }) : t("modelService.effortInvalidUnset")}
+        </option>
+      )}
+      {options.map((level) => (
+        <option key={level} value={level}>{t("modelService.effortPin", { level })}</option>
+      ))}
+    </select>
+  );
+}
+
 function HeaderModelControl({
   session,
   endpoint,
   endpointLabel,
   reasoningOptions,
+  reasoningChoice,
   reasoningValue: selectedReasoning,
   reasoningTransient,
   contextComposition,
   reasoningLocked,
   contextUsed,
   contextLimit,
-  contextOverride,
+  contextWindow,
   compressPending,
   buttonRef,
   onReasoningChange,
@@ -18060,7 +18109,8 @@ function HeaderModelControl({
   onReasoningAutoAdjustChange: (enabled: boolean) => void;
   contextUsed: number;
   contextLimit: number | undefined;
-  contextOverride: boolean;
+  contextWindow?: ReturnType<typeof endpointInputWindow>;
+  reasoningChoice?: ReturnType<typeof endpointReasoningChoice>;
   compressPending: boolean;
   buttonRef: MutableRefObject<HTMLButtonElement | null>;
   onReasoningChange: (effort: string) => void;
@@ -18161,14 +18211,19 @@ function HeaderModelControl({
   };
   const compressing = compressPending || compactRequested;
   const savedLimitRef = useRef<number | undefined>(contextLimit);
+  const inputMin = contextWindow?.min ?? 1;
+  const inputMax = contextWindow?.max ?? MAX_LLM_INPUT_TOKENS_CEILING;
+  const contextOverride = contextWindow?.override !== undefined;
+  const draftOwner = `${session?.session_id}:${endpoint?.id}:${contextWindow !== undefined}`;
+  const draftOwnerRef = useRef(draftOwner);
   // Guards against duplicate submissions while one apply is in flight; the
   // Host projection (or a rejected command) clears it via the effect below.
   const appliedContextValueRef = useRef<number | undefined>(undefined);
   const draftValue = Number(lengthDraft.trim());
   const draftValid =
     Number.isInteger(draftValue) &&
-    draftValue > 0 &&
-    draftValue <= MAX_LLM_INPUT_TOKENS_CEILING;
+    draftValue >= inputMin &&
+    draftValue <= inputMax;
   const draftDirty =
     draftValid &&
     draftValue !== contextLimit &&
@@ -18178,10 +18233,12 @@ function HeaderModelControl({
     setOpen(false);
     resetDraft();
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previousLimit = savedLimitRef.current;
     savedLimitRef.current = contextLimit;
-    if (!open) {
+    const switched = draftOwnerRef.current !== draftOwner;
+    draftOwnerRef.current = draftOwner;
+    if (!open || switched) {
       setLengthDraft(contextLimit ? String(contextLimit) : "");
       return;
     }
@@ -18194,12 +18251,12 @@ function HeaderModelControl({
           : ""
         : draft,
     );
-  }, [contextLimit, open]);
+  }, [contextLimit, open, draftOwner]);
   useEffect(() => {
     // The Host projection settled (or the popover reopened); allow applying
     // the current draft again.
     appliedContextValueRef.current = undefined;
-  }, [contextLimit, open]);
+  }, [contextLimit, open, draftOwner]);
   useEffect(() => {
     if (!open) return;
     const onDocDown = (event: MouseEvent) => {
@@ -18231,12 +18288,13 @@ function HeaderModelControl({
   const controlTitle = [
     endpointName && endpointName !== collapsedName ? endpointName : "",
     collapsedName,
+    selectedReasoning && `${t("modelService.reasoningLabel")}: ${selectedReasoning}`,
     contextTitle,
   ]
     .filter(Boolean)
     .join(" · ");
   const applyContextLength = () => {
-    if (!draftValid || !draftDirty) return;
+    if (!draftValid || !draftDirty || draftOwner !== draftOwnerRef.current) return;
     appliedContextValueRef.current = draftValue;
     onContextLimitChange(draftValue);
   };
@@ -18320,7 +18378,23 @@ function HeaderModelControl({
           </div>
           <div className="header-model-popover-row">
             <span className="header-model-popover-label">{t("modelService.reasoningLabel")}</span>
-            {reasoningOptions.length > 0 ? (
+            {reasoningChoice && endpoint ? (
+              <span className="header-model-popover-model-names">
+                <ReasoningPicker
+                  choice={reasoningChoice}
+                  endpointId={endpoint.id}
+                  className="header-model-popover-select"
+                  label={t("modelService.reasoningLabel")}
+                  disabled={reasoningLocked || !session}
+                  onChange={onReasoningChange}
+                />
+                {selectedReasoning && (reasoningTransient || selectedReasoning !== reasoningChoice.effective) && (
+                  <small className="header-model-popover-muted">
+                    {t("modelService.effortCurrent", { level: selectedReasoning })}
+                  </small>
+                )}
+              </span>
+            ) : reasoningOptions.length > 0 ? (
               <select
                 className="header-model-popover-select"
                 aria-label={t("modelService.reasoningLabel")}
@@ -18328,6 +18402,7 @@ function HeaderModelControl({
                 disabled={reasoningLocked || !session}
                 onChange={(event) => onReasoningChange(event.target.value)}
               >
+                {!selectedReasoning && <option value="" disabled>{t("modelService.reasoningUnavailable")}</option>}
                 {reasoningOptions.map((effort) => (
                   <option key={effort} value={effort}>
                     {effort}
@@ -18341,7 +18416,7 @@ function HeaderModelControl({
               <input
                 type="checkbox"
                 checked={reasoningAutoAdjust}
-                disabled={reasoningLocked || !session}
+                disabled={reasoningLocked || !session || !reasoningChoice}
                 aria-label={t("headerModel.reasoningAutoAdjust")}
                 onChange={(event) => onReasoningAutoAdjustChange(event.target.checked)}
               />
@@ -18356,12 +18431,15 @@ function HeaderModelControl({
                   <input
                     type="number"
                     inputMode="numeric"
-                    min={1}
-                    max={MAX_LLM_INPUT_TOKENS_CEILING}
+                    min={inputMin}
+                    max={inputMax}
                     step={1}
                     value={lengthDraft}
                     disabled={!endpoint}
                     aria-label={t("headerModel.contextLength")}
+                    title={endpoint && contextWindow ? t(contextWindow.invalid ? "modelService.inputResetInvalid"
+                      : contextOverride ? "modelService.inputResetPinned" : "modelService.inputDefault",
+                      { tokens: endpoint.max_llm_input_tokens }) : undefined}
                     onChange={(event) => setLengthDraft(event.target.value)}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") {
@@ -18386,7 +18464,10 @@ function HeaderModelControl({
                     className="header-model-popover-action"
                     disabled={!endpoint || !contextOverride}
                     title={contextOverride ? undefined : t("headerModel.resetHint")}
-                    onClick={() => onContextLimitChange(null)}
+                    onClick={() => {
+                      resetDraft();
+                      onContextLimitChange(null);
+                    }}
                   >
                     {t("headerModel.reset")}
                   </button>
@@ -22503,6 +22584,7 @@ function EndpointSettingsPane({
         ) : (
           endpoints.map((endpoint) => {
             const selectedForDelete = selectedEndpointIds.has(endpoint.id);
+            const sharedDaily = sharedReasoningLevel(endpoint, catalog);
             const windowWarning = endpointContextWindowWarning(endpoint, endpointCatalogModel(endpoint, catalog));
             const endpointDetails = (
               <>
@@ -22522,8 +22604,8 @@ function EndpointSettingsPane({
                 </span>
                 <small>
                   {endpoint.model} · {apiProtocolShort(endpoint.api_protocol)}
-                  {endpoint.reasoning_effort
-                    ? ` · ${endpoint.reasoning_effort}`
+                  {sharedDaily
+                    ? ` · ${sharedDaily}`
                     : ""}{" "}
                   · {formatContextWindowTokens(endpoint.max_llm_input_tokens)} /{" "}
                   {endpoint.max_llm_output_tokens / 1_000}K
@@ -22855,9 +22937,9 @@ function SortableEndpointChainRow({
   index,
   current,
   onRemove,
-  reasoningValue,
-  reasoningOptions,
-  maxInputValue,
+  choice,
+  inputWindow,
+  bound,
   onReasoningChange,
   onMaxInputCommit,
 }: {
@@ -22865,20 +22947,24 @@ function SortableEndpointChainRow({
   index: number;
   current: boolean;
   onRemove: (endpointId: string) => void;
-  reasoningValue: string;
-  reasoningOptions: string[];
-  maxInputValue: string;
+  choice: ReturnType<typeof endpointReasoningChoice>;
+  inputWindow: ReturnType<typeof endpointInputWindow>;
+  bound: boolean;
   onReasoningChange: (endpointId: string, effort: string) => void;
   onMaxInputCommit: (endpointId: string, tokens: number | null) => void;
 }) {
   useT();
   const sortable = useSortable({ id: endpoint.id });
+  const maxInputValue = String(inputWindow.effective);
+  const inputHint = inputWindow.invalid ? "modelService.inputInvalid"
+    : inputWindow.override === undefined ? "modelService.inputDefault" : "modelService.inputPinned";
   return (
     <div
       ref={sortable.setNodeRef}
       {...sortable.attributes}
       {...sortable.listeners}
       role="group"
+      data-endpoint-id={endpoint.id}
       className={`endpoint-chain-row in-chain ${current ? "current" : ""} ${sortable.isDragging ? "dragging" : ""}`}
       style={{
         transform: CSS.Transform.toString(sortable.transform),
@@ -22901,49 +22987,36 @@ function SortableEndpointChainRow({
           {endpoint.model} · {apiProtocolShort(endpoint.api_protocol)}
         </small>
         <span className="endpoint-chain-tuning">
-          <select
+          <ReasoningPicker
+            choice={choice}
+            endpointId={endpoint.id}
             className="endpoint-chain-effort"
-            onPointerDown={(event) => event.stopPropagation()}
-            aria-label={t("endpoints.chainEffortLabel")}
-            title={t("endpoints.chainEffortLabel")}
-            value={reasoningValue}
-            onChange={(event) =>
-              onReasoningChange(endpoint.id, event.target.value)
-            }
-          >
-            {reasoningOptions.map((option) => (
-              <option key={option} value={option}>
-                {option}
-                {option === endpoint.reasoning_effort
-                  ? t("endpoints.defaultSuffix")
-                  : ""}
-              </option>
-            ))}
-          </select>
+            label={t("endpoints.chainEffortLabel")}
+            disabled={!bound}
+            onChange={(effort) => onReasoningChange(endpoint.id, effort)}
+          />
           <input
             type="number"
             className="endpoint-chain-maxinput"
+            disabled={!bound}
             onPointerDown={(event) => event.stopPropagation()}
             aria-label={t("endpoints.chainMaxInputLabel")}
-            title={t("endpoints.chainMaxInputLabel")}
-            min={1}
+            title={t(inputHint, { tokens: endpoint.max_llm_input_tokens })}
+            data-source={inputWindow.invalid ? "invalid" : inputWindow.override === undefined ? "default" : "fixed"}
+            min={inputWindow.min}
+            max={inputWindow.max}
             step={1}
             defaultValue={maxInputValue}
-            key={`${endpoint.id}:${maxInputValue}`}
+            key={`${endpoint.id}:${maxInputValue}:${inputWindow.override}`}
             onBlur={(event) => {
-              const raw = event.target.value.trim();
-              if (raw === "") {
-                onMaxInputCommit(endpoint.id, null);
-                return;
-              }
-              const parsed = Number(raw);
-              if (Number.isInteger(parsed) && parsed >= 1) {
-                onMaxInputCommit(endpoint.id, parsed);
-              } else {
-                event.target.value = maxInputValue;
-              }
+              const input = event.currentTarget;
+              const change = input.validity.badInput ? undefined : endpointInputChange(input.value, inputWindow);
+              // A pending or rejected edit must not masquerade as a saved cap.
+              input.value = maxInputValue;
+              if (change !== undefined) onMaxInputCommit(endpoint.id, change);
             }}
             onKeyDown={(event) => {
+              event.stopPropagation();
               if (event.key === "Enter") event.currentTarget.blur();
             }}
           />
@@ -22986,17 +23059,7 @@ function ModelEndpointPanel({
   useT();
   const endpoints = server?.model_endpoints ?? [];
   const boundChain = session?.runtime_profile?.model_endpoint_ids ?? [];
-  const chainReasoning = (endpoint: ModelEndpoint) => {
-    const catalog = server?.model_catalog ?? [];
-    const options = sessionReasoningOptions(endpoint, catalog);
-    const saved = savedReasoningLevel(session?.runtime_profile, endpoint.id, endpoint, catalog);
-    return {
-      reasoningOptions: options,
-      reasoningValue: options.includes(saved) ? saved : (options[0] ?? ""),
-    };
-  };
-  const endpointMaxInputTokens =
-    session?.runtime_profile?.endpoint_max_input_tokens ?? {};
+  const catalog = server?.model_catalog ?? [];
   const [chain, setChain] = useState<string[]>(boundChain);
   const boundChainKey = boundChain.join(",");
   useEffect(() => {
@@ -23141,7 +23204,7 @@ function ModelEndpointPanel({
               </div>
             ) : (
               endpoints.map((endpoint) => {
-                const { reasoningValue } = chainReasoning(endpoint);
+                const reasoningValue = sharedReasoningLevel(endpoint, catalog);
                 const inChain = chain.includes(endpoint.id);
                 return (
                   <button
@@ -23149,6 +23212,8 @@ function ModelEndpointPanel({
                     key={endpoint.id}
                     role="listitem"
                     aria-pressed={inChain}
+                    data-endpoint-id={endpoint.id}
+                    data-default={reasoningValue}
                     disabled={!session}
                     className={`endpoint-chain-row ${inChain ? "in-chain" : ""}`}
                     onClick={() => toggleChainMember(endpoint.id)}
@@ -23226,16 +23291,14 @@ function ModelEndpointPanel({
                 <div className="endpoint-chain-list" role="list">
                   {chainEndpoints.map((endpoint, index) => (
                     <SortableEndpointChainRow
-                      key={endpoint.id}
+                      key={`${session?.session_id}:${endpoint.id}`}
                       endpoint={endpoint}
                       index={index + 1}
                       current={endpoint.id === currentEndpointId}
                       onRemove={toggleChainMember}
-                      {...chainReasoning(endpoint)}
-                      maxInputValue={String(
-                        endpointMaxInputTokens[endpoint.id] ??
-                          endpoint.max_llm_input_tokens,
-                      )}
+                      choice={endpointReasoningChoice(session?.runtime_profile, endpoint, catalog)}
+                      inputWindow={endpointInputWindow(endpoint, catalog, session?.runtime_profile)}
+                      bound={boundChain.includes(endpoint.id)}
                       onReasoningChange={onEndpointReasoning}
                       onMaxInputCommit={onEndpointMaxInput}
                     />
@@ -23354,10 +23417,13 @@ function ModelEndpointEditor({
   const selectedProtocol = selectedModel?.protocols.find((p) => p.protocol === draft.api_protocol);
   const creation = !endpoint;
   const suggestion = creationReasoning(selectedModel, draft.api_protocol);
-  const efforts = creation ? suggestion.levels : selectedModel?.efforts;
-  const defaultDaily = creation ? suggestion.daily : selectedModel?.default_effort;
+  const fixed = selectedProtocol?.fixed_effort;
+  const efforts = creation || fixed ? suggestion.levels : selectedModel?.efforts;
+  const defaultDaily = creation ? suggestion.daily : editorDailyDefault(draft, selectedModel);
   const reasoningAvailable = draft.api_protocol === "openai-compatible" || draft.api_protocol === "openai-responses";
-  const missingDaily = creation && reasoningAvailable && !draft.reasoning_effort;
+  const wire = parseEndpointWire(wireText);
+  const wireNeedsDaily = Object.keys(wire.value?.reasoning_by_effort ?? {}).length > 0;
+  const missingDaily = (creation || wireNeedsDaily) && reasoningAvailable && !draft.reasoning_effort;
   const dailyHint = missingDaily && draft.model.trim()
     ? t(selectedModel ? "endpoints.undocumentedDaily" : "endpoints.unknownDaily") : null;
   const dailyRef = useRef<HTMLSelectElement>(null);
@@ -23367,7 +23433,7 @@ function ModelEndpointEditor({
     setContextWindowCustomMode(false);
     setDraft(current => {
       const template = catalog.find(m => m.id === id);
-      if (!creation || !template) return applyEndpointTemplate(current, template);
+      if (!creation || !template) return applyEndpointTemplate(editorPolicyDraft(current), template);
       // Picking a template explicitly selects its model, even after typing a custom ID.
       const requirements = structuredClone(current.requirements ?? initialEndpointRequirements());
       delete requirements.field_sources.model;
@@ -23376,24 +23442,27 @@ function ModelEndpointEditor({
     });
   };
   const edit = (patch: Partial<ModelEndpointDraft>) => setDraft(current => {
-    const next = editEndpoint(current, patch);
+    const changesPolicy = "reasoning_effort" in patch || "model" in patch;
+    const next = editEndpoint(changesPolicy ? editorPolicyDraft(current) : current, patch);
     return creation && next.model !== current.model ? resetCreationReasoning(next, catalog) : next;
   });
   const editRequirements = (patch: Parameters<typeof editEndpointRequirements>[1]) => setDraft(current => {
-    const next = editEndpointRequirements(current, patch);
+    const next = editEndpointRequirements(editorPolicyDraft(current), patch);
     return creation && next.requirements?.provider !== current.requirements?.provider
       ? resetCreationReasoning(next, catalog) : next;
   });
   const allowed = draft.requirements?.allowed_reasoning;
-  const daily = draft.reasoning_effort === "disabled" ? "none" : draft.reasoning_effort ?? defaultDaily;
-  const displayedAllowed = effectiveAllowedReasoning(allowed, efforts, daily);
+  const dailyChoice = draft.reasoning_effort === REASONING_EFFORT_DISABLED
+    ? "none" : draft.reasoning_effort ?? "";
+  const daily = dailyChoice || defaultDaily;
+  const displayedAllowed = effectiveAllowedReasoning(allowed, efforts, daily)
+    .filter(level => !fixed || level === fixed);
   // Candidate chips mirror the model's declared range (or the generic list for
   // unknown models). Only checked chips are enabled for this endpoint; unchecked
   // ones stay visible but are marked disabled so the panel never suggests a
   // level the session selector will not accept.
   const reasoningLevelCandidates = endpointReasoningCandidates(efforts, allowed);
   const updateAllowedReasoning = (level: string, checked: boolean) => setDraft((current) => {
-    const model = catalog.find((candidate) => candidate.provider === current.requirements?.provider && candidate.model === current.model);
     const currentDaily = current.reasoning_effort === REASONING_EFFORT_DISABLED
       ? "none"
       : current.reasoning_effort ?? defaultDaily;
@@ -23405,19 +23474,15 @@ function ModelEndpointEditor({
       level,
       checked,
     );
-    let updated = editEndpointRequirements(current, { allowed_reasoning: next.allowedReasoning });
-    // Editing a range is not consent to an undocumented daily default.
-    if (creation && (!currentDaily || (!next.allowedReasoning.includes(currentDaily) && !defaultDaily))) {
-      return editEndpoint(updated, { reasoning_effort: null });
-    }
-    if (next.dailyReasoning !== currentDaily) {
-      updated = editEndpoint(updated, {
-        reasoning_effort: next.dailyReasoning === "none" && !model
-          ? REASONING_EFFORT_DISABLED
-          : next.dailyReasoning,
-      });
-    }
-    return updated;
+    const updated = editEndpointRequirements(editorPolicyDraft(current), { allowed_reasoning: next.allowedReasoning });
+    // Do not replace an existing value (including unset) with the first
+    // remaining level. The validation message prompts an explicit selection.
+    if (!creation || !currentDaily || next.allowedReasoning.includes(currentDaily)) return updated;
+    // On creation, excluding the current level requires another explicit
+    // choice unless the documented suggestion is still available.
+    return editEndpoint(updated, {
+      reasoning_effort: defaultDaily && next.allowedReasoning.includes(defaultDaily) ? defaultDaily : null,
+    });
   });
   const providerLabels: Record<string, string> = { openai: "OpenAI", zhipu: t("endpoints.zhipu"), kimi: t("endpoints.kimi"), kimi_code: t("endpoints.kimiCode") };
   const capabilityIssue = endpointCapabilityIssue(draft, selectedModel, providers, creation ? "create" : "edit");
@@ -23455,7 +23520,8 @@ function ModelEndpointEditor({
   };
   const dailyReasoningOptions: readonly string[] = allowed != null
     ? displayedAllowed
-    : efforts ?? REASONING_EFFORT_OPTIONS;
+    : efforts ?? [...REASONING_EFFORT_OPTIONS, "none"];
+  const canInherit = !fixed && (!defaultDaily || dailyReasoningOptions.includes(defaultDaily));
   const apiKey = draft.api_key ?? "";
   const { copyState, copy, copyLabel, copyClass } = useTimedClipboardCopy(
     apiKey,
@@ -23468,7 +23534,6 @@ function ModelEndpointEditor({
   const apiKeyVisibilityLabel = showApiKey ? t("endpoints.apiKeyHide") : t("endpoints.apiKeyShow");
   const headers = structuredRecord(headerRows);
   const parsedRequestFields = parseRequestFieldRows(requestRows);
-  const wire = parseEndpointWire(wireText);
   const wireAllowed = !draft.catalog_id && !draft.requirements?.provider && draft.api_protocol === "openai-compatible";
   const wireInvalid = !wire.valid || (wire.value !== null && !wireAllowed);
   const endpointDraft = {
@@ -23495,7 +23560,14 @@ function ModelEndpointEditor({
       dailyRef.current?.scrollIntoView({ block: "center" });
       return;
     }
-    if (!saveDisabled) onSave(endpointDraft);
+    if (saveDisabled) return;
+    // Do not persist preview-only legacy provider and field ownership. A
+    // custom wire mapping, like an explicit policy edit, requires version 1.
+    if (endpoint && endpointDraft.requirements.version === 0 && !wire.value) {
+      onSave({ ...endpointDraft, requirements: endpoint.requirements });
+    } else {
+      onSave(editorPolicyDraft(endpointDraft));
+    }
   };
   return (
     <div className="endpoint-editor">
@@ -23643,8 +23715,9 @@ function ModelEndpointEditor({
               onChange={(event) => {
                 const api_protocol = event.target.value;
                 setDraft(current => {
-                  const next = changeEndpointProtocol(current, api_protocol, selectedTemplate);
-                  return creation ? resetCreationReasoning(next, catalog) : next;
+                  const next = changeEndpointProtocol(editorPolicyDraft(current), api_protocol, selectedTemplate);
+                  if (creation) return resetCreationReasoning(next, catalog);
+                  return api_protocol === "anthropic" ? editEndpoint(next, { reasoning_effort: null }) : next;
                 });
               }}
             >
@@ -23800,7 +23873,7 @@ function ModelEndpointEditor({
           )}
         </label>
         <section className="wide endpoint-reasoning-panel" aria-label={t("endpoints.reasoningSettings")}>
-          <details ref={configRef} className="endpoint-reasoning-config" hidden={creation && !reasoningAvailable}>
+          <details ref={configRef} className="endpoint-reasoning-config" hidden={!reasoningAvailable}>
             <summary><strong>{t("endpoints.configureReasoningClick")}</strong><span>{t("endpoints.configureReasoningLevels")}</span></summary>
           <fieldset className="endpoint-allowed-reasoning">
             <legend className="endpoint-reasoning-legend">{t("endpoints.allowedReasoning")}</legend>
@@ -23822,10 +23895,10 @@ function ModelEndpointEditor({
               className="endpoint-reasoning-default"
               type="button"
               aria-pressed={selectedTemplate
-                ? JSON.stringify(allowed) === JSON.stringify(creation ? efforts : selectedTemplate.efforts)
+                ? JSON.stringify(allowed) === JSON.stringify(creation || fixed ? efforts : selectedTemplate.efforts)
                 : creation && efforts ? JSON.stringify(allowed) === JSON.stringify(efforts) : allowed == null}
-              onClick={() => creation ? setDraft(current => resetCreationReasoning(current, catalog)) : selectedTemplate
-                ? setDraft((current) => restoreEndpointTemplateReasoning(current, selectedTemplate))
+              onClick={() => creation || fixed ? setDraft(current => resetCreationReasoning(editorPolicyDraft(current), catalog)) : selectedTemplate
+                ? setDraft((current) => editorPolicyDraft(restoreEndpointTemplateReasoning(current, selectedTemplate)))
                 : editRequirements({ allowed_reasoning: null })}
             >
               {t(selectedTemplate
@@ -23841,28 +23914,35 @@ function ModelEndpointEditor({
               <span>{t("endpoints.dailyReasoningLevel")}</span>
               <select
                 ref={dailyRef}
-                required={creation && reasoningAvailable}
+                required={(creation || wireNeedsDaily) && reasoningAvailable}
                 aria-invalid={missingDaily || undefined}
                 aria-describedby={dailyHint ? hintId : undefined}
-                value={creation && draft.reasoning_effort === REASONING_EFFORT_DISABLED && dailyReasoningOptions.includes("none")
-                  ? "none" : draft.reasoning_effort ?? (creation ? "" : selectedModel?.default_effort ?? dailyReasoningOptions[0] ?? "")}
-                disabled={!reasoningAvailable || (creation && !!selectedProtocol?.fixed_effort)}
+                value={dailyChoice}
+                disabled={!reasoningAvailable || (!!fixed && daily === fixed)}
                 onChange={(event) => edit({
-                  reasoning_effort: creation && !selectedModel && event.target.value === "none"
-                    ? REASONING_EFFORT_DISABLED
-                    : !creation && selectedModel?.default_effort === event.target.value ? null : event.target.value || null,
+                  reasoning_effort: !selectedModel && event.target.value === "none"
+                    ? REASONING_EFFORT_DISABLED : event.target.value || null,
                 })}
               >
-                {creation && !draft.reasoning_effort && <option value="" disabled>{t(reasoningAvailable ? "endpoints.chooseDaily" : "endpoints.unavailableDaily")}</option>}
+                {creation && !dailyChoice && <option value="" disabled>{t(reasoningAvailable ? "endpoints.chooseDaily" : "endpoints.unavailableDaily")}</option>}
+                {!creation && (!dailyChoice || canInherit) && (
+                  <option value="" disabled={!canInherit || wireNeedsDaily}>
+                    {!reasoningAvailable ? t("endpoints.unavailableDaily") : defaultDaily
+                      ? t("endpoints.inheritDaily", { level: defaultDaily }) : t("endpoints.unsetDaily")}
+                  </option>
+                )}
+                {dailyChoice && !dailyReasoningOptions.includes(dailyChoice) && <option value={dailyChoice} disabled>{dailyChoice}</option>}
                 {dailyReasoningOptions.map((effort) => (
-                  <option key={effort} value={effort}>{effort}{defaultDaily === effort && !selectedProtocol?.fixed_effort ? t("endpoints.defaultSuffix") : ""}</option>
+                  <option key={effort} value={effort}>{effort}{creation && defaultDaily === effort && !fixed ? t("endpoints.defaultSuffix") : ""}</option>
                 ))}
-                {!selectedModel && !(creation && dailyReasoningOptions.includes("none")) && !dailyReasoningOptions.includes(REASONING_EFFORT_DISABLED) && (!wire.value?.reasoning_by_effort || Object.keys(wire.value.reasoning_by_effort).length === 0) && <option value={REASONING_EFFORT_DISABLED}>{t("endpoints.reasoningEffortDisabled")}</option>}
               </select>
-              {selectedProtocol?.fixed_effort ? <small className="endpoint-constraint-note">{t("endpoints.fixedReasoningNote", { level: selectedProtocol.fixed_effort })}</small> : !creation && selectedModel?.middle_default ? <small>{t("endpoints.middleDefaultNote")}</small> : null}
+              {selectedProtocol?.fixed_effort ? <small className="endpoint-constraint-note">{t("endpoints.fixedReasoningNote", { level: selectedProtocol.fixed_effort })}</small> : !creation && defaultDaily && selectedModel?.middle_default ? <small>{t("endpoints.middleDefaultNote")}</small> : null}
             </label>
             <label className="endpoint-reasoning-adaptive">
-              <input type="checkbox" disabled={creation && (!reasoningAvailable || !!selectedProtocol?.fixed_effort)} checked={draft.requirements?.adaptive_reasoning ?? (!!daily && daily !== "none")} onChange={e => editRequirements({ adaptive_reasoning: e.target.checked })} />
+              <input type="checkbox" disabled={!reasoningAvailable || !!fixed}
+                checked={reasoningAvailable && !fixed && (draft.requirements?.adaptive_reasoning ??
+                  (draft.requirements?.version === 1 && !!daily && daily !== "none"))}
+                onChange={e => editRequirements({ adaptive_reasoning: e.target.checked })} />
               <strong>{t("endpoints.adaptiveReasoning")}</strong>
             </label>
           </div>

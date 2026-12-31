@@ -2734,7 +2734,7 @@ body {
 .endpoint-empty { padding: 22px 12px; border: 1px dashed #34515d; border-radius: 6px; color: #8198a4; text-align: center; line-height: 1.55; }
 .endpoint-note { margin: 8px 2px 0 !important; color: #d0a65d !important; font-size: 11px; }
 .endpoint-editor { margin-top: 11px; border-top: 1px solid #31505d; padding-top: 11px; }
-.endpoint-chain { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+.endpoint-chain { display: grid; grid-template-columns: 1fr 1.16fr; gap: 12px; margin-top: 12px; }
 @media (min-width: 721px) { .endpoint-menu:not(.editing) { width: min(600px, calc(100vw - 48px)); } }
 .endpoint-menu-heading > div + div { display: flex; align-items: center; gap: 6px; }
 .endpoint-chain-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 10px; border: 1px solid var(--management-border); border-radius: 7px; background: var(--management-panel-soft); }
@@ -2775,8 +2775,8 @@ button.endpoint-chain-row.in-chain:hover:not(:disabled) { border-color: var(--ma
 .endpoint-chain-model { overflow: hidden; text-overflow: ellipsis; }
 .endpoint-chain-token-cap { flex: none; }
 .endpoint-chain-token-cap { font-variant-numeric: tabular-nums; }
-.endpoint-chain-tuning { display: flex; gap: 4px; align-items: center; }
-.endpoint-chain-effort { min-width: 0; max-width: 84px; min-height: 22px; font-size: 10.5px; border: 1px solid #35505b; border-radius: 4px; background: #0d1b22; color: var(--management-text); padding: 1px 3px; }
+.endpoint-chain-tuning { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.endpoint-chain-effort { min-width: 0; max-width: 100%; min-height: 22px; font-size: 10.5px; border: 1px solid #35505b; border-radius: 4px; background: #0d1b22; color: var(--management-text); padding: 1px 3px; }
 .endpoint-chain-maxinput { width: 76px; min-height: 22px; font-size: 10.5px; border: 1px solid #35505b; border-radius: 4px; background: #0d1b22; color: var(--management-text); padding: 1px 5px; font-variant-numeric: tabular-nums; }
 .endpoint-chain-effort:focus, .endpoint-chain-maxinput:focus { border-color: #4a9c8a; outline: none; }
 :root[data-theme="light"] .endpoint-chain-effort, :root[data-theme="light"] .endpoint-chain-maxinput { border-color: #bfd0d6; background: #f7fafb; }

@@ -414,44 +414,90 @@ export function effectiveAllowedReasoning(
   return [...new Set(allowed ?? modelEfforts ?? (daily ? [daily] : []))];
 }
 
-// The Session selector must expose only explicitly known model capabilities.
-// Unlike endpoint editing, an endpoint default is not evidence that a model
-// supports a selectable set of reasoning levels.
-export function sessionReasoningOptions(
-  endpoint: ModelEndpoint | undefined,
-  catalog: readonly CatalogModel[],
-): string[] {
-  if (!endpoint) return [];
-  const model = endpointCatalogModel(endpoint, catalog);
-  return [...new Set(endpoint.requirements?.allowed_reasoning ?? model?.efforts ?? [])];
+type ReasoningEndpoint = Pick<ModelEndpoint, "api_protocol" | "reasoning_effort" | "catalog_id" | "model" | "requirements">;
+type ReasoningProfile = {
+  active_model_endpoint_id?: string | null;
+  model_endpoint_id?: string | null;
+  endpoint_reasoning_efforts?: Record<string, string>;
+  reasoning_effort_override?: string | null;
+  reasoning_effort?: string | null;
+};
+
+function displayEffort(effort?: string | null): string {
+  return effort === REASONING_EFFORT_DISABLED ? "none" : effort ?? "";
 }
 
-// Saved/default display only. Never infer the source of a live level from it.
+// A saved value alone is not evidence of selectable capabilities. A protocol
+// can further restrict the model (e.g. Chat fixed to none, Responses not fixed).
+export function sessionReasoningOptions(
+  endpoint: ReasoningEndpoint | undefined,
+  catalog: readonly CatalogModel[],
+): string[] {
+  if (!endpoint || endpoint.api_protocol === "anthropic") return [];
+  const model = endpointCatalogModel(endpoint, catalog);
+  const protocol = model?.protocols.find((item) => item.protocol === endpoint.api_protocol);
+  // Older snapshots may have no protocol descriptors at all. Once present,
+  // a missing or disabled protocol cannot borrow another adapter's choices.
+  if ((model?.protocols.length && !protocol) || protocol?.disabled_reason != null) return [];
+  const fixed = displayEffort(protocol?.fixed_effort);
+  const levels = endpoint.requirements?.allowed_reasoning ?? model?.efforts ?? [];
+  return [...new Set(levels.map(displayEffort))].filter((level) =>
+    level && (!fixed || level === fixed) && (!model || model.efforts.includes(level)),
+  );
+}
+
+export function sharedReasoningLevel(
+  endpoint: ReasoningEndpoint | undefined,
+  catalog: readonly CatalogModel[],
+  options = sessionReasoningOptions(endpoint, catalog),
+): string {
+  if (!endpoint || endpoint.api_protocol === "anthropic") return "";
+  const model = endpointCatalogModel(endpoint, catalog);
+  const configured = displayEffort(endpoint.reasoning_effort);
+  if (options.includes(configured) || (!model && endpoint.requirements?.allowed_reasoning == null)) {
+    return configured;
+  }
+  // Legacy requirements never inject the catalog default into a request.
+  const fallback = displayEffort(model?.default_effort);
+  return (endpoint.requirements?.version ?? 0) > 0 && options.includes(fallback) ? fallback : "";
+}
+
+// The picker edits a preference, not its current effect. In particular a
+// matching default can be pinned, and an invalid pin can still be cleared.
+export function endpointReasoningChoice(
+  profile: ReasoningProfile | undefined,
+  endpoint: ReasoningEndpoint & { id: string },
+  catalog: readonly CatalogModel[],
+) {
+  const options = sessionReasoningOptions(endpoint, catalog);
+  const shared = sharedReasoningLevel(endpoint, catalog, options);
+  const overrides = profile?.endpoint_reasoning_efforts;
+  const value = displayEffort(overrides && Object.hasOwn(overrides, endpoint.id) ? overrides[endpoint.id] : undefined);
+  const legacy = displayEffort(profile?.reasoning_effort_override);
+  const followsAgent = options.includes(legacy);
+  const inherited = followsAgent ? legacy : shared;
+  const active = profile?.active_model_endpoint_id ?? profile?.model_endpoint_id;
+  const projected = active === endpoint.id ? displayEffort(profile?.reasoning_effort) : "";
+  const effective = options.includes(projected) ? projected : options.includes(value) ? value : inherited;
+  const source = value ? (options.includes(value) ? "fixed" : "invalid") : followsAgent ? "legacy" : "default";
+  return { options, shared, inherited, followsAgent, value, effective, source };
+}
+
+// Header only. A legacy profile without route IDs can describe the runtime
+// itself, never an identified row of the Agent's chain.
 export function savedReasoningLevel(
-  profile:
-    | {
-        active_model_endpoint_id?: string | null;
-        model_endpoint_id?: string | null;
-        endpoint_reasoning_efforts?: Record<string, string>;
-        reasoning_effort?: string | null;
-      }
-    | undefined,
+  profile: ReasoningProfile | undefined,
   endpointId: string | null | undefined,
-  endpoint: Pick<ModelEndpoint, "reasoning_effort" | "catalog_id" | "model" | "requirements"> | undefined,
+  endpoint: ReasoningEndpoint | undefined,
   catalog: readonly CatalogModel[],
 ): string {
-  // The Host has already applied valid overrides to the active route. Its
-  // effective level outranks stale preferences left by a capability change.
-  // Never reuse it for a standby row. Older profiles may omit the route IDs.
   const activeId = profile?.active_model_endpoint_id ?? profile?.model_endpoint_id;
-  const effective = !activeId || activeId === endpointId ? profile?.reasoning_effort : undefined;
-  return (
-    effective ??
+  if (endpoint && endpointId && activeId) {
+    return endpointReasoningChoice(profile, { ...endpoint, id: endpointId }, catalog).effective;
+  }
+  return displayEffort(profile?.reasoning_effort ??
     (endpointId ? profile?.endpoint_reasoning_efforts?.[endpointId] : undefined) ??
-    endpoint?.reasoning_effort ??
-    endpointCatalogModel(endpoint, catalog)?.default_effort ??
-    ""
-  );
+    sharedReasoningLevel(endpoint, catalog));
 }
 
 // Resolve both label and tint together: neither an ineligible request nor a
@@ -465,16 +511,50 @@ export function headerReasoning(
   defaultEffort: string,
 ): { value: string; transient: boolean } {
   const live = projection?.state === "active" ? projection.reasoning : undefined;
+  const effort = displayEffort(live?.effort);
   if (
     live && endpointId && live.endpoint_id === endpointId &&
     selectionRevision !== undefined && live.selection_revision === selectionRevision &&
-    options.includes(live.effort)
+    (options.includes(effort) || effort === "none" || (!options.length && effort === saved))
   ) {
-    return { value: live.effort, transient: live.model_adjusted === true };
+    // A legacy request may disable reasoning outside the selectable levels.
+    return { value: effort, transient: options.includes(effort) && live.model_adjusted === true };
   }
-  const value = options.includes(saved) ? saved
-    : options.includes(defaultEffort) ? defaultEffort : (options[0] ?? "");
+  const value = !options.length || options.includes(saved) ? saved
+    : options.includes(defaultEffort) ? defaultEffort : "";
   return { value, transient: false };
+}
+
+export function endpointInputWindow(
+  endpoint: Pick<ModelEndpoint, "id" | "max_llm_input_tokens" | "max_llm_output_tokens" | "model" | "catalog_id" | "requirements">,
+  catalog: readonly CatalogModel[],
+  profile?: {
+    active_model_endpoint_id?: string | null;
+    model_endpoint_id?: string | null;
+    max_llm_input_tokens: number;
+    endpoint_max_input_tokens?: Record<string, number>;
+  },
+) {
+  const model = endpointCatalogModel(endpoint, catalog);
+  const min = model?.min_input ?? 1;
+  const max = model ? Math.min(model.max_input, model.context_window - endpoint.max_llm_output_tokens)
+    : MAX_LLM_INPUT_TOKENS_CEILING;
+  const overrides = profile?.endpoint_max_input_tokens;
+  const override = overrides && Object.hasOwn(overrides, endpoint.id) ? overrides[endpoint.id] : undefined;
+  const active = profile?.active_model_endpoint_id ?? profile?.model_endpoint_id;
+  const valid = override !== undefined && isValidMaxLlmInputTokens(override) && override >= min && override <= max;
+  const effective = profile && endpoint.id === active ? profile.max_llm_input_tokens
+    : valid ? override : endpoint.max_llm_input_tokens;
+  return { min, max, override, effective, invalid: override !== undefined && !valid };
+}
+
+// A blur is not an edit. Clearing an existing preference restores the shared
+// cap, even if a catalog change made that preference ineligible.
+export function endpointInputChange(raw: string, window: ReturnType<typeof endpointInputWindow>): number | null | undefined {
+  if (!raw.trim()) return window.override === undefined ? undefined : null;
+  const value = Number(raw);
+  return isValidMaxLlmInputTokens(value) && value >= window.min && value <= window.max && value !== window.effective
+    ? value : undefined;
 }
 
 const CUSTOM_REASONING_LEVEL_ORDER = ["none", ...REASONING_EFFORT_OPTIONS] as const;
@@ -542,6 +622,12 @@ export type ProviderSpec = {
   requires_catalog: boolean;
 };
 
+// An empty choice is not the same as explicitly pinning the catalog value.
+// Legacy requests do not inherit a catalog H0, even with a known preset.
+export function editorDailyDefault(draft: ModelEndpointDraft, model?: CatalogModel): string | null {
+  return draft.requirements?.version === 1 ? model?.default_effort ?? null : null;
+}
+
 export function endpointCapabilityIssue(
   draft: ModelEndpointDraft,
   model: CatalogModel | undefined,
@@ -551,7 +637,7 @@ export function endpointCapabilityIssue(
   const allowed = draft.requirements?.allowed_reasoning;
   const daily = draft.reasoning_effort === REASONING_EFFORT_DISABLED
     ? "none"
-    : draft.reasoning_effort ?? (mode === "edit" ? model?.default_effort : null);
+    : draft.reasoning_effort ?? (mode === "edit" ? editorDailyDefault(draft, model) : null);
   if (allowed != null && (!allowed.length || (daily != null && !allowed.includes(daily))))
     return { code: "daily_not_allowed" };
   const spec = providers.find((candidate) => candidate.id === draft.requirements?.provider);
@@ -728,12 +814,21 @@ export function initialEndpointRequirements(endpoint?: ModelEndpoint, catalog: r
     if (legacyRequirements?.[field] != null) fieldSources[field] = "user";
   }
   return {
-    version: 1,
+    // Keep legacy policy until an explicit change to the model or reasoning.
+    version: endpoint ? 0 : 1,
     provider: legacyRequirements?.provider ?? catalog.find((model) => model.id === endpoint?.catalog_id)?.provider,
     allowed_reasoning: legacyRequirements?.allowed_reasoning,
     adaptive_reasoning: legacyRequirements?.adaptive_reasoning,
     field_sources: fieldSources,
   };
+}
+
+// The editor derives a provider and field ownership to preview legacy presets.
+// These conveniences must not leak into unrelated saves of legacy endpoints.
+export function editorPolicyDraft(draft: ModelEndpointDraft): ModelEndpointDraft {
+  return draft.requirements?.version === 0
+    ? { ...draft, requirements: { ...draft.requirements, version: 1 } }
+    : draft;
 }
 
 export function editEndpoint(draft: ModelEndpointDraft, patch: Partial<ModelEndpointDraft>): ModelEndpointDraft {

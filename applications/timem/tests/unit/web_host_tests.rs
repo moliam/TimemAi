@@ -13750,6 +13750,7 @@ fn test_runtime_settings() -> RuntimeSettings {
 
 fn test_runtime_profile() -> WebSessionRuntimeProfile {
     WebSessionRuntimeProfile {
+        reasoning_effort_override: None,
         reasoning_selection_revision: 0,
         model_endpoint_id: None,
         active_model_endpoint_id: None,
@@ -17128,6 +17129,38 @@ fn turn_finished_wire_timestamp_is_the_persisted_stats_timestamp() {
         })
         .collect::<Vec<_>>();
     assert_eq!(stats_times, vec![wire as i64]);
+}
+
+#[test]
+fn lifecycle_cannot_replace_a_bound_endpoint_context_limit() {
+    let state = routing_test_state();
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        let session = sessions.get_mut("session_a").unwrap();
+        session.runtime.model_endpoint_id = Some("a".into());
+        session.runtime.active_model_endpoint_id = Some("b".into());
+        session.runtime_profile = WebSessionRuntimeProfile::from_runtime(&session.runtime);
+        session.runtime_profile.max_llm_input_tokens = 91_000;
+        session.max_llm_input_tokens = 91_000;
+    }
+    let lifecycle = core_initialized_topic_event(
+        "session_a",
+        &CoreProfile {
+            model: "earlier-model".into(),
+        },
+        "xml",
+        128_000,
+        50,
+        6,
+        0,
+    );
+    handle_worker_event(
+        &state,
+        "session_a",
+        CoreSessionWorkerEvent::Topics(vec![lifecycle]),
+    );
+    let sessions = state.sessions.lock().unwrap();
+    assert_eq!(sessions["session_a"].max_llm_input_tokens, 91_000);
 }
 
 #[test]
@@ -22535,6 +22568,10 @@ struct PreferredEndpointBoundary {
 
 impl PreferredEndpointBoundary {
     fn new(first_error: Option<&'static str>) -> Self {
+        Self::with_repairs(first_error, 0)
+    }
+
+    fn with_repairs(first_error: Option<&'static str>, protocol_repair_calls: usize) -> Self {
         let state = routing_test_state();
         let root = std::env::temp_dir().join(unique_web_id("timem_web_preferred_retry"));
         set_test_mem(&state, root.clone(), ".test_mem");
@@ -22549,7 +22586,7 @@ impl PreferredEndpointBoundary {
                 entered,
                 release,
                 calls: 0,
-                protocol_repair_calls: 0,
+                protocol_repair_calls,
                 first_error,
                 rate_limited_models: Vec::new(),
             },
@@ -22606,11 +22643,390 @@ impl PreferredEndpointBoundary {
         );
     }
 
+    fn profile(&self) -> WebSessionRuntimeProfile {
+        self.state.sessions.lock().unwrap()[&self.session_id]
+            .runtime_profile
+            .clone()
+    }
+
+    fn current(&self) -> Value {
+        endpoint_authoring::execute_scoped(
+            &self.state,
+            &self.session_id,
+            agent_core::endpoint::Command::Current,
+        )
+        .unwrap()
+    }
+
+    fn pick(&self, id: &str, effort: &str) -> Result<(), String> {
+        handle_command(
+            &self.state,
+            TEST_PORT,
+            ClientCommand::SessionEndpointReasoningEffortUpdate {
+                session_id: self.session_id.clone(),
+                endpoint_id: id.into(),
+                reasoning_effort: effort.into(),
+            },
+        )
+        .map(|_| ())
+    }
+
+    fn window(&self, id: &str, max_input_tokens: Option<u32>) -> Result<(), String> {
+        handle_command(
+            &self.state,
+            TEST_PORT,
+            ClientCommand::SessionEndpointMaxInputTokensUpdate {
+                session_id: self.session_id.clone(),
+                endpoint_id: id.into(),
+                max_input_tokens,
+            },
+        )
+        .map(|_| ())
+    }
+
+    fn expect_effort(&self, n: usize, id: &str, effort: &str) -> ModelServiceConfig {
+        self.expect_request(n, id);
+        for (sid, context, worker, event) in drain_worker_events(&self.state) {
+            handle_scoped_worker_event(&self.state, &sid, &context, &worker, event);
+        }
+        let config = self.captured.lock().unwrap()[n - 1].clone();
+        agent_core::model_requirements::validate_config(&config).unwrap();
+        let profile = self.profile();
+        let current = self.current();
+        assert_eq!(
+            config.openai_compatible.reasoning_effort.as_deref(),
+            Some(effort)
+        );
+        assert_eq!(profile.active_model_endpoint_id.as_deref(), Some(id));
+        assert_eq!(profile.model, config.model);
+        assert_eq!(
+            profile.reasoning_effort,
+            config.openai_compatible.reasoning_effort
+        );
+        assert_eq!(
+            profile.reasoning_selection_revision,
+            config.interaction.reasoning_selection_revision
+        );
+        assert_eq!(profile.max_llm_input_tokens, config.max_llm_input_tokens);
+        assert_eq!(current["endpoint_id"], id);
+        assert_eq!(current["model"], config.model);
+        assert_eq!(current["reasoning_effort"], effort);
+        assert_eq!(current["max_input_tokens"], config.max_llm_input_tokens);
+        assert_eq!(
+            current["reasoning_auto_adjust"],
+            config.interaction.reasoning_auto_adjust
+        );
+        config
+    }
+
     fn shutdown(&self) {
         let manager = std::mem::take(&mut *self.state.manager.lock().unwrap());
         manager.shutdown_all().unwrap();
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn endpoint_levels_failover_preserves_active_edits_and_restores_durable_primary() {
+    let (_home, restarted) = restore_sandbox("endpoint_levels_restore");
+    let boundary =
+        PreferredEndpointBoundary::with_repairs(Some("model_http_401: invalid credentials"), 4);
+    let state = &boundary.state;
+    let id = &boundary.session_id;
+    let (a, b) = (BOUNDARY_A, BOUNDARY_B);
+    boundary.apply_chain(a, b);
+    let store = current_session_store(state).unwrap();
+    let stored = || store.load_session(id).unwrap().unwrap();
+    let auto = |enabled| {
+        handle_command(
+            state,
+            TEST_PORT,
+            ClientCommand::SessionEndpointReasoningAutoAdjustUpdate {
+                session_id: id.clone(),
+                endpoint_id: b.into(),
+                enabled,
+            },
+        )
+        .unwrap();
+    };
+    // 401 fails over without cooling A: a new Turn could legitimately reselect A.
+    // Keep the edits and their actual dispatches inside this one Turn.
+    submit_turn(state, id, "edit after failover".into()).unwrap();
+    boundary.expect_effort(1, a, "medium");
+    boundary.resume.send(()).unwrap();
+    let standby = boundary.expect_effort(2, b, "low");
+    let before = standby.interaction.reasoning_selection_revision;
+    boundary.pick(a, "high").unwrap();
+    boundary.window(a, Some(28_000)).unwrap();
+    assert_eq!(boundary.profile().reasoning_selection_revision, before);
+    assert_eq!(boundary.current()["reasoning_shared_default"], "low");
+    assert!(boundary.current()["reasoning_override"].is_null());
+    boundary.resume.send(()).unwrap();
+    let unchanged = boundary.expect_effort(3, b, "low");
+    assert_eq!(unchanged.max_llm_input_tokens, 64_000);
+    assert!(unchanged.interaction.reasoning_auto_adjust);
+    assert_eq!(unchanged.interaction.reasoning_selection_revision, before);
+
+    boundary.pick(b, "high").unwrap();
+    let selected = boundary.profile().reasoning_selection_revision;
+    assert!(selected > before);
+    auto(false);
+    let disabled = boundary.profile().reasoning_selection_revision;
+    assert!(disabled > selected);
+    boundary.window(b, Some(52_000)).unwrap();
+    boundary.resume.send(()).unwrap();
+    let edited = boundary.expect_effort(4, b, "high");
+    assert_eq!(edited.interaction.reasoning_selection_revision, disabled);
+    assert!(!edited.interaction.reasoning_auto_adjust);
+    assert_eq!(edited.max_llm_input_tokens, 52_000);
+    let view = boundary.current();
+    assert_eq!(view["reasoning_override"], "high");
+    assert_eq!(view["reasoning_shared_default"], "low");
+    assert_eq!(view["input_override"], 52_000);
+    let saved = stored();
+    assert_eq!(saved.model_endpoint_id.as_deref(), Some(a));
+    assert_eq!(saved.model_endpoint_ids, [a, b]);
+    assert_eq!(saved.profile.model, "boundary-model-a");
+    assert_eq!(saved.env["TIMEM_MODEL"], "boundary-model-a");
+    assert_eq!(saved.env["TIMEM_REASONING_EFFORT"], "high");
+    assert_eq!(saved.env["TIMEM_MAX_LLM_INPUT"], "28000");
+    assert_eq!(saved.endpoint_reasoning_efforts[b], "high");
+    assert!(!saved.endpoint_reasoning_auto_adjust[b]);
+    assert_eq!(saved.endpoint_max_input_tokens[b], 52_000);
+
+    boundary.pick(b, "").unwrap();
+    boundary.resume.send(()).unwrap();
+    let cleared = boundary.expect_effort(5, b, "low");
+    assert!(cleared.interaction.reasoning_selection_revision > disabled);
+    assert!(!cleared.interaction.reasoning_auto_adjust);
+    assert_eq!(cleared.max_llm_input_tokens, 52_000);
+    assert!(boundary.current()["reasoning_override"].is_null());
+    boundary.resume.send(()).unwrap();
+    drive_endpoint_boundary_turn_until_ready(state, id);
+    assert_eq!(state.sessions.lock().unwrap()[id].turns.len(), 1);
+    assert_eq!(boundary.captured.lock().unwrap().len(), 5);
+    let saved = stored();
+    assert_eq!(saved.endpoint_reasoning_efforts[a], "high");
+    assert!(!saved.endpoint_reasoning_efforts.contains_key(b));
+    assert!(saved.reasoning_effort_override.is_none());
+    assert_eq!(saved.env["TIMEM_MODEL"], "boundary-model-a");
+    assert_eq!(saved.env["TIMEM_REASONING_EFFORT"], "high");
+
+    // Reload the actual row and endpoint directory, never the previous live route.
+    std::mem::take(&mut *state.manager.lock().unwrap())
+        .shutdown_all()
+        .unwrap();
+    set_test_mem(&restarted, boundary.root.clone(), ".test_mem");
+    assert_eq!(restore_stored_sessions(&restarted).unwrap(), 1);
+    let route = {
+        let sessions = restarted.sessions.lock().unwrap();
+        let restored = &sessions[id];
+        assert_eq!(
+            restored.runtime_profile.active_model_endpoint_id.as_deref(),
+            Some(a)
+        );
+        assert_eq!(restored.runtime_profile.model_endpoint_ids, [a, b]);
+        worker_model_service_route_for_session(&restarted, restored).unwrap()
+    };
+    assert_eq!(route.config.model, "boundary-model-a");
+    assert_eq!(
+        route.config.openai_compatible.reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert!(route.config.interaction.reasoning_auto_adjust);
+    assert_eq!(route.config.max_llm_input_tokens, 28_000);
+    assert_eq!(route.failover.len(), 1);
+    let fallback = &route.failover[0];
+    assert_eq!(fallback.model, "boundary-model-b");
+    assert_eq!(
+        fallback.openai_compatible.reasoning_effort.as_deref(),
+        Some("low")
+    );
+    assert!(!fallback.interaction.reasoning_auto_adjust);
+    assert_eq!(fallback.max_llm_input_tokens, 52_000);
+    let view =
+        endpoint_authoring::execute_scoped(&restarted, id, agent_core::endpoint::Command::Current)
+            .unwrap();
+    assert_eq!(view["reasoning_shared_default"], "medium");
+    assert_eq!(view["reasoning_override"], "high");
+    assert_eq!(view["reasoning_effort"], "high");
+    std::mem::take(&mut *restarted.manager.lock().unwrap())
+        .shutdown_all()
+        .unwrap();
+    boundary.shutdown();
+}
+
+#[test]
+fn endpoint_levels_stale_preference_inherits_legacy_then_shared_default() {
+    let boundary = PreferredEndpointBoundary::with_repairs(None, 4);
+    let state = &boundary.state;
+    let id = &boundary.session_id;
+    let a = BOUNDARY_A;
+    let legacy = |effort: &str| {
+        handle_command(
+            state,
+            TEST_PORT,
+            ClientCommand::SessionReasoningEffortUpdate {
+                session_id: id.clone(),
+                reasoning_effort: effort.into(),
+            },
+        )
+        .unwrap();
+    };
+    let publish = |endpoint: ModelEndpointInput| {
+        handle_command(
+            state,
+            TEST_PORT,
+            ClientCommand::ModelEndpointUpsert {
+                endpoint: Box::new(endpoint),
+            },
+        )
+        .unwrap();
+    };
+    legacy("high");
+    // Pin even when the value happens to match the shared default.
+    boundary.pick(a, "medium").unwrap();
+    submit_turn(state, id, "track explicit and inherited levels".into()).unwrap();
+    boundary.expect_effort(1, a, "medium");
+    publish(endpoint_boundary_input(a, "high"));
+    boundary.resume.send(()).unwrap();
+    boundary.expect_effort(2, a, "medium");
+    assert_eq!(boundary.current()["reasoning_shared_default"], "high");
+
+    let mut restricted = endpoint_boundary_input(a, "low");
+    restricted.requirements.allowed_reasoning = Some(vec!["low".into(), "high".into()]);
+    publish(restricted);
+    boundary.resume.send(()).unwrap();
+    boundary.expect_effort(3, a, "high");
+    let current = boundary.current();
+    assert_eq!(current["reasoning_shared_default"], "low");
+    assert_eq!(current["reasoning_override"], "medium");
+    assert_eq!(current["reasoning_effort_override"], "high");
+    assert_eq!(
+        boundary.profile().reasoning_effort_override.as_deref(),
+        Some("high")
+    );
+    let stored = current_session_store(state)
+        .unwrap()
+        .load_session(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.endpoint_reasoning_efforts[a], "medium");
+    assert_eq!(stored.reasoning_effort_override.as_deref(), Some("high"));
+    boundary.pick(a, "").unwrap();
+    boundary.resume.send(()).unwrap();
+    boundary.expect_effort(4, a, "high");
+    assert!(boundary.current()["reasoning_override"].is_null());
+    legacy("");
+    boundary.resume.send(()).unwrap();
+    boundary.expect_effort(5, a, "low");
+    assert!(boundary.profile().reasoning_effort_override.is_none());
+    assert!(boundary.current()["reasoning_effort_override"].is_null());
+    boundary.resume.send(()).unwrap();
+    drive_endpoint_boundary_turn_until_ready(state, id);
+    let stored = current_session_store(state)
+        .unwrap()
+        .load_session(id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.endpoint_reasoning_efforts.is_empty());
+    assert!(stored.reasoning_effort_override.is_none());
+    boundary.shutdown();
+}
+
+#[test]
+fn endpoint_levels_fixed_chat_and_catalog_window_skip_stale_overrides() {
+    let boundary = PreferredEndpointBoundary::new(None);
+    let state = &boundary.state;
+    let id = &boundary.session_id;
+    let a = BOUNDARY_A;
+    let sol = agent_core::model_catalog::models()
+        .iter()
+        .find(|m| m.id == "openai/gpt-6-sol")
+        .unwrap();
+    let too_large = sol.max_input + 1;
+    boundary.pick(a, "high").unwrap();
+    boundary.window(a, Some(too_large)).unwrap();
+    let mut chat = endpoint_boundary_input(a, "none");
+    chat.model = sol.model.clone();
+    chat.catalog_id = Some(sol.id.clone());
+    chat.requirements.provider = Some(sol.provider.clone());
+    chat.requirements.allowed_reasoning = None;
+    chat.max_llm_input_tokens = 120_000;
+    chat.max_llm_output_tokens = 30_000;
+    // Publish the actual Host change without scheduling a network capability probe.
+    let replace = |input: ModelEndpointInput| {
+        let old = model_endpoint_config(state, a).unwrap();
+        upsert_model_endpoint(state, input).unwrap();
+        let updated = model_endpoint_config(state, a).unwrap();
+        publish_endpoint_change(state, Some(&old), &updated).unwrap();
+    };
+    replace(chat.clone());
+    assert_eq!(
+        boundary.pick(a, "high").unwrap_err(),
+        "session_reasoning_effort_unsupported"
+    );
+    for invalid in [sol.min_input - 1, too_large] {
+        assert_eq!(
+            boundary.window(a, Some(invalid)).unwrap_err(),
+            "session_max_input_tokens_invalid"
+        );
+    }
+    submit_turn(state, id, "fixed Chat effort".into()).unwrap();
+    let sent = boundary.expect_effort(1, a, "none");
+    assert_eq!(sent.max_llm_input_tokens, 120_000);
+    let current = boundary.current();
+    assert_eq!(current["allowed_reasoning"], json!(["none"]));
+    assert_eq!(current["reasoning_override"], "high");
+    assert_eq!(current["input_override"], too_large);
+    assert_eq!(boundary.profile().endpoint_max_input_tokens[a], too_large);
+    let stored = current_session_store(state)
+        .unwrap()
+        .load_session(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.endpoint_reasoning_efforts[a], "high");
+    assert_eq!(stored.endpoint_max_input_tokens[a], too_large);
+    boundary.resume.send(()).unwrap();
+    drive_endpoint_boundary_turn_until_ready(state, id);
+
+    // The same saved high becomes usable under Responses; the window does not.
+    chat.api_protocol = "openai-responses".into();
+    replace(chat.clone());
+    submit_turn(state, id, "Responses effort".into()).unwrap();
+    let responses = boundary.expect_effort(2, a, "high");
+    assert_eq!(responses.api_protocol.label(), "openai-responses");
+    assert_eq!(responses.max_llm_input_tokens, 120_000);
+    assert_eq!(boundary.current()["reasoning_shared_default"], "none");
+    boundary.resume.send(()).unwrap();
+    drive_endpoint_boundary_turn_until_ready(state, id);
+    boundary.window(a, Some(sol.max_input)).unwrap();
+    assert_eq!(boundary.profile().max_llm_input_tokens, sol.max_input);
+    boundary.window(a, None).unwrap();
+    assert_eq!(boundary.profile().max_llm_input_tokens, 120_000);
+    assert!(boundary.current()["input_override"].is_null());
+
+    // Catalog fallback is a displayed default, not a persisted Agent pin.
+    boundary.pick(a, "").unwrap();
+    chat.reasoning_effort = None;
+    replace(chat);
+    let current = boundary.current();
+    assert_eq!(current["reasoning_catalog_default"], sol.default_effort);
+    assert_eq!(current["reasoning_shared_default"], sol.default_effort);
+    assert_eq!(current["reasoning_effort"], sol.default_effort);
+    assert!(current["reasoning_override"].is_null());
+    assert!(boundary.profile().reasoning_effort.is_none());
+    let mut custom = endpoint_boundary_input(a, "medium");
+    custom.reasoning_effort = None;
+    replace(custom);
+    let current = boundary.current();
+    assert_eq!(current["allowed_reasoning"], json!(["medium", "high"]));
+    assert!(
+        current["reasoning_effort"].is_null(),
+        "never choose the first allowed level"
+    );
+    assert!(current["reasoning_shared_default"].is_null());
+    boundary.shutdown();
 }
 
 #[test]

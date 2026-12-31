@@ -56,21 +56,19 @@ fn summary(base: &ModelServiceConfig, ep: &ModelEndpointConfig) -> Result<Value,
         "api_key_configured":!ep.api_key.is_empty(),
         "revision":revision(ep)?,
         "allowed_reasoning":supported_reasoning_levels(&projected),
-        "reasoning_shared_default":shared_default_reasoning(&projected)?,
+        "reasoning_shared_default":shared_default_reasoning(&projected),
     }))
 }
 
-/// The endpoint's own saved level, else the catalog default. `None` when the
-/// model has neither (reported as "follow the model"); a catalog lookup
-/// failure is an error, not a hidden empty value.
-fn shared_default_reasoning(config: &ModelServiceConfig) -> Result<Option<String>, String> {
-    if let Some(saved) = config.openai_compatible.reasoning_effort.as_deref() {
-        return Ok(Some(saved.to_string()));
-    }
-    // `capabilities` is an Option, not a Result: an unknown model simply has
-    // no catalog default, which the Agent reports as "follow the model".
-    Ok(agent_core::model_requirements::capabilities(config)
-        .map(|model| model.default_effort.to_string()))
+/// A shared choice is not the active Agent's preference. Legacy endpoints
+/// without a saved effort leave the level unspecified, even for known models.
+fn shared_default_reasoning(config: &ModelServiceConfig) -> Option<String> {
+    config
+        .openai_compatible
+        .reasoning_effort
+        .as_deref()
+        .map(|level| reasoning_level_label(level).to_owned())
+        .or_else(|| catalog_reasoning_default(config))
 }
 
 fn inspect(ep: &ModelEndpointConfig) -> Result<Value, String> {
@@ -404,6 +402,7 @@ struct EndpointView {
     max_input_tokens: u32,
     chain: Vec<String>,
     bound_override: Option<String>,
+    reasoning_effort_override: Option<String>,
     candidate_override: Option<String>,
     auto_adjust: Option<bool>,
     input_override: Option<u32>,
@@ -448,10 +447,7 @@ fn endpoint_view(
                 })
                 .clone(),
             catalog_default: standby.map_or_else(
-                || {
-                    agent_core::model_requirements::capabilities(config)
-                        .map(|model| model.default_effort.clone())
-                },
+                || catalog_reasoning_default(config),
                 |route| route.catalog_default.clone(),
             ),
             allowed_reasoning: standby.map_or_else(
@@ -462,6 +458,7 @@ fn endpoint_view(
                 route.profile.max_llm_input_tokens
             }),
             chain: runtime.model_endpoint_ids.clone(),
+            reasoning_effort_override: runtime.reasoning_effort_override.clone(),
             bound_override: id.and_then(|id| runtime.endpoint_reasoning_efforts.get(id).cloned()),
             candidate_override: candidate
                 .and_then(|id| runtime.endpoint_reasoning_efforts.get(id).cloned()),
@@ -493,13 +490,17 @@ fn current_view(
     // definition. In particular a standby must never inherit the primary's H0.
     // The bound effort already includes any *supported* override. Retain a
     // now-unsupported preference separately, never report it as effective.
-    let effective = view.bound_effort.as_ref().or(view.catalog_default.as_ref());
+    let effective = view
+        .bound_effort
+        .as_deref()
+        .or(view.catalog_default.as_deref())
+        .map(reasoning_level_label);
     // The shared default (what a fresh binding of this endpoint would use) is
     // reported separately so the Agent can tell an override from a default.
     let shared_default = if let Some(ep) = shared {
         let mut projected = config.clone();
         project_endpoint_onto_config(&mut projected, ep)?;
-        shared_default_reasoning(&projected)?
+        shared_default_reasoning(&projected)
     } else {
         None
     };
@@ -508,6 +509,7 @@ fn current_view(
         "model_endpoint_ids":view.chain,
         "reasoning_effort":effective,
         "reasoning_override":override_level,
+        "reasoning_effort_override":view.reasoning_effort_override,
         "reasoning_shared_default":shared_default,
         "reasoning_catalog_default":view.catalog_default,
         "allowed_reasoning":view.allowed_reasoning,
@@ -697,6 +699,7 @@ fn candidate_view(
     let ep = candidate.ok_or("model_endpoint_not_found")?;
     let mut row = summary(&view.config, ep)?;
     row["reasoning_override"] = json!(view.candidate_override);
+    row["reasoning_effort_override"] = json!(view.reasoning_effort_override);
     Ok(row)
 }
 
