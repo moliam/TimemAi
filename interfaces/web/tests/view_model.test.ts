@@ -516,7 +516,7 @@ describe("web topic view model", () => {
   });
 
   it("uses the worker resolution to retire a timem-aboutme confirmation across reconnect", () => {
-    const waiting = { ...topic("core.user.endpoint.request", { request_id: "ep-1" }, "waiting_user_with_timeout"), worker_id: "primary" };
+    const waiting = { ...topic("core.user.endpoint.request", { request_id: "ep-1", request: { message: "MCP: demo → on" } }, "waiting_user_with_timeout"), worker_id: "primary" };
     const resolved = { ...topic("core.user.endpoint.resolved", { request_id: "ep-1", accepted: false }), worker_id: "primary" };
     const active = session("session_1");
     const asEvent = (value: CoreTopicEvent, event_id: string): WebTurnEvent => ({
@@ -525,6 +525,10 @@ describe("web topic view model", () => {
     active.turns = [{ ...turn("turn_1"), state: "working", events: [asEvent(waiting, "pending")] }];
     const decisions = decisionsFromSessions([active]);
     expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ title: "确认配置变更", detail: "MCP: demo → on" });
+    setLocale("en");
+    expect(decisionsFromSessions([active])[0].title).toBe("Confirm settings change");
+    setLocale("zh");
     expect(resolveEndpointDecision(decisions, { ...resolved, worker_id: "other" })).toEqual(decisions);
     expect(resolveEndpointDecision(decisions, resolved)).toEqual([]);
     active.turns[0].events.push(asEvent(resolved, "expired"));

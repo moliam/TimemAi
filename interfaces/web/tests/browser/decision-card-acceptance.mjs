@@ -326,10 +326,31 @@ async function main() {
     endpointTopic("core.user.endpoint.resolved", { request_id: id }, "tev-endpoint-resolved");
     await waitFor(() => browser.evaluate(`!${endpoint}`), "Host clears endpoint approval");
 
+    // MCP and Skill changes share this topic. Never describe them as model endpoint writes.
+    for (const [request_id, message] of [["change-mcp", "MCP: demo → on"], ["change-skill", "Skill: notes → off"]]) {
+      endpointTopic(topic, { request_id, kind: "endpoint_write", request: { message } }, `tev-${request_id}`);
+      await waitFor(() => browser.evaluate(`!!${endpoint}`), "settings card rendered");
+      assert(await browser.evaluate(`(() => {
+        const card = ${endpoint};
+        const heading = card.querySelector('h2').textContent;
+        const detail = card.querySelector('pre');
+        const actions = [...card.querySelectorAll('button')];
+        return ['确认配置变更','Confirm settings change'].includes(heading) && card.getAttribute('aria-label') === heading
+          && detail.textContent === ${JSON.stringify(message)} && detail.id && actions.length === 2
+          && actions.every(b => b.getAttribute('aria-describedby') === detail.id && b.getAttribute('aria-label') === b.textContent);
+      })()`), `settings title and accessible change for ${request_id}`);
+      await browser.evaluate(`${endpoint}.querySelector('.secondary').click()`);
+      const rejection = await waitFor(() => replies(host).find(r => r.request_id === request_id), 'settings rejection');
+      assert(rejection.decision === 'decline' && rejection.topic_name === topic, 'one scoped rejection');
+      endpointTopic('core.user.endpoint.resolved', { request_id }, `resolved-${request_id}`);
+      await waitFor(() => browser.evaluate(`!${endpoint}`), 'settings card removed');
+    }
+    console.log('PASS settings confirmation: MCP/Skill title, details and scoped denial');
+
     // 5. The Host finishing the turn clears the card.
     host.send({ type: "turn_finished", session_id: SESSION, turn_id: TURN, outcome: { completion: {}, text: "" } });
     await waitFor(async () => (await browser.evaluate(cardState)).count === 0, "card removed on turn_finished");
-    assert(replies(host).length === 2, "turn_finished sends no reply");
+    assert(replies(host).length === 4, "turn_finished sends no reply");
     console.log("PASS decision-card acceptance: visible while work panel collapsed, Allow locks card + one reply, no duplicate on expand/collapse, dark/light 1280/390 geometry, cleared by turn_finished");
   } finally {
     await browser.close();
