@@ -8579,7 +8579,15 @@ done
         assert!(!disabled
             .rendered_prompt
             .contains("## Current MCP Capabilities"));
-        assert!(disabled.rendered_prompt.contains("MCP update:"));
+        assert!(!disabled.rendered_prompt.contains(INSTRUCTIONS));
+        let removal_notice = format!("MCP update: actions no longer available: {TOOL}.");
+        if mode == ToolCallMode::Native {
+            // Native exposes current capabilities solely through request tools,
+            // not the historical Inline MCP update slices.
+            assert!(!disabled.rendered_prompt.contains("MCP update:"));
+        } else {
+            assert!(disabled.rendered_prompt.contains(&removal_notice));
+        }
         respond(
             "finish",
             "task_finished",
