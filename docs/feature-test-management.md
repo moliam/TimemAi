@@ -1688,7 +1688,7 @@ Native 模式下，动态上下文估算按保留的 delta 边界统计所属工
 
 | 功能 | 归属与风险 | 回归 |
 |---|---|---|
-| 共享日常值、固定与跟随 | Web 展示与 Host 解析、保存；不能跨端点、跨 Agent 或跨轮串值 | Web 矩阵 Endpoint defaults；`web_host_tests.rs` 的 `endpoint_levels_`、`lifecycle_cannot_replace_a_bound_endpoint_context_limit`；`scripts/self_endpoint_use_acceptance.mjs` 重启验证 |
+| 共享日常值、固定与跟随 | Web 按接入点 ID 原样显示小写档位，Host 解析、保存；不能跨端点、跨 Agent 或跨轮串值 | Web 矩阵 Endpoint defaults；`web_host_tests.rs` 的 `endpoint_levels_`、`lifecycle_cannot_replace_a_bound_endpoint_context_limit`；`scripts/self_endpoint_use_acceptance.mjs` 重启验证 |
 | 同序配置更新 | Host 保留首选与活动端，Core 保留重试预算、改用已提交配置 | `session_runtime_tests.rs`；仓库外运行 `model_route_retry_loopback.mjs <binary> <port> defaults`，断言独立 Agent、清除、429 重试和备用实发、重连与活动端 |
 
 ## 2026-12-31 主动改选首选接入点优先尝试一次

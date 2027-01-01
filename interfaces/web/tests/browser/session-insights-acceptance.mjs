@@ -633,12 +633,12 @@ async function checkEndpointPreferences(host, browser) {
   })()`), `${selector} ${ep.id}: ${source} ${value} → ${baseline}`);
   const follow = (selector, ep) => preference(selector, ep, "", "default", ep.reasoning_effort);
   const fixed = (selector, ep, value) => preference(selector, ep, value, "fixed", value);
-  const sharedDefaults = async () => {
-    for (const ep of models.model_endpoints) {
-      assert(await browser.evaluate(`(() => {
-        const candidate = document.querySelector('.available ${row(ep)} .endpoint-chain-pick small');
-        return candidate?.innerText.toLowerCase().split('·').some(part => part.trim() === '${ep.reasoning_effort}');
-      })()`), `${ep.id} candidate displays only its shared default`);
+  const sharedDefaults = async (endpoints = models.model_endpoints) => {
+    for (const ep of endpoints) {
+      const text = await browser.evaluate(`document.querySelector('.available ${row(ep)} .endpoint-chain-pick small')?.innerText`);
+      // Compare the rendered level, not data-default or a substring (high also occurs in xhigh).
+      assert(text?.split('·').at(-2)?.trim() === ep.reasoning_effort,
+        `${ep.id} candidate must show shared ${ep.reasoning_effort} verbatim, got ${JSON.stringify(text)}`);
     }
   };
   const start = host.commands.length;
@@ -683,6 +683,23 @@ async function checkEndpointPreferences(host, browser) {
     if (value) await fixed(selector, ep, value);
     else await follow(selector, ep);
   };
+
+  // Same model, different endpoint IDs. The preferred endpoint's shared xhigh
+  // belongs only on its own left row, even though this Agent pins it to high.
+  const twin = { ...a, id: "twin", name: "Route twin", reasoning_effort: "xhigh" };
+  const pair = [twin, a];
+  host.setSession({ ...session, runtime_profile: {
+    ...route(twin, "high", { twin: "high", a: "xhigh" }),
+    model_endpoint_id: twin.id, model_endpoint_ids: pair.map(ep => ep.id),
+  } }, { model_endpoints: pair });
+  await chip(twin, "high");
+  await openHeader();
+  await fixed(header, twin, "high");
+  await openChain();
+  await sharedDefaults(pair);
+  await fixed(picker(twin), twin, "high");
+  await fixed(picker(a), a, "xhigh");
+  await closeChain();
 
   host.setSession({ ...session, runtime_profile: { ...route(a, "xhigh"), model_endpoint_ids: [a.id] } }, models);
   await chip(a, "xhigh");
@@ -1468,7 +1485,7 @@ async function main() {
     assert(await browser.evaluate(`(() => {
       const candidate = document.querySelector('.endpoint-chain-col.available .endpoint-chain-pick small');
       const selected = document.querySelector('.endpoint-chain-col.selected .endpoint-chain-effort');
-      return selected?.value === 'high' && candidate.innerText.includes('High') &&
+      return selected?.value === 'high' && candidate.innerText.split('·').at(-2)?.trim() === 'high' &&
         candidate.innerText.includes('16K/4.1K') && candidate.scrollWidth <= candidate.clientWidth;
     })()`), "candidate shows the shared default beside the token limits without clipping");
     const selectedCurrentRow = await browser.evaluate(`(() => {

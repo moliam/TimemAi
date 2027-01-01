@@ -23245,7 +23245,7 @@ function ModelEndpointPanel({
                             <MessageSquareText size={11} aria-hidden="true" />
                           )}
                         </span>
-                        {reasoningValue && ` · ${reasoningValue[0].toUpperCase()}${reasoningValue.slice(1)}`}
+                        {reasoningValue && ` · ${reasoningValue}`}
                         {" · "}
                         <span
                           className="endpoint-chain-token-cap"
